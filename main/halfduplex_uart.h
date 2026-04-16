@@ -1,0 +1,12 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+esp_err_t halfduplex_uart_init(void);
+esp_err_t halfduplex_uart_set_baudrate(uint32_t baudrate);
+uint32_t halfduplex_uart_get_baudrate(void);
+int halfduplex_uart_send_blocking(const uint8_t *buf, size_t len);
+int halfduplex_uart_read_bytes(uint8_t *buf, size_t max_len);
