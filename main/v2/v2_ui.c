@@ -138,6 +138,8 @@ typedef struct {
     uint8_t quick_cnt[3];
     uint8_t quick_row_kind[4];
     uint8_t quick_row_slot[4];
+    int8_t quick_sel_from;     // previous row, animates the side bars
+    uint32_t quick_sel_ms;
     bool dev_mode;             // show every settings row / page
 
     uint8_t bind_sel;          // 0 = set phrase, 1 = bind
@@ -146,6 +148,15 @@ typedef struct {
     uint8_t key_sel;           // 0..11 on the keypad grid
     uint32_t uid_req_ms;
     uint32_t bind_flash_until; // BIND button stays inverted until this time
+
+    bool slide_active;         // page transition in progress
+    int8_t slide_axis;         // 0 = vertical, 1 = horizontal
+    int8_t slide_dir;          // sign: entry edge of the new page
+    int slide_reveal;          // pixels of the new page already on screen
+    uint32_t slide_start_ms;
+
+    int8_t sel_from;           // previous bind_sel, animates the marker
+    uint32_t sel_anim_ms;
 
     char toast[32];
     uint32_t toast_until;
@@ -172,6 +183,22 @@ static void toast(const char *text)
     strncpy(s.toast, text, sizeof(s.toast) - 1);
     s.toast[sizeof(s.toast) - 1] = '\0';
     s.toast_until = now_ms() + 1200;
+}
+
+static void slide_begin(int axis, int dir)
+{
+    s.slide_axis = (int8_t)axis;
+    s.slide_dir = (int8_t)dir;
+    s.slide_reveal = 0;
+    s.slide_active = true;
+    s.slide_start_ms = now_ms();
+}
+
+static void scene_slide(scene_t target, int axis, int dir)
+{
+    s.scene = target;
+    s.scene_ms = now_ms();
+    slide_begin(axis, dir);
 }
 
 static void schedule_param_refresh(void)
@@ -1451,6 +1478,7 @@ static void quick_goto(int page)
 {
     s.quick_page = (uint8_t)page;
     s.quick_sel = 0;
+    s.quick_sel_ms = 0;
     s.quick_edit = false;
     quick_find_params();
     s.scene = SC_QUICK;
@@ -1652,7 +1680,13 @@ static void draw_quick(void)
         const int vy = sy + (slot_h - 7 * vs) / 2;
 
         if (active) {
-            const int ly = sy + slot_h / 2 - 2;
+            // side bars slide to the new row in 100 ms
+            int ly = sy + slot_h / 2 - 2;
+            const uint32_t sel_el = now_ms() - s.quick_sel_ms;
+            if (s.quick_sel_ms != 0 && (int32_t)(sel_el - V2_UI_SEL_MS) < 0) {
+                const int from = s.quick_sel_from * slot_h + slot_h / 2 - 2;
+                ly = from + (ly - from) * (int)sel_el / V2_UI_SEL_MS;
+            }
             v2_display_fill(2, ly, 12, 4, V2_ORANGE);
             v2_display_fill(LCD_H_RES - 12, ly, 12, 4, V2_ORANGE);
             // frame: outlined when preselected, inverted inside while editing
@@ -1784,11 +1818,25 @@ static void draw_binding(void)
     // two equal-height frames filling the rest of the screen
     const int box_y = 36;
     const int box_h = LCD_V_RES - box_y - 5;
-
     const bool flashing = (int32_t)(now_ms() - s.bind_flash_until) < 0;
 
     if (uid_ok) {
-        bind_box(6, box_y, 110, box_h, sel == 0, false);
+        // grey borders first, then the orange selection ring on top; the ring
+        // slides between the two boxes when the selection changes
+        bind_box(6, box_y, 110, box_h, false, false);
+        bind_box(124, box_y, 110, box_h, false, false);
+        const int ring_to = (sel == 0) ? 6 : 124;
+        int ring_x = ring_to;
+        const uint32_t el = now_ms() - s.sel_anim_ms;
+        if (s.sel_anim_ms != 0 && (int32_t)(el - V2_UI_SEL_MS) < 0) {
+            const int ring_from = (s.sel_from == 0) ? 6 : 124;
+            ring_x = ring_from + (ring_to - ring_from) * (int)el / V2_UI_SEL_MS;
+        }
+        bind_box(ring_x, box_y, 110, box_h, true, false);
+        if (flashing) {
+            bind_box(124, box_y, 110, box_h, false, true);
+        }
+
         const v2_color_t pc = sel == 0 ? V2_WHITE : V2_G3;
         const int lh = 7 * 2;
         const int gap = 10;
@@ -1798,7 +1846,6 @@ static void draw_binding(void)
         bind_word_line(6, ty, 110, "SET", 2, pc);
         bind_word_line(6, ty + step, 110, "BINDING", 2, pc);
         bind_word_line(6, ty + 2 * step, 110, "PHRASE", 2, pc);
-        bind_box(124, box_y, 110, box_h, sel == 1, flashing);
         bind_word_line(124, box_y + (box_h - 7 * 3) / 2, 110, "BIND", 3,
                        flashing ? V2_BG : (sel == 1 ? V2_WHITE : V2_G3));
     } else {
@@ -1857,14 +1904,13 @@ static void draw_keypad(void)
 
 static void keypad_press(void)
 {
-    if (s.key_sel == 9) {          // DEL, bottom-left
+    if (s.key_sel == 9) {          // RTN, bottom-left
         if (s.phrase_len > 0) {
             s.phrase_len--;
             s.phrase[s.phrase_len] = 0;
         } else {
-            // nothing to delete: a DEL press leaves the keypad
-            s.scene = SC_BINDING;
-            s.scene_ms = now_ms();
+            // nothing to delete: RTN leaves the keypad
+            scene_slide(SC_BINDING, 0, -1);
         }
         return;
     }
@@ -1878,8 +1924,7 @@ static void keypad_press(void)
         } else {
             toast("SEND FAILED");
         }
-        s.scene = SC_BINDING;
-        s.scene_ms = now_ms();
+        scene_slide(SC_BINDING, 0, -1);
         return;
     }
     if (s.phrase_len < 6) {
@@ -2803,7 +2848,7 @@ static void handle_key(const v2_key_event_t *ev)
         // LEFT/RIGHT adjust (long LEFT backs out), CENTER sends, long CENTER drops.
         if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
             if (longp && ev->key == V2_KEY_LEFT) {
-                s.scene = SC_DEVICE;
+                scene_slide(SC_DEVICE, 0, -1);
                 return;
             }
             if (press || repeat) {
@@ -2812,7 +2857,7 @@ static void handle_key(const v2_key_event_t *ev)
             }
         } else if (ev->key == V2_KEY_CENTER) {
             if (longp) {
-                s.scene = SC_DEVICE;
+                scene_slide(SC_DEVICE, 0, -1);
             } else if (press) {
                 if (!s.status.connected) {
                     toast("NO MODULE");
@@ -2820,7 +2865,7 @@ static void handle_key(const v2_key_event_t *ev)
                 }
                 crsf_driver_send_model_id(s.model_sel);
                 toast("MODEL SENT");
-                s.scene = SC_DEVICE;
+                scene_slide(SC_DEVICE, 0, -1);
             }
         }
         return;
@@ -2830,7 +2875,7 @@ static void handle_key(const v2_key_event_t *ev)
         if (s.quick_edit) {
             if (ev->key == V2_KEY_LEFT && longp) {
                 s.quick_edit = false;
-                s.scene = SC_DEVICE;
+                scene_slide(SC_DEVICE, 1, -1);
                 return;
             }
             if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
@@ -2849,19 +2894,25 @@ static void handle_key(const v2_key_event_t *ev)
         if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
             const int next = quick_page_step(s.quick_page,
                                              ev->key == V2_KEY_RIGHT ? 1 : -1);
+            const int hdir = ev->key == V2_KEY_RIGHT ? 1 : -1;
             if (next < 0) {
-                s.scene = SC_DEVICE;
-                s.scene_ms = now_ms();
+                scene_slide(SC_DEVICE, 1, hdir);
             } else {
                 quick_goto(next);
+                slide_begin(1, hdir);
             }
             return;
         }
         if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
             if ((press || repeat) && s.quick_rows > 0) {
+                const int prev = s.quick_sel;
                 const int d = (ev->key == V2_KEY_DOWN) ? 1 : -1;
                 const int n = s.quick_rows;
                 s.quick_sel = (int8_t)((s.quick_sel + d + n) % n);
+                if (s.quick_sel != prev) {
+                    s.quick_sel_from = (int8_t)prev;
+                    s.quick_sel_ms = now_ms();
+                }
             }
         } else if (ev->key == V2_KEY_CENTER && press) {
             // refresh counts/values, then edit the selected row; dev mode also
@@ -2910,24 +2961,31 @@ static void handle_key(const v2_key_event_t *ev)
     if (s.scene == SC_BINDING) {
         const bool uid_ok = module_uid_supported();
         const int sel = uid_ok ? s.bind_sel : 1;
-        if ((ev->key == V2_KEY_UP && press) || (ev->key == V2_KEY_LEFT && longp)) {
-            // UP (or long LEFT) goes back to the Device page
-            s.scene = SC_DEVICE;
-            s.scene_ms = now_ms();
+        if (ev->key == V2_KEY_UP && press) {
+            scene_slide(SC_DEVICE, 0, 1);
+            return;
+        }
+        if (ev->key == V2_KEY_LEFT && longp) {
+            scene_slide(SC_DEVICE, 1, -1);
             return;
         }
         if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && (press || repeat)) {
             if (uid_ok) {
                 const bool fwd = ev->key == V2_KEY_RIGHT;
-                s.bind_sel = (uint8_t)((s.bind_sel + (fwd ? 1 : -1) + 2) % 2);
+                const uint8_t next =
+                    (uint8_t)((s.bind_sel + (fwd ? 1 : -1) + 2) % 2);
+                if (next != s.bind_sel) {
+                    s.sel_from = (int8_t)s.bind_sel;
+                    s.sel_anim_ms = now_ms();
+                }
+                s.bind_sel = next;
             }
         } else if (ev->key == V2_KEY_CENTER && press) {
             if (sel == 0) {
                 s.phrase_len = 0;
                 memset(s.phrase, 0, sizeof(s.phrase));
                 s.key_sel = 10;
-                s.scene = SC_KEYPAD;
-                s.scene_ms = now_ms();
+                scene_slide(SC_KEYPAD, 0, 1);
             } else {
                 binding_bind();
             }
@@ -2937,8 +2995,7 @@ static void handle_key(const v2_key_event_t *ev)
 
     if (s.scene == SC_KEYPAD) {
         if (ev->key == V2_KEY_LEFT && longp) {
-            s.scene = SC_BINDING;
-            s.scene_ms = now_ms();
+            scene_slide(SC_BINDING, 1, -1);
             return;
         }
         if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN ||
@@ -3028,6 +3085,7 @@ static void handle_key(const v2_key_event_t *ev)
             const int page = quick_page_step(-1, ev->key == V2_KEY_RIGHT ? 1 : -1);
             if (page >= 0) {
                 quick_goto(page);
+                slide_begin(1, ev->key == V2_KEY_RIGHT ? 1 : -1);
             }
         }
     } else if (ev->key == V2_KEY_CENTER && press) {
@@ -3036,8 +3094,7 @@ static void handle_key(const v2_key_event_t *ev)
             return;
         }
         s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
-        s.scene = SC_MODEL;
-        s.scene_ms = now_ms();
+        scene_slide(SC_MODEL, 0, 1);
     } else if (ev->key == V2_KEY_DOWN && press) {
         if (!s.status.connected) {
             toast("NO MODULE");
@@ -3045,8 +3102,9 @@ static void handle_key(const v2_key_event_t *ev)
         }
         s.bind_sel = 0;
         s.uid_req_ms = 0;
-        s.scene = SC_BINDING;
-        s.scene_ms = now_ms();
+        s.sel_from = 0;
+        s.sel_anim_ms = 0;
+        scene_slide(SC_BINDING, 0, -1);
     } else if (ev->key == V2_KEY_UP && longp) {
         // dev mode: show every settings row and the band/antenna page
         s.dev_mode = !s.dev_mode;
@@ -3255,7 +3313,44 @@ static void v2_ui_task(void *arg)
             s.last_draw_ms = now;
             draw_scene();
             if (s.scene != SC_SPLASH) {
-                v2_display_flush();
+                if (s.slide_active) {
+                    // reveal the new page as a band; the rest of the panel
+                    // still shows the previous page (no second framebuffer)
+                    const uint32_t el = now - s.slide_start_ms;
+                    if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
+                        s.slide_active = false;
+                        v2_display_flush();
+                    } else if (s.slide_axis == 1) {
+                        // paint only the newly revealed strip of the new page
+                        const int reveal =
+                            (int)((el * LCD_H_RES) / V2_UI_SLIDE_MS);
+                        if (reveal > s.slide_reveal) {
+                            if (s.slide_dir > 0) {
+                                // new page enters from the right
+                                v2_display_flush_cols(LCD_H_RES - reveal,
+                                                      LCD_H_RES - s.slide_reveal);
+                            } else {
+                                // new page enters from the left
+                                v2_display_flush_cols(s.slide_reveal, reveal);
+                            }
+                            s.slide_reveal = reveal;
+                        }
+                    } else {
+                        const int reveal =
+                            (int)((el * LCD_V_RES) / V2_UI_SLIDE_MS);
+                        if (reveal > s.slide_reveal) {
+                            if (s.slide_dir > 0) {
+                                v2_display_flush_band(LCD_V_RES - reveal,
+                                                      LCD_V_RES - s.slide_reveal);
+                            } else {
+                                v2_display_flush_band(s.slide_reveal, reveal);
+                            }
+                            s.slide_reveal = reveal;
+                        }
+                    }
+                } else {
+                    v2_display_flush();
+                }
             }
         }
 

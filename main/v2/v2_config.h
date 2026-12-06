@@ -61,7 +61,9 @@
 
 // ---- UI timing ----
 #define V2_UI_TICK_MS        20
-#define V2_UI_FRAME_MS       100
+#define V2_UI_FRAME_MS       33
+#define V2_UI_SLIDE_MS       240
+#define V2_UI_SEL_MS         100
 #define V2_UI_SPLASH_MS      1200
 #define V2_UI_HISTORY_LEN    120
 #define V2_UI_HISTORY_MS     250

@@ -6,6 +6,7 @@
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_st7789.h"
@@ -23,6 +24,10 @@ static esp_lcd_panel_handle_t s_panel = NULL;
 static esp_lcd_panel_io_handle_t s_io = NULL;
 static bool s_ready = false;
 static uint16_t s_fb[LCD_H_RES * LCD_V_RES];
+// Temporary contiguous strip for partial column updates (rows in s_fb are
+// 240 px wide, so a column block cannot be passed to the panel directly).
+#define V2_STRIP_MAX_W 32
+static uint16_t s_strip[V2_STRIP_MAX_W * LCD_V_RES];
 
 static const uint8_t s_font_digits[10][5] = {
 	{0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00},
@@ -278,6 +283,53 @@ void v2_display_text_clip(int x, int y, int max_x, const char *text, int scale,
 		}
 	}
 	v2_display_text(x, y, buf, scale, color);
+}
+
+void v2_display_flush_cols(int x0, int x1)
+{
+	if (!s_ready || !s_panel) {
+		return;
+	}
+	if (x0 < 0) {
+		x0 = 0;
+	}
+	if (x1 > LCD_H_RES) {
+		x1 = LCD_H_RES;
+	}
+	for (int x = x0; x < x1; x += V2_STRIP_MAX_W) {
+		const int w = (x1 - x < V2_STRIP_MAX_W) ? (x1 - x) : V2_STRIP_MAX_W;
+		for (int y = 0; y < LCD_V_RES; y++) {
+			memcpy(&s_strip[y * w], &s_fb[y * LCD_H_RES + x],
+			       (size_t)w * sizeof(uint16_t));
+		}
+		esp_err_t err =
+			esp_lcd_panel_draw_bitmap(s_panel, x, 0, x + w, LCD_V_RES, s_strip);
+		if (err == ESP_OK && s_io) {
+			(void)esp_lcd_panel_io_tx_param(s_io, 0x00, NULL, 0);
+		}
+	}
+}
+
+void v2_display_flush_band(int y0, int y1)
+{
+	if (!s_ready || !s_panel) {
+		return;
+	}
+	if (y0 < 0) {
+		y0 = 0;
+	}
+	if (y1 > LCD_V_RES) {
+		y1 = LCD_V_RES;
+	}
+	if (y0 >= y1) {
+		return;
+	}
+	esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, LCD_H_RES, y1,
+	                                          &s_fb[y0 * LCD_H_RES]);
+	if (err == ESP_OK && s_io) {
+		// Recycle the queued color chunks before the caller refills s_fb.
+		(void)esp_lcd_panel_io_tx_param(s_io, 0x00, NULL, 0);
+	}
 }
 
 void v2_display_flush(void)

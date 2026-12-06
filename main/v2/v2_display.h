@@ -24,6 +24,8 @@ esp_err_t v2_display_init(void);
 bool v2_display_ready(void);
 
 void v2_display_flush(void);
+void v2_display_flush_band(int y0, int y1);
+void v2_display_flush_cols(int x0, int x1);
 void v2_display_clear(v2_color_t color);
 void v2_display_fill(int x, int y, int w, int h, v2_color_t color);
 void v2_display_rect(int x, int y, int w, int h, v2_color_t color);
