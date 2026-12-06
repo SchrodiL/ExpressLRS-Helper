@@ -147,7 +147,12 @@ void crsf_params_start_load(uint8_t device_id, uint16_t field_count)
 	g_param_request.chunk_buffer = g_param_chunk_buffer;
 	g_param_request.chunk_buffer_len = 0;
 
-	crsf_params_reset_device(device_id);
+	// A refresh of an already loaded module keeps the current fields in place:
+	// every response overwrites its own slot as it arrives, so the UI never
+	// sees an emptied cache (which showed up as the settings page blanking).
+	if (!crsf_params_is_loaded(device_id)) {
+		crsf_params_reset_device(device_id);
+	}
 	ESP_LOGI(TAG, "Starting load of parameter fields 0..%u for device 0x%02X",
 			 field_count, device_id);
 }

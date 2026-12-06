@@ -69,3 +69,8 @@
 
 // 1 = dump the whole CRSF parameter tree on every load (debug).
 #define V2_UI_DUMP_PARAMS    0
+
+// Dev mode default. When on (or toggled at runtime with a long UP on the
+// device page) capability detection is bypassed: every settings row and the
+// band / antenna page are shown even if the module does not expose them.
+#define V2_DEV_MODE          0

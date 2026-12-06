@@ -844,6 +844,9 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 				g_runtime.pending_param_count = 0;
 				g_runtime.initial_query_initialized = false;
 				crsf_params_end_load();
+				// Drop the cached fields so the next module starts from a clean
+				// slate (a refresh of the same module keeps its cache instead).
+				crsf_params_reset_device(CRSF_ADDRESS_DEST_MODULE);
 				crsf_push_event(CRSF_EVT_DISCONNECTED, 0);
 				ESP_LOGD(TAG, "TX disconnected");
 			}

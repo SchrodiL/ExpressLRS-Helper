@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -91,6 +92,7 @@ typedef struct {
     bool load_requested;
     bool rebuild_pending;
     bool reload_scheduled;
+    bool refresh_quiet;
     uint32_t reload_due_ms;
     uint32_t params_rev;
     uint8_t menu_ids[MENU_MAX];
@@ -125,11 +127,16 @@ typedef struct {
     uint32_t next_rx_req_ms;
     uint32_t rf_refresh_ms;
 
-    int8_t quick_sel;          // -1 = nothing preselected, 0..2 = row
+    int8_t quick_sel;          // 0..rows-1
     bool quick_edit;
+    uint8_t quick_page;        // 0 = RATE/TELE/SWCH, 1 = PWR/DYN/FAN
+    uint8_t quick_rows;
     int8_t quick_id[3];
     uint8_t quick_opt[3];
     uint8_t quick_cnt[3];
+    uint8_t quick_row_kind[4];
+    uint8_t quick_row_slot[4];
+    bool dev_mode;             // show every settings row / page
 
     char toast[32];
     uint32_t toast_until;
@@ -161,6 +168,7 @@ static void toast(const char *text)
 static void schedule_param_refresh(void)
 {
     s.reload_scheduled = true;
+    s.refresh_quiet = true;      // background refresh, no REFRESH/READY toasts
     s.reload_due_ms = now_ms() + 600;
 }
 
@@ -939,6 +947,24 @@ static int16_t find_param_by_name(const char *needle)
     return -1;
 }
 
+static int16_t find_select_by_name(const char *needle)
+{
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (field_type(&f) != PARAM_FIELD_SELECT) {
+            continue;
+        }
+        if (name_contains(f.name, needle)) {
+            return (int16_t)id;
+        }
+    }
+    return -1;
+}
+
 static void refresh_rf_info(void)
 {
     const bool module_ok = s.status.connected;
@@ -954,7 +980,7 @@ static void refresh_rf_info(void)
         strcpy(s.rf_band, bands[V2_RF_BAND_OVERRIDE]);
     }
 #else
-    {
+    if (crsf_params_is_loaded(MODULE_ID)) {
         crsf_param_field_t f;
         const int16_t bid = find_param_by_name("RF BAND");
         if (bid >= 0) {
@@ -985,7 +1011,7 @@ static void refresh_rf_info(void)
         s.rf_ant = (uint8_t)(V2_ANT_MODE_OVERRIDE - 1);
     }
 #else
-    {
+    if (crsf_params_is_loaded(MODULE_ID)) {
         const int16_t aid = find_param_by_name("ANTENNA MODE");
         if (aid >= 0) {
             crsf_param_field_t f;
@@ -1216,26 +1242,22 @@ static void draw_device(void)
     v2_display_clear(V2_BG);
     const bool module_ok = s.status.connected;
 
-    v2_display_fill(5, 6, 7, 7, V2_ORANGE);
-    v2_display_text(16, 2, "DEVICE", 2, V2_WHITE);
-    v2_display_text_right(236, 2, "RX", 2, s.rx_connected ? V2_ORANGE : V2_G3);
-    v2_display_hline(0, 19, LCD_H_RES, V2_G1);
-
+    // No header bar: the name block owns the top of the screen.
     const char *name = (module_ok && s.status.device_name[0]) ? s.status.device_name
                                                                : "NO MODULE";
     char lines[3][24];
     int nlines;
     int ns;
-    if (!module_ok) {
-        ns = 2;
-        nlines = 2;
-        strcpy(lines[0], "NO");
-        strcpy(lines[1], "MODULE");
-    } else if (v2_display_text_width(name, 3) <= 146) {
-        ns = 3;
+    // "NO MODULE" goes through the same ladder as a device name
+    if (v2_display_text_width(name, 4) <= 146) {
+        ns = 4;
         nlines = 1;
         strncpy(lines[0], name, 23);
         lines[0][23] = 0;
+    } else if (strlen(name) <= 16) {
+        // two rows of 8 characters at scale 3 (8 * 18 - 3 = 141 px)
+        ns = 3;
+        nlines = wrap_name(name, 8, lines, 2);
     } else if (strlen(name) <= 24) {
         ns = 2;
         nlines = wrap_name(name, 12, lines, 2);
@@ -1243,24 +1265,25 @@ static void draw_device(void)
         ns = 1;
         nlines = wrap_name(name, 12, lines, 3);
     }
-    const int line_h = (ns == 3) ? 21 : (ns == 2 ? 14 : 7);
+
+    const int line_h = 7 * ns;
     const int total_h = nlines * line_h + (nlines - 1) * 2;
-    const int name_top = 21 + (38 - total_h) / 2;
+    const int name_area_h = 60;
+    const int name_top = module_ok ? (name_area_h - total_h) / 2 : 4;
     if (!module_ok) {
-        // top flush with the white model box, bottom grows with the text block
-        v2_display_fill(0, 21, 147, total_h + 8, V2_ORANGE);
+        // flush with the top of the white model box, height follows the text
+        v2_display_fill(0, 0, 147, total_h + 8, V2_ORANGE);
     }
     for (int i = 0; i < nlines; i++) {
         const int y = name_top + i * (line_h + 2);
         const v2_color_t c = module_ok ? V2_ORANGE : V2_BG;
-        if (module_ok) {
-            // bold: repeat the pass right-ward to widen every stroke by 2 px
-            v2_display_text_clip(6, y, 146, lines[i], ns, c);
-            v2_display_text_clip(7, y, 146, lines[i], ns, c);
-            v2_display_text_clip(8, y, 146, lines[i], ns, c);
-        } else {
-            v2_display_text_clip(6, y, 146, lines[i], ns, c);
-        }
+        // the lines were wrapped / width-checked to fit the 150 px name column,
+        // so draw them whole: text_clip counts a full advance per glyph and
+        // would drop the last character of a line that just fits.
+        // bold (also for NO MODULE): repeat the pass right-ward by 2 px
+        v2_display_text(6, y, lines[i], ns, c);
+        v2_display_text(7, y, lines[i], ns, c);
+        v2_display_text(8, y, lines[i], ns, c);
     }
 
     const int label_y = 64;
@@ -1282,15 +1305,16 @@ static void draw_device(void)
     snprintf(baud_line, sizeof(baud_line), "BAUD %s", buf);
     v2_display_text(6, 120, baud_line, 1, V2_G3);
 
-    v2_display_fill(150, 21, 90, 114, V2_WHITE);
-    box_text(150, 90, 26, "MODEL", 1, V2_BG);
+    // white model box runs the full screen height
+    v2_display_fill(150, 0, 90, LCD_V_RES, V2_WHITE);
+    box_text(150, 90, 8, "MODEL", 1, V2_BG);
     int ms = 6;
     if (module_ok) {
         snprintf(buf, sizeof(buf), "%02u", (unsigned)(crsf_driver_get_model_id() % 64));
     } else {
         strcpy(buf, "--");
     }
-    box_text(150, 90, 42 + (42 - ms * 7) / 2, buf, ms, module_ok ? V2_ORANGE : V2_G3);
+    box_text(150, 90, 26 + (42 - ms * 7) / 2, buf, ms, module_ok ? V2_ORANGE : V2_G3);
     box_text(150, 90, 96, "PRESS", 1, V2_BG);
     box_text(150, 90, 108, "TO", 1, V2_BG);
     box_text(150, 90, 120, "SELECT", 1, V2_BG);
@@ -1323,16 +1347,51 @@ static void draw_model(void)
 
 // ------------------------------------------------------------- settings page
 
-static const char *quick_label(int i)
+typedef enum {
+    QK_RATE,
+    QK_TELE,
+    QK_SWCH,
+    QK_PWR,     // Max Power (dual-band pairs show the 2.4 GHz side)
+    QK_BAND,    // RF Band: 2.4G / SubG / Dual
+    QK_ANT,     // Antenna Mode: GEMI / ANT1 / ANT2 / SWCH
+    QK_DYN,
+    QK_FAN,
+} quick_kind_t;
+
+static const char *quick_label(int row)
 {
-    return i == 0 ? "RATE" : (i == 1 ? "TELE" : "SWCH");
+    switch (s.quick_row_kind[row]) {
+    case QK_RATE: return "RATE";
+    case QK_TELE: return "TELE";
+    case QK_SWCH: return "SWCH";
+    case QK_PWR:  return "PWR";
+    case QK_BAND: return "BAND";
+    case QK_ANT:  return "ANT";
+    case QK_DYN:  return "DYN";
+    case QK_FAN:  return "FAN";
+    default:      return "--";
+    }
 }
 
+// Every visible row maps onto one of the three parameters of the page. A
+// dual-band Max Power ("25/100") is shown as two rows that share slot 0.
 static void quick_find_params(void)
 {
-    s.quick_id[0] = find_param_by_name("PACKET RATE");
-    s.quick_id[1] = find_param_by_name("TELEM RATIO");
-    s.quick_id[2] = find_param_by_name("SWITCH MODE");
+    static const char *page0[2] = {"TELEM RATIO", "SWITCH MODE"};
+    static const char *page1[3] = {"MAX POWER", "DYNAMIC", "FAN THRESH"};
+    static const char *page2[3] = {"RF BAND", "PACKET RATE", "ANTENNA MODE"};
+    const char **names = page0;
+    int nnames = 2;
+    if (s.quick_page == 1) {
+        names = page1;
+        nnames = 3;
+    } else if (s.quick_page == 2) {
+        names = page2;
+        nnames = 3;
+    }
+    for (int i = 0; i < 3; i++) {
+        s.quick_id[i] = i < nnames ? find_select_by_name(names[i]) : -1;
+    }
     for (int i = 0; i < 3; i++) {
         s.quick_cnt[i] = 0;
         s.quick_opt[i] = 0;
@@ -1347,29 +1406,164 @@ static void quick_find_params(void)
             }
         }
     }
+
+    int n = 0;
+    if (s.quick_page == 0) {
+        s.quick_row_kind[n] = QK_TELE; s.quick_row_slot[n++] = 0;
+        s.quick_row_kind[n] = QK_SWCH; s.quick_row_slot[n++] = 1;
+    } else if (s.quick_page == 1) {
+        s.quick_row_kind[n] = QK_PWR; s.quick_row_slot[n++] = 0;
+        s.quick_row_kind[n] = QK_DYN; s.quick_row_slot[n++] = 1;
+        // modules without a fan do not expose "Fan Thresh": drop that row, but
+        // only once the parameter list is known, otherwise it pops in late
+        if (s.dev_mode || !crsf_params_is_loaded(MODULE_ID) || s.quick_id[2] >= 0) {
+            s.quick_row_kind[n] = QK_FAN; s.quick_row_slot[n++] = 2;
+        }
+    } else {
+        // RF page: [BAND] RATE [ANT]
+        if (s.dev_mode || s.quick_id[0] >= 0) {
+            s.quick_row_kind[n] = QK_BAND; s.quick_row_slot[n++] = 0;
+        }
+        s.quick_row_kind[n] = QK_RATE; s.quick_row_slot[n++] = 1;
+        if (s.dev_mode || s.quick_id[2] >= 0) {
+            s.quick_row_kind[n] = QK_ANT; s.quick_row_slot[n++] = 2;
+        }
+    }
+    s.quick_rows = (uint8_t)n;
+    if (s.quick_sel >= (int8_t)s.quick_rows) {
+        s.quick_sel = (int8_t)(s.quick_rows - 1);
+    }
+    if (s.quick_sel < 0) {
+        s.quick_sel = 0;
+    }
 }
 
-static void quick_row_value(int i, char *out, size_t n)
+static void quick_goto(int page)
 {
+    s.quick_page = (uint8_t)page;
+    s.quick_sel = 0;
+    s.quick_edit = false;
+    quick_find_params();
+    s.scene = SC_QUICK;
+    s.scene_ms = now_ms();
+    if (!crsf_params_is_loaded(MODULE_ID) && !s.load_requested) {
+        crsf_driver_trigger_param_load();
+        s.load_requested = true;
+    }
+}
+
+// page order: 2 (band/rate/antenna) -> 1 (power) -> 0 (tele/swch);
+// returns -1 when stepping past either end (back to the device page)
+static int quick_page_step(int current, int dir)
+{
+    static const int order[3] = {2, 1, 0};
+    int pos = dir > 0 ? -1 : 3;
+    for (int i = 0; i < 3; i++) {
+        if (order[i] == current) {
+            pos = i;
+        }
+    }
+    const int next = pos + dir;
+    return (next >= 0 && next < 3) ? order[next] : -1;
+}
+
+// "Max Power" options arrive as bare milliwatts: 1000/2000 read as 1W/2W
+static void quick_power_fmt(const char *text, char *out, size_t n)
+{
+    char *end = NULL;
+    const unsigned long mw = strtoul(text, &end, 10);
+    if (end == text || *end != '\0') {
+        snprintf(out, n, "%s", text);   // "MatchTX" and friends
+        return;
+    }
+    if (mw < 1000) {
+        snprintf(out, n, "%lumW", mw);
+    } else if (mw % 1000 == 0) {
+        snprintf(out, n, "%luW", mw / 1000);
+    } else {
+        snprintf(out, n, "%lu.%luW", mw / 1000, (mw % 1000) / 100);
+    }
+}
+
+// Max Power options are bare mW; a CE dual-band pair "25/1000" shows its 2.4 GHz side
+static void quick_power_text(const char *opt, char *out, size_t n)
+{
+    const char *slash = strchr(opt, '/');
+    quick_power_fmt(slash ? slash + 1 : opt, out, n);
+}
+
+// "RF Band" options look like "915MHz;2.4GHz;X-Band"
+static void quick_band_text(const char *opt, char *out, size_t n)
+{
+    if (strstr(opt, "2.4")) {
+        snprintf(out, n, "2.4G");
+    } else if (strstr(opt, "X-Band")) {
+        snprintf(out, n, "Dual");
+    } else if (strstr(opt, "MHz")) {
+        snprintf(out, n, "SubG");
+    } else {
+        snprintf(out, n, "%s", opt[0] ? opt : "--");
+    }
+}
+
+// "Antenna Mode" options: "Gemini;Ant 1;Ant 2;Switch"
+static void quick_ant_text(const char *opt, char *out, size_t n)
+{
+    if (strstr(opt, "Gemini")) {
+        snprintf(out, n, "GEMI");
+    } else if (strstr(opt, "Ant 1") || strstr(opt, "Ant1")) {
+        snprintf(out, n, "ANT1");
+    } else if (strstr(opt, "Ant 2") || strstr(opt, "Ant2")) {
+        snprintf(out, n, "ANT2");
+    } else if (strstr(opt, "Switch")) {
+        snprintf(out, n, "SWCH");
+    } else {
+        snprintf(out, n, "%s", opt[0] ? opt : "--");
+    }
+}
+
+static void quick_row_value(int row, char *out, size_t n)
+{
+    const int i = s.quick_row_slot[row];
+    const uint8_t kind = s.quick_row_kind[row];
     crsf_param_field_t f;
-    if (s.quick_id[i] < 0 ||
+    if (i >= 3 || s.quick_id[i] < 0 ||
         !crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f)) {
         snprintf(out, n, "--");
         return;
     }
     if (field_type(&f) == PARAM_FIELD_SELECT && s.quick_cnt[i] > 0) {
-        const int idx = (s.quick_edit && s.quick_sel == i)
+        const bool editing_this = s.quick_edit && s.quick_sel == row;
+        const int idx = editing_this
                             ? (int)s.quick_opt[i]
                             : (int)((uint32_t)f.value % s.quick_cnt[i]);
-        select_option(f.values, idx, out, n);
-        if (i == 0) {
-            char *full = strstr(out, " Full");
+        char opt[44];
+        select_option(f.values, idx, opt, sizeof(opt));
+        switch (kind) {
+        case QK_RATE: {
+            char *full = strstr(opt, " Full");
             if (full) {
                 full[1] = 'F';
                 full[2] = 0;
             }
-        } else if (i == 2 && strstr(out, "Hybrid")) {
-            snprintf(out, n, "HYB");
+            snprintf(out, n, "%s", opt);
+            break;
+        }
+        case QK_SWCH:
+            snprintf(out, n, "%s", strstr(opt, "Hybrid") ? "HYB" : opt);
+            break;
+        case QK_PWR:
+            quick_power_text(opt, out, n);
+            break;
+        case QK_BAND:
+            quick_band_text(opt, out, n);
+            break;
+        case QK_ANT:
+            quick_ant_text(opt, out, n);
+            break;
+        default:
+            snprintf(out, n, "%s", opt);
+            break;
         }
     } else {
         param_value_text(&f, out, n);
@@ -1381,6 +1575,7 @@ static void quick_text_bold(int x, int y, int max_x, const char *t, int scale, v
     v2_display_text_clip(x, y, max_x, t, scale, c);
     v2_display_text_clip(x + 1, y, max_x, t, scale, c);
 }
+
 
 static void quick_fill_disc(int cx, int cy, int r, v2_color_t c)
 {
@@ -1403,79 +1598,76 @@ static void quick_fill_round(int x, int y, int w, int h, int r, v2_color_t c)
     quick_fill_disc(x + w - 1 - r, y + h - 1 - r, r, c);
 }
 
-static void quick_text_bold_right(int xr, int y, const char *t, int scale, v2_color_t c)
-{
-    const int x = xr - v2_display_text_width(t, scale);
-    v2_display_text(x, y, t, scale, c);
-    v2_display_text(x + 1, y, t, scale, c);
-}
-
 static void draw_quick(void)
 {
     v2_display_clear(V2_BG);
 
-    const int slot_h = 45;
-    for (int i = 0; i < 3; i++) {
+    const int rows = s.quick_rows;
+    if (rows <= 0) {
+        return;
+    }
+    const int slot_h = LCD_V_RES / rows;
+    for (int i = 0; i < rows; i++) {
         const int sy = i * slot_h;
         char val[44];
         quick_row_value(i, val, sizeof(val));
         const char *name = quick_label(i);
 
-        const bool editing = s.quick_edit && s.quick_sel == i;
-        const bool selected = !s.quick_edit && s.quick_sel == i;
-
-        if (editing) {
-            v2_display_fill(0, sy + 4, LCD_H_RES, slot_h - 8, V2_ORANGE);
-        }
+        const bool active = s.quick_sel == i;
+        const bool editing = s.quick_edit && active;
 
         int ns;
         int vs;
-        int nx;
-        int vr = 220;
         v2_color_t nc;
-        if (editing || selected) {
+        if (active) {
             ns = 3;
             vs = 3;
-            nx = editing ? 10 : 20;
-            nc = editing ? V2_BG : V2_WHITE;
-            // grow to scale 4 whenever the row still fits
-            if (v2_display_text_width(name, 4) + v2_display_text_width(val, 3) + 6 <=
-                vr - nx) {
-                ns = 4;
-            }
+            nc = V2_WHITE;
         } else {
             ns = 2;
             vs = 2;
-            nx = 20;
             nc = V2_G3;
         }
 
+        // name and value sit 8 px apart, the pair is centred on the row
+        const int nw = v2_display_text_width(name, ns);
+        const int vw = v2_display_text_width(val, vs);
+        const int fw = active ? vw + 10 : vw;
+        int x0 = (LCD_H_RES - (nw + 8 + fw)) / 2;
+        if (x0 < 4) {
+            x0 = 4;
+        }
+        const int fx = x0 + nw + 8;
+        const int vx = active ? fx + 5 : fx;
         const int ny = sy + (slot_h - 7 * ns) / 2;
         const int vy = sy + (slot_h - 7 * vs) / 2;
-        const int wv = v2_display_text_width(val, vs);
 
-        if (selected) {
+        if (active) {
             const int ly = sy + slot_h / 2 - 2;
             v2_display_fill(2, ly, 12, 4, V2_ORANGE);
             v2_display_fill(LCD_H_RES - 12, ly, 12, 4, V2_ORANGE);
-            // rounded orange frame around the selected option text
-            const int bx = vr - wv - 5;
-            const int by = vy - 5;
-            const int bw = wv + 10;
-            const int bh = 7 * vs + 10;
-            quick_fill_round(bx, by, bw, bh, 5, V2_ORANGE);
-            quick_fill_round(bx + 2, by + 2, bw - 4, bh - 4, 4, V2_BG);
+            // frame: outlined when preselected, inverted inside while editing
+            const int fh = 7 * vs + 10;
+            quick_fill_round(fx, vy - 5, vw + 10, fh, 5, V2_ORANGE);
+            if (!editing) {
+                quick_fill_round(fx + 2, vy - 3, vw + 6, fh - 4, 4, V2_BG);
+            }
         }
 
-        quick_text_bold(nx, ny, vr - wv - 8, name, ns, nc);
-        quick_text_bold_right(vr, vy, val, vs, nc);
+        // the name always carries the value's stroke weight
+        quick_text_bold(x0, ny, LCD_H_RES, name, ns, nc);
+        quick_text_bold(vx, vy, LCD_H_RES, val, vs, editing ? V2_BG : nc);
     }
 }
 
 static void quick_save(void)
 {
-    const int i = s.quick_sel;
-    if (i < 0 || s.quick_id[i] < 0 || s.quick_cnt[i] == 0) {
+    if (s.quick_sel < 0 || s.quick_sel >= (int8_t)s.quick_rows) {
+        toast("NOT AVAILABLE");
+        return;
+    }
+    const int i = s.quick_row_slot[s.quick_sel];
+    if (s.quick_id[i] < 0 || s.quick_cnt[i] == 0) {
         toast("NOT AVAILABLE");
         return;
     }
@@ -1484,6 +1676,11 @@ static void quick_save(void)
         crsf_params_apply_write(MODULE_ID, (uint8_t)s.quick_id[i], &payload, 1);
         toast("SAVED");
         schedule_param_refresh();
+        if (s.quick_row_kind[s.quick_sel] == QK_BAND) {
+            // the module re-filters Packet Rate for the new band and drops to
+            // that band's lowest rate: reload promptly so page 0 shows it
+            s.reload_due_ms = now_ms() + 300;
+        }
     } else {
         toast("TX QUEUE FULL");
     }
@@ -2407,14 +2604,15 @@ static void handle_key(const v2_key_event_t *ev)
             if (press || repeat) {
                 const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
                 s.model_sel = (uint8_t)((s.model_sel + d + 64) % 64);
-                if (press) {
-                    ESP_LOGI(TAG, "model key=%s sel=%u", v2_key_name(ev->key), s.model_sel);
-                }
             }
         } else if (ev->key == V2_KEY_CENTER) {
             if (longp) {
                 s.scene = SC_DEVICE;
             } else if (press) {
+                if (!s.status.connected) {
+                    toast("NO MODULE");
+                    return;
+                }
                 crsf_driver_send_model_id(s.model_sel);
                 toast("MODEL SENT");
                 s.scene = SC_DEVICE;
@@ -2431,9 +2629,8 @@ static void handle_key(const v2_key_event_t *ev)
                 return;
             }
             if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
-                if ((press || repeat) && s.quick_sel >= 0 &&
-                    s.quick_cnt[s.quick_sel] > 0) {
-                    const int i = s.quick_sel;
+                const int i = s.quick_row_slot[s.quick_sel];
+                if ((press || repeat) && s.quick_cnt[i] > 0) {
                     const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
                     s.quick_opt[i] = (uint8_t)((s.quick_opt[i] + d + s.quick_cnt[i]) %
                                                s.quick_cnt[i]);
@@ -2445,33 +2642,28 @@ static void handle_key(const v2_key_event_t *ev)
             return;
         }
         if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
-            s.scene = SC_DEVICE;
-            s.scene_ms = now_ms();
+            const int next = quick_page_step(s.quick_page,
+                                             ev->key == V2_KEY_RIGHT ? 1 : -1);
+            if (next < 0) {
+                s.scene = SC_DEVICE;
+                s.scene_ms = now_ms();
+            } else {
+                quick_goto(next);
+            }
             return;
         }
         if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
-            if (press || repeat) {
-                if (s.quick_sel < 0) {
-                    s.quick_sel = 0;
-                } else {
-                    const int d = (ev->key == V2_KEY_DOWN) ? 1 : -1;
-                    s.quick_sel = (int8_t)((s.quick_sel + d + 3) % 3);
-                }
+            if ((press || repeat) && s.quick_rows > 0) {
+                const int d = (ev->key == V2_KEY_DOWN) ? 1 : -1;
+                const int n = s.quick_rows;
+                s.quick_sel = (int8_t)((s.quick_sel + d + n) % n);
             }
         } else if (ev->key == V2_KEY_CENTER && press) {
-            if (s.quick_sel < 0) {
-                s.quick_sel = 0;
-            } else if (s.quick_id[s.quick_sel] >= 0 && s.quick_cnt[s.quick_sel] > 0) {
-                crsf_param_field_t f;
-                if (crsf_params_get_field_snapshot(MODULE_ID,
-                                                   (uint8_t)s.quick_id[s.quick_sel],
-                                                   &f)) {
-                    const int c = select_count(f.values);
-                    if (c > 0) {
-                        s.quick_opt[s.quick_sel] =
-                            (uint8_t)((uint32_t)f.value % (uint32_t)c);
-                    }
-                }
+            // refresh counts/values, then edit the selected row; dev mode also
+            // enters rows whose parameter is missing (shows "--", save refuses)
+            quick_find_params();
+            if (s.quick_sel >= 0 && s.quick_sel < (int8_t)s.quick_rows &&
+                (s.dev_mode || s.quick_cnt[s.quick_row_slot[s.quick_sel]] > 0)) {
                 s.quick_edit = true;
             }
         }
@@ -2570,14 +2762,9 @@ static void handle_key(const v2_key_event_t *ev)
 
     if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
         if (press) {
-            s.scene = SC_QUICK;
-            s.scene_ms = now_ms();
-            s.quick_sel = 0;
-            s.quick_edit = false;
-            quick_find_params();
-            if (!crsf_params_is_loaded(MODULE_ID) && !s.load_requested) {
-                crsf_driver_trigger_param_load();
-                s.load_requested = true;
+            const int page = quick_page_step(-1, ev->key == V2_KEY_RIGHT ? 1 : -1);
+            if (page >= 0) {
+                quick_goto(page);
             }
         }
     } else if (ev->key == V2_KEY_CENTER && press) {
@@ -2588,6 +2775,10 @@ static void handle_key(const v2_key_event_t *ev)
         s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
         s.scene = SC_MODEL;
         s.scene_ms = now_ms();
+    } else if (ev->key == V2_KEY_UP && longp) {
+        // dev mode: show every settings row and the band/antenna page
+        s.dev_mode = !s.dev_mode;
+        toast(s.dev_mode ? "DEV ON" : "DEV OFF");
     }
 }
 
@@ -2663,6 +2854,7 @@ static void poll_crsf(uint32_t now)
             s.params_loaded = false;
             s.load_requested = false;
             s.rebuild_pending = false;
+            s.refresh_quiet = false;
             s.menu_n = 0;
             s.menu_sel = 0;
             s.menu_top = 0;
@@ -2711,7 +2903,10 @@ static void poll_crsf(uint32_t now)
         if (!s.quick_edit) {
             quick_find_params();
         }
-        toast("PARAMS READY");
+        if (!s.refresh_quiet) {
+            toast("PARAMS READY");
+        }
+        s.refresh_quiet = false;
     }
 
     if (s.reload_scheduled && time_due(now, s.reload_due_ms)) {
@@ -2720,7 +2915,6 @@ static void poll_crsf(uint32_t now)
             s.params_loaded = false;
             s.load_requested = true;
             crsf_driver_trigger_param_load();
-            toast("REFRESH");
         }
     }
 
@@ -2803,6 +2997,7 @@ void v2_ui_start(void)
     ESP_ERROR_CHECK(gpio_config(&mode_cfg));
 
     memset(&s, 0, sizeof(s));
+    s.dev_mode = V2_DEV_MODE;
     s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
     s.listen_baud = V2_LISTEN_BAUDRATE;
     s.monitor = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
