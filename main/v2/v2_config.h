@@ -46,6 +46,14 @@
 #define V2_KEY_REPEAT_MS    140
 #define V2_KEY_REPEAT_DELAY_MS 500
 
+// ---- Device page RF band / antenna overrides ----
+// 0 = infer from the module. RF band: 1=2.4G, 2=915M, 3=868M, 4=Dualband.
+#define V2_RF_BAND_OVERRIDE   0
+// 0 = infer. 1=Single, 2=Ant Div, 3=True Div, 4=Gemini, 5=GemX.
+#define V2_ANT_MODE_OVERRIDE  0
+// How often to ask the module for its ELRS status (0x2E) in master mode.
+#define V2_RX_STATUS_INTERVAL_MS 1000
+
 // ---- Bypass / master switch (SW3, first pole) ----
 #define V2_MODE_GPIO         GPIO_NUM_7
 #define V2_MODE_BYPASS_LEVEL 0

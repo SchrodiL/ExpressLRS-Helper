@@ -52,6 +52,7 @@ static uint32_t crsf_get_param_field_timeout_ms(bool device_known, bool is_elrs)
 #define CRSF_FRAMETYPE_PARAM_REQUEST  0x2C
 #define CRSF_FRAMETYPE_PARAM_WRITE    0x2D
 #define CRSF_FRAMETYPE_COMMAND     0x32
+#define CRSF_FRAMETYPE_ELRS_STATUS 0x2E
 
 #define CRSF_SUBCMD           0x10
 #define CRSF_CMD_MODEL_SELECT 0x05
@@ -95,6 +96,7 @@ typedef struct {
 	bool baudrate_change_pending;
 	uint8_t pending_baudrate_index;
 	bool listen_only;
+	bool model_id_pending;
 } crsf_runtime_state_t;
 
 static crsf_status_t g_status;
@@ -107,6 +109,7 @@ static portMUX_TYPE g_runtime_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_status_lock = portMUX_INITIALIZER_UNLOCKED;
 static crsf_link_stats_t g_link_stats;
 static crsf_monitor_t g_monitor;
+static crsf_elrs_status_t g_elrs_status;
 
 #define CRSF_WRITE_QUEUE_LEN 4
 typedef struct {
@@ -530,6 +533,37 @@ static void crsf_parse_param_write_echo(const uint8_t *frame, size_t frame_len)
 	crsf_params_apply_write(CRSF_ADDRESS_DEST_MODULE, frame[4], &frame[5], value_len);
 }
 
+static void crsf_parse_elrs_status(const uint8_t *frame, size_t frame_len)
+{
+	if (frame_len < 9) {
+		return;
+	}
+
+	crsf_elrs_status_t st;
+	memset(&st, 0, sizeof(st));
+	st.pkts_bad = frame[5];
+	st.pkts_good = (uint16_t)(((uint16_t)frame[6] << 8) | frame[7]);
+	st.flags = frame[8];
+	st.connected = (st.flags & 0x01) != 0;
+	st.model_mismatch = (st.flags & 0x04) != 0;
+	st.armed = (st.flags & 0x08) != 0;
+
+	size_t msg_len = (frame_len > 10) ? frame_len - 10 : 0;   // up to the CRC
+	if (msg_len > sizeof(st.message) - 1) {
+		msg_len = sizeof(st.message) - 1;
+	}
+	if (msg_len > 0) {
+		memcpy(st.message, &frame[9], msg_len);
+	}
+	st.message[msg_len] = 0;
+	st.valid = true;
+	st.last_tick = xTaskGetTickCount();
+
+	portENTER_CRITICAL(&g_status_lock);
+	g_elrs_status = st;
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
 static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 {
 	static uint8_t accum[CRSF_RX_ACCUM_SIZE];
@@ -588,6 +622,8 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 				crsf_parse_rc_channels(frame, frame_len);
 			} else if (frame[2] == CRSF_FRAMETYPE_PARAM_WRITE) {
 				crsf_parse_param_write_echo(frame, frame_len);
+			} else if (frame[2] == CRSF_FRAMETYPE_ELRS_STATUS) {
+				crsf_parse_elrs_status(frame, frame_len);
 			}
 
 			const bool is_local_rc_echo =
@@ -714,6 +750,7 @@ static void crsf_reset_link_runtime_state(void)
 	g_status.active_device_id = 0;
 	g_link_stats.valid = false;
 	g_monitor.channels_valid = false;
+	g_elrs_status.valid = false;
 	portEXIT_CRITICAL(&g_status_lock);
 
 	g_last_alive_rx_tick = 0;
@@ -1048,6 +1085,32 @@ bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
 	return queued;
 }
 
+void crsf_driver_send_model_id(uint8_t model_id)
+{
+	portENTER_CRITICAL(&g_runtime_lock);
+	g_runtime.model_id = model_id;
+	crsf_runtime_refresh_model_id_frame();
+	g_runtime.model_id_pending = true;
+	portEXIT_CRITICAL(&g_runtime_lock);
+}
+
+bool crsf_driver_request_elrs_status(void)
+{
+	uint8_t zero = 0;
+	// ELRS sends the 0x2E status when parameter 0 is written with value 0.
+	return crsf_driver_write_param(CRSF_ADDRESS_DEST_MODULE, 0, &zero, 1);
+}
+
+void crsf_driver_get_elrs_status_snapshot(crsf_elrs_status_t *out)
+{
+	if (!out) {
+		return;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	memcpy(out, &g_elrs_status, sizeof(*out));
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
 static bool crsf_pop_write_frame(uint8_t *out, size_t *out_len)
 {
 	crsf_write_req_t req;
@@ -1318,6 +1381,19 @@ void crsf_driver_run_tx_step(TickType_t now)
 
 	if (listen_only) {
 		// The radio is talking to the module; we only parse RX.
+		return;
+	}
+
+	// A model-ID change requested by the UI goes out immediately.
+	bool send_model_id = false;
+	portENTER_CRITICAL(&g_runtime_lock);
+	if (g_runtime.model_id_pending) {
+		g_runtime.model_id_pending = false;
+		send_model_id = true;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (send_model_id) {
+		(void)crsf_driver_send_frame_blocking(g_runtime.model_id_frame, g_runtime.model_id_len);
 		return;
 	}
 

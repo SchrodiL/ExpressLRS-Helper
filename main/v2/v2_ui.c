@@ -1,6 +1,7 @@
 #include "v2_ui.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,6 +45,7 @@ typedef enum {
     SC_SCOPE,
     SC_HOPS,
     SC_DEVICE,
+    SC_MODEL,
     SC_MENU,
     SC_VALUE,
     SC_STREDIT,
@@ -114,6 +116,14 @@ typedef struct {
     char edit_str[64];
     uint8_t edit_pos;
     uint8_t edit_max;
+    char rf_band[8];
+    uint8_t rf_ant;
+    uint8_t model_sel;
+    bool rx_connected;
+    crsf_elrs_status_t elrs;
+    uint32_t next_rx_req_ms;
+    uint32_t rf_refresh_ms;
+
     char toast[32];
     uint32_t toast_until;
 } ui_state_t;
@@ -905,47 +915,403 @@ static void draw_hops(void)
     v2_display_fill(cx - 2, cy - 2, 4, 4, V2_G3);
 }
 
+// ---------------------------------------------------------------- device page
+
+static int16_t find_param_by_name(const char *needle)
+{
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (name_contains(f.name, needle)) {
+            return (int16_t)id;
+        }
+    }
+    return -1;
+}
+
+static void refresh_rf_info(void)
+{
+    const bool module_ok = s.status.connected;
+    s.rf_ant = 0;
+    strcpy(s.rf_band, module_ok ? "--" : "---");
+    if (!module_ok) {
+        return;
+    }
+
+#if V2_RF_BAND_OVERRIDE
+    static const char *bands[] = {"", "2.4G", "915M", "868M", "D.B."};
+    if (V2_RF_BAND_OVERRIDE >= 1 && V2_RF_BAND_OVERRIDE <= 4) {
+        strcpy(s.rf_band, bands[V2_RF_BAND_OVERRIDE]);
+    }
+#else
+    {
+        crsf_param_field_t f;
+        const int16_t bid = find_param_by_name("RF BAND");
+        if (bid >= 0) {
+            // LR1121 modules expose both bands: physical capability is dual band
+            strcpy(s.rf_band, "D.B.");
+        } else {
+            const int16_t rid = find_param_by_name("PACKET RATE");
+            bool is_24g = false;
+            if (rid >= 0 && crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)rid, &f)) {
+                is_24g = name_contains(f.values, "F1000") ||
+                         name_contains(f.values, "500Hz") ||
+                         name_contains(f.values, "D500") ||
+                         name_contains(f.values, "333");
+            }
+            if (is_24g) {
+                strcpy(s.rf_band, "2.4G");
+            } else if (name_contains(s.status.device_name, "868")) {
+                strcpy(s.rf_band, "868M");
+            } else {
+                strcpy(s.rf_band, "915M");
+            }
+        }
+    }
+#endif
+
+#if V2_ANT_MODE_OVERRIDE
+    if (V2_ANT_MODE_OVERRIDE >= 1 && V2_ANT_MODE_OVERRIDE <= 5) {
+        s.rf_ant = (uint8_t)(V2_ANT_MODE_OVERRIDE - 1);
+    }
+#else
+    {
+        const int16_t aid = find_param_by_name("ANTENNA MODE");
+        if (aid >= 0) {
+            crsf_param_field_t f;
+            if (crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)aid, &f) &&
+                name_contains(f.values, "GEMINI")) {
+                s.rf_ant = name_contains(s.status.device_name, "GEMX") ? 4 : 3;
+            } else {
+                s.rf_ant = 1;
+            }
+        }
+    }
+#endif
+}
+
+// ---- antenna icons (pixel art, all strokes >= 2 px) ----
+#define ICON_W 32
+#define ICON_H 32
+
+static void icon_set(uint8_t g[ICON_H][ICON_W], int x, int y, uint8_t v)
+{
+    if (x < 0 || y < 0 || x >= ICON_W || y >= ICON_H) {
+        return;
+    }
+    g[y][x] = v;
+}
+
+static void icon_block(uint8_t g[ICON_H][ICON_W], int x, int y, uint8_t v)
+{
+    icon_set(g, x, y, v);
+    icon_set(g, x + 1, y, v);
+    icon_set(g, x, y + 1, v);
+    icon_set(g, x + 1, y + 1, v);
+}
+
+static void icon_ball(uint8_t g[ICON_H][ICON_W], int cx, int cy, uint8_t v)
+{
+    for (int y = cy - 3; y <= cy + 3; y++) {
+        for (int x = cx - 3; x <= cx + 3; x++) {
+            if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= 4) {
+                icon_set(g, x, y, v);
+            }
+        }
+    }
+}
+
+static void icon_arcs(uint8_t g[ICON_H][ICON_W], int cx, int cy, int a0, int a1, uint8_t v)
+{
+    static const int radii[3] = {5, 9, 13};
+    for (int i = 0; i < 3; i++) {
+        for (int a = a0; a <= a1; a += 5) {
+            const float rad = (float)a * 3.14159265f / 180.0f;
+            const int x = (int)roundf((float)cx + (float)radii[i] * cosf(rad));
+            const int y = (int)roundf((float)cy - (float)radii[i] * sinf(rad));
+            icon_block(g, x, y, v);
+        }
+    }
+}
+
+static void icon_single(uint8_t g[ICON_H][ICON_W])
+{
+    memset(g, 0, ICON_H * ICON_W);
+    for (int x = 4; x < 12; x++) {
+        icon_set(g, x, 28, 1);
+        icon_set(g, x, 29, 1);
+    }
+    for (int y = 16; y < 29; y++) {
+        icon_set(g, 7, y, 1);
+        icon_set(g, 8, y, 1);
+    }
+    icon_ball(g, 8, 14, 1);
+    icon_arcs(g, 8, 14, 20, 80, 1);
+}
+
+static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode)
+{
+    icon_single(g);
+    if (mode == 0) {
+        return;
+    }
+
+    if (mode == 1) {
+        // antenna diversity: mirrored ball + left-hand signal
+        icon_ball(g, 7, 14, 1);
+        icon_arcs(g, 6, 14, 100, 160, 1);
+        return;
+    }
+
+    // true diversity: pixel mirror about x = 5.5, minus the two bridge pixels
+    uint8_t m[ICON_H][ICON_W];
+    memcpy(m, g, sizeof(m));
+    for (int y = 0; y < ICON_H; y++) {
+        for (int x = 0; x < ICON_W; x++) {
+            if (m[y][x]) {
+                icon_set(g, 11 - x, y, 1);
+            }
+        }
+    }
+    icon_set(g, 5, 14, 0);
+    icon_set(g, 6, 14, 0);
+
+    if (mode == 2) {
+        return;
+    }
+
+    // Gemini: right antenna rod + ball in orange
+    for (int y = 16; y <= 27; y++) {
+        icon_set(g, 7, y, 2);
+        icon_set(g, 8, y, 2);
+    }
+    for (int y = 11; y <= 17; y++) {
+        for (int x = 5; x <= 11; x++) {
+            if ((x - 8) * (x - 8) + (y - 14) * (y - 14) <= 4 && g[y][x] != 0) {
+                g[y][x] = 2;
+            }
+        }
+    }
+
+    if (mode == 4) {
+        // GemX: X over the rods, left half orange, right half white
+        for (int y = 14; y <= 24; y++) {
+            const int t = y - 14;
+            const int xs[2] = {t, 10 - t};
+            for (int k = 0; k < 2; k++) {
+                for (int dy = 0; dy <= 1; dy++) {
+                    for (int dx = 0; dx <= 1; dx++) {
+                        const int px = xs[k] + dx;
+                        icon_set(g, px, y + dy, (px <= 5) ? 2 : 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void draw_antenna_icon(int ox, int oy, uint8_t mode)
+{
+    static uint8_t g[ICON_H][ICON_W];
+    icon_build(g, mode);
+    for (int y = 0; y < ICON_H; y++) {
+        for (int x = 0; x < ICON_W; x++) {
+            if (g[y][x]) {
+                v2_display_pixel(ox + x, oy + y, g[y][x] == 2 ? V2_ORANGE : V2_WHITE);
+            }
+        }
+    }
+}
+
+static void box_text(int x0, int w, int y, const char *text, int scale, v2_color_t color)
+{
+    v2_display_text(x0 + (w - v2_display_text_width(text, scale)) / 2, y, text, scale, color);
+}
+
+static void format_baud(char *buf, size_t len, uint32_t baud)
+{
+    if (baud >= 1000000UL) {
+        const uint32_t whole = baud / 1000000UL;
+        const uint32_t frac = (baud % 1000000UL) / 10000UL;   // hundredths
+        if (frac == 0) {
+            snprintf(buf, len, "%luM", (unsigned long)whole);
+        } else if (frac % 10 == 0) {
+            snprintf(buf, len, "%lu.%luM", (unsigned long)whole, (unsigned long)(frac / 10));
+        } else {
+            snprintf(buf, len, "%lu.%02luM", (unsigned long)whole, (unsigned long)frac);
+        }
+    } else if (baud >= 1000UL) {
+        const uint32_t whole = baud / 1000UL;
+        const uint32_t frac = (baud % 1000UL) / 10UL;         // tenths/hundredths
+        if (frac == 0) {
+            snprintf(buf, len, "%luK", (unsigned long)whole);
+        } else if (frac % 10 == 0) {
+            snprintf(buf, len, "%lu.%luK", (unsigned long)whole, (unsigned long)(frac / 10));
+        } else {
+            snprintf(buf, len, "%lu.%02luK", (unsigned long)whole, (unsigned long)frac);
+        }
+    } else {
+        snprintf(buf, len, "%lu", (unsigned long)baud);
+    }
+}
+
+// Split a device name into at most max_lines rows of max_chars characters.
+static int wrap_name(const char *name, int max_chars, char out[][24], int max_lines)
+{
+    int n = 0;
+    const char *p = name;
+    while (*p && n < max_lines) {
+        while (*p == ' ') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const int len = (int)strlen(p);
+        int take;
+        if (len <= max_chars) {
+            take = len;
+        } else {
+            take = max_chars;
+            for (int k = max_chars; k > 0; k--) {
+                if (p[k] == ' ') {
+                    take = k;
+                    break;
+                }
+            }
+        }
+        int c = 0;
+        for (int k = 0; k < take && c < 23; k++) {
+            out[n][c++] = p[k];
+        }
+        while (c > 0 && out[n][c - 1] == ' ') {
+            c--;
+        }
+        out[n][c] = 0;
+        n++;
+        p += take;
+        while (*p == ' ') {
+            p++;
+        }
+    }
+    if (n == 0) {
+        out[0][0] = 0;
+        n = 1;
+    }
+    return n;
+}
+
 static void draw_device(void)
 {
     v2_display_clear(V2_BG);
-    draw_topbar("DEVICE", s.status.connected ? V2_RED : V2_ORANGE,
-                s.params_loaded ? "READY" : "LOAD", V2_G3);
+    const bool module_ok = s.status.connected;
 
-    char buf[64];
-    v2_display_text_clip(6, 24, 234,
-                         s.status.device_name[0] ? s.status.device_name : "NO MODULE",
-                         2, s.status.device_name[0] ? V2_WHITE : V2_RED);
+    v2_display_fill(5, 6, 7, 7, V2_ORANGE);
+    v2_display_text(16, 2, "DEVICE", 2, V2_WHITE);
+    v2_display_text_right(236, 2, "RX", 2, s.rx_connected ? V2_ORANGE : V2_G3);
+    v2_display_hline(0, 19, LCD_H_RES, V2_G1);
 
-    snprintf(buf, sizeof(buf), "FW %u.%u.%u", s.status.fw_major, s.status.fw_minor,
-             s.status.fw_revision);
-    v2_display_text(6, 44, buf, 1, V2_G3);
-    v2_display_text_clip(6, 54, 234,
-                         s.status.protocol[0] ? s.status.protocol : "PROTOCOL UNKNOWN",
-                         1, V2_WHITE);
-
-    crsf_discovered_device_t dev;
-    if (crsf_driver_get_discovered_device_snapshot(s.status.active_device_id, &dev)) {
-        snprintf(buf, sizeof(buf), "SERIAL %08lX", (unsigned long)dev.serial_number);
-        v2_display_text(6, 64, buf, 1, V2_WHITE);
-        snprintf(buf, sizeof(buf), "FIELDS %u", (unsigned)dev.fldcnt);
-        v2_display_text(6, 74, buf, 1, V2_WHITE);
+    const char *name = (module_ok && s.status.device_name[0]) ? s.status.device_name
+                                                               : "NO MODULE";
+    char lines[3][24];
+    int nlines;
+    int ns;
+    if (!module_ok) {
+        ns = 2;
+        nlines = 2;
+        strcpy(lines[0], "NO");
+        strcpy(lines[1], "MODULE");
+    } else if (v2_display_text_width(name, 3) <= 146) {
+        ns = 3;
+        nlines = 1;
+        strncpy(lines[0], name, 23);
+        lines[0][23] = 0;
+    } else if (strlen(name) <= 24) {
+        ns = 2;
+        nlines = wrap_name(name, 12, lines, 2);
     } else {
-        v2_display_text(6, 64, "SERIAL ----", 1, V2_WHITE);
-        snprintf(buf, sizeof(buf), "FIELDS %u", crsf_params_get_count(MODULE_ID));
-        v2_display_text(6, 74, buf, 1, V2_WHITE);
+        ns = 1;
+        nlines = wrap_name(name, 12, lines, 3);
+    }
+    const int line_h = (ns == 3) ? 21 : (ns == 2 ? 14 : 7);
+    const int total_h = nlines * line_h + (nlines - 1) * 2;
+    const int name_top = 21 + (38 - total_h) / 2;
+    if (!module_ok) {
+        // top flush with the white model box, bottom grows with the text block
+        v2_display_fill(0, 21, 147, total_h + 8, V2_ORANGE);
+    }
+    for (int i = 0; i < nlines; i++) {
+        const int y = name_top + i * (line_h + 2);
+        const v2_color_t c = module_ok ? V2_ORANGE : V2_BG;
+        if (module_ok) {
+            // bold: repeat the pass right-ward to widen every stroke by 2 px
+            v2_display_text_clip(6, y, 146, lines[i], ns, c);
+            v2_display_text_clip(7, y, 146, lines[i], ns, c);
+            v2_display_text_clip(8, y, 146, lines[i], ns, c);
+        } else {
+            v2_display_text_clip(6, y, 146, lines[i], ns, c);
+        }
     }
 
-    snprintf(buf, sizeof(buf), "MODEL %u", (unsigned)crsf_driver_get_model_id());
-    v2_display_text(6, 84, buf, 1, V2_G3);
-    snprintf(buf, sizeof(buf), "RX %lu FRAMES", (unsigned long)s.status.rx_valid_frames);
-    v2_display_text(6, 94, buf, 1, V2_G3);
-    snprintf(buf, sizeof(buf), "RX BYTES %lu", (unsigned long)s.status.rx_total_bytes);
-    v2_display_text(6, 104, buf, 1, V2_G3);
-    snprintf(buf, sizeof(buf), "BAUD %lu", (unsigned long)crsf_driver_get_current_baudrate());
-    v2_display_text(6, 114, buf, 1, V2_G3);
-    snprintf(buf, sizeof(buf), "MODE %s IO%d %d", s.monitor ? "SILENT" : "MASTER",
-             (int)V2_MODE_GPIO, gpio_get_level(V2_MODE_GPIO));
-    v2_display_text(6, 124, buf, 1, V2_ORANGE);
+    const int label_y = 64;
+    v2_display_text(6, label_y, "RF", 1, V2_G3);
+    v2_display_text(6, label_y + 13, s.rf_band, 3, V2_WHITE);   // centred on the icon
+    v2_display_text(100, label_y, "ANT", 1, V2_G3);
+    if (module_ok) {
+        draw_antenna_icon(100, 72, s.rf_ant);
+    } else {
+        v2_display_fill(100, 86, 32, 2, V2_WHITE);   // "--" placeholder
+    }
+
+    char buf[24];
+    snprintf(buf, sizeof(buf), "FW %u.%u.%u", s.status.fw_major, s.status.fw_minor,
+             s.status.fw_revision);
+    v2_display_text(6, 108, buf, 1, V2_G3);
+    format_baud(buf, sizeof(buf), crsf_driver_get_current_baudrate());
+    char baud_line[32];
+    snprintf(baud_line, sizeof(baud_line), "BAUD %s", buf);
+    v2_display_text(6, 120, baud_line, 1, V2_G3);
+
+    v2_display_fill(150, 21, 90, 114, V2_WHITE);
+    box_text(150, 90, 26, "MODEL", 1, V2_BG);
+    int ms = 6;
+    if (module_ok) {
+        snprintf(buf, sizeof(buf), "%02u", (unsigned)(crsf_driver_get_model_id() % 64));
+    } else {
+        strcpy(buf, "--");
+    }
+    box_text(150, 90, 42 + (42 - ms * 7) / 2, buf, ms, module_ok ? V2_ORANGE : V2_G3);
+    box_text(150, 90, 96, "PRESS", 1, V2_BG);
+    box_text(150, 90, 108, "TO", 1, V2_BG);
+    box_text(150, 90, 120, "SELECT", 1, V2_BG);
+}
+
+static void draw_model(void)
+{
+    v2_display_clear(V2_BG);
+    v2_display_fill(5, 6, 7, 7, V2_ORANGE);
+    v2_display_text(16, 2, "MODEL ID", 2, V2_WHITE);
+    v2_display_text_right(236, 2, "0-63", 2, V2_G3);
+    v2_display_hline(0, 19, LCD_H_RES, V2_G1);
+
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02u", (unsigned)s.model_sel);
+    v2_display_text_center(33, buf, 7, V2_WHITE);
+
+    if (s.status.connected) {
+        snprintf(buf, sizeof(buf), "CURRENT %02u",
+                 (unsigned)(crsf_driver_get_model_id() % 64));
+    } else {
+        strcpy(buf, "CURRENT --");
+    }
+    v2_display_text_center(93, buf, 1, V2_G3);
+
+    v2_display_hline(0, 114, LCD_H_RES, V2_G1);
+    v2_display_text(6, 126, "HOLD < BACK", 1, V2_G2);
+    v2_display_text_right(234, 126, "OK SEND", 1, V2_G2);
 }
 
 static void draw_menu(void)
@@ -1431,6 +1797,7 @@ static void draw_scene(void)
     case SC_SCOPE: draw_scope(); break;
     case SC_HOPS: draw_hops(); break;
     case SC_DEVICE: draw_device(); break;
+    case SC_MODEL: draw_model(); break;
     case SC_MENU: draw_menu(); break;
     case SC_VALUE: draw_value(); break;
     case SC_STREDIT: draw_stredit(); break;
@@ -1449,19 +1816,7 @@ static void draw_scene(void)
 
 static void go_home(void)
 {
-    s.scene = s.monitor ? SC_MON_HOME : SC_DASH;
-    s.scene_ms = now_ms();
-}
-
-static void master_page_step(int dir)
-{
-    static const scene_t pages[] = {SC_DASH, SC_LINK, SC_SCOPE, SC_HOPS, SC_DEVICE};
-    int idx = 0;
-    for (int i = 0; i < 5; i++) {
-        if (pages[i] == s.scene) idx = i;
-    }
-    idx = (idx + dir + 5) % 5;
-    s.scene = pages[idx];
+    s.scene = s.monitor ? SC_MON_HOME : SC_DEVICE;
     s.scene_ms = now_ms();
 }
 
@@ -1866,6 +2221,32 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
+    if (s.scene == SC_MODEL) {
+        // LEFT/RIGHT adjust (long LEFT backs out), CENTER sends, long CENTER drops.
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            if (longp && ev->key == V2_KEY_LEFT) {
+                s.scene = SC_DEVICE;
+                return;
+            }
+            if (press || repeat) {
+                const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
+                s.model_sel = (uint8_t)((s.model_sel + d + 64) % 64);
+                if (press) {
+                    ESP_LOGI(TAG, "model key=%s sel=%u", v2_key_name(ev->key), s.model_sel);
+                }
+            }
+        } else if (ev->key == V2_KEY_CENTER) {
+            if (longp) {
+                s.scene = SC_DEVICE;
+            } else if (press) {
+                crsf_driver_send_model_id(s.model_sel);
+                toast("MODEL SENT");
+                s.scene = SC_DEVICE;
+            }
+        }
+        return;
+    }
+
     if (s.scene == SC_STREDIT) {
         if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
             if (longp && ev->key == V2_KEY_LEFT) {
@@ -1956,24 +2337,28 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
-    if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
-        if (press || repeat) {
-            master_page_step(ev->key == V2_KEY_DOWN ? 1 : -1);
+    if (ev->key == V2_KEY_CENTER) {
+        if (longp) {
+            s.scene = SC_MENU;
+            s.menu_dir = 0;
+            s.menu_stack_n = 0;
+            s.scene_ms = now_ms();
+            if (crsf_params_is_loaded(MODULE_ID)) {
+                rebuild_menu();
+            }
+            if (!crsf_params_is_loaded(MODULE_ID) && !s.load_requested) {
+                crsf_driver_trigger_param_load();
+                s.load_requested = true;
+            }
+        } else if (press) {
+            if (!s.status.connected) {
+                toast("NO MODULE");
+                return;
+            }
+            s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
+            s.scene = SC_MODEL;
+            s.scene_ms = now_ms();
         }
-    } else if (ev->key == V2_KEY_CENTER && press) {
-        s.scene = SC_MENU;
-        s.menu_dir = 0;
-        s.menu_stack_n = 0;
-        s.scene_ms = now_ms();
-        if (crsf_params_is_loaded(MODULE_ID)) {
-            rebuild_menu();
-        }
-        if (!crsf_params_is_loaded(MODULE_ID) && !s.load_requested) {
-            crsf_driver_trigger_param_load();
-            s.load_requested = true;
-        }
-    } else if (ev->key == V2_KEY_LEFT && press && s.scene != SC_DASH) {
-        s.scene = SC_DASH;
     }
 }
 
@@ -2009,7 +2394,7 @@ static void poll_mode(uint32_t now)
     s.hist_count = 0;
     s.wf_head = 0;
     memset(s.wf, 0, sizeof(s.wf));
-    s.scene = raw ? SC_MON_HOME : SC_DASH;
+    s.scene = raw ? SC_MON_HOME : SC_DEVICE;
     s.scene_ms = now;
     ESP_LOGI(TAG, "mode: %s", raw ? "SILENT MONITOR" : "MASTER");
 }
@@ -2059,6 +2444,23 @@ static void poll_crsf(uint32_t now)
         }
     }
 
+    crsf_driver_get_elrs_status_snapshot(&s.elrs);
+    s.rx_connected = s.elrs.valid &&
+                     (TickType_t)(xTaskGetTickCount() - s.elrs.last_tick) <
+                         pdMS_TO_TICKS(3000) &&
+                     s.elrs.connected;
+
+    if ((int32_t)(now - s.rf_refresh_ms) >= 1000) {
+        s.rf_refresh_ms = now;
+        refresh_rf_info();
+    }
+
+    if (!s.monitor && s.status.connected && s.scene == SC_DEVICE &&
+        time_due(now, s.next_rx_req_ms)) {
+        s.next_rx_req_ms = now + V2_RX_STATUS_INTERVAL_MS;
+        crsf_driver_request_elrs_status();
+    }
+
     if (s.monitor) {
         return;
     }
@@ -2076,6 +2478,7 @@ static void poll_crsf(uint32_t now)
         if (s.menu_n > 0) {
             s.menu_sel = keep < s.menu_n ? keep : s.menu_n - 1;
         }
+        refresh_rf_info();
         toast("PARAMS READY");
     }
 

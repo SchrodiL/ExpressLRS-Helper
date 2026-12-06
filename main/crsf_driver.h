@@ -92,6 +92,19 @@ typedef struct {
 	uint8_t last_type;
 } crsf_monitor_t;
 
+// ELRS status frame (0x2E): module -> handset, sent on request (param 0 = 0).
+typedef struct {
+	bool valid;
+	bool connected;       // bit0: module has an RF link with the receiver
+	bool model_mismatch;  // bit2
+	bool armed;           // bit3
+	uint8_t flags;
+	uint8_t pkts_bad;
+	uint16_t pkts_good;
+	char message[24];
+	TickType_t last_tick;
+} crsf_elrs_status_t;
+
 esp_err_t crsf_driver_init(void);
 // CRSF-task internal view (not thread safe). UI tasks must use the snapshots below.
 const crsf_status_t *crsf_driver_get_status(void);
@@ -118,6 +131,8 @@ void crsf_driver_set_channels(const uint16_t channels[CRSF_CHANNELS_COUNT]);
 void crsf_driver_get_channels(uint16_t out[CRSF_CHANNELS_COUNT]);
 void crsf_driver_set_model_id(uint8_t model_id);
 uint8_t crsf_driver_get_model_id(void);
+// Update the model ID and send the 0x32 model frame on the next TX slot.
+void crsf_driver_send_model_id(uint8_t model_id);
 
 int crsf_driver_send_frame_blocking(const uint8_t *buf, size_t len);
 void crsf_driver_poll_rx(void);
@@ -136,6 +151,10 @@ bool crsf_driver_is_listen_only(void);
 // Link statistics / passive monitor snapshots for the UI task.
 void crsf_driver_get_link_stats_snapshot(crsf_link_stats_t *out);
 void crsf_driver_get_monitor_snapshot(crsf_monitor_t *out);
+
+// ELRS status (0x2E). Request it with a parameter-0 write of value 0.
+bool crsf_driver_request_elrs_status(void);
+void crsf_driver_get_elrs_status_snapshot(crsf_elrs_status_t *out);
 
 // Queue a 0x2D parameter write for the next CRSF slot.
 bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
