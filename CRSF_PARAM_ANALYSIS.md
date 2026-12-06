@@ -33,7 +33,7 @@ typedef enum {
     PARAM_FIELD_INT32 = 5,         // 32位有符号整数
     PARAM_FIELD_UINT64 = 6,        // 64位无符号整数
     PARAM_FIELD_INT64 = 7,         // 64位有符号整数
-    PARAM_FIELD_FLOAT = 8,         // IEEE 754 32位浮点数
+    PARAM_FIELD_FLOAT = 8,         // int32 大端 value/min/max/default + 小数位 + step
     PARAM_FIELD_SELECT = 9,        // 选项列表（TEXT_SELECTION）
     PARAM_FIELD_STRING = 10,       // 字符串类型
     PARAM_FIELD_FOLDER = 11,       // 文件夹类型
@@ -254,6 +254,13 @@ def ParseField(payload):
 
 ---
 
+> **更正（2026-11）**：CRSF 多字节参数在线上是 **大端（MSB first）**，见 `crsf.md`
+> "Endianness: Big endian"；FLOAT 不是 IEEE-754，而是 int32 大端的
+> value/min/max/default + 1 字节小数位 + int32 大端 step + 单位字符串。
+> 下文部分旧示例标注为"小端/IEEE-754"，以 `main/crsf_params.c` 当前实现与 `crsf.md` 为准。
+
+---
+
 ## 5. 参数值的数据类型处理
 
 ### C语言实现 (`crsf_params_parse_field_payload`)：
@@ -304,7 +311,7 @@ case PARAM_FIELD_INT8: {
 }
 ```
 
-#### UINT16/INT16 类型（小端字节序）：
+#### UINT16/INT16 类型（大端字节序）：
 ```c
 case PARAM_FIELD_UINT16: {
     if (offset + 2 <= payload_len) {
@@ -340,7 +347,7 @@ case PARAM_FIELD_INT16: {
 }
 ```
 
-#### FLOAT 类型（IEEE 754 32位，小端字节序）：
+#### FLOAT 类型（int32 大端 + 小数位 + step）：
 ```c
 case PARAM_FIELD_FLOAT: {
     // 当前值（4字节）
@@ -382,7 +389,7 @@ case PARAM_FIELD_FLOAT: {
 
 #### 辅助函数：
 ```c
-// 读16位小端无符号整数
+// 读16位大端无符号整数
 static uint16_t crsf_read_u16_le(const uint8_t *data, size_t offset, size_t max_len)
 {
     if (offset + 2 > max_len) return 0;
@@ -392,7 +399,7 @@ static uint16_t crsf_read_u16_le(const uint8_t *data, size_t offset, size_t max_
     );
 }
 
-// 读16位小端有符号整数
+// 读16位大端有符号整数
 static int16_t crsf_read_i16_le(const uint8_t *data, size_t offset, size_t max_len)
 {
     if (offset + 2 > max_len) return 0;
@@ -402,7 +409,7 @@ static int16_t crsf_read_i16_le(const uint8_t *data, size_t offset, size_t max_l
     );
 }
 
-// 读IEEE 754浮点数（小端）
+// 读 int32 大端（FLOAT 的 value/min/max/default 实际是缩放整数）
 static float crsf_read_float_le(const uint8_t *data, size_t offset, size_t max_len)
 {
     if (offset + 4 > max_len) return 0.0f;
@@ -731,4 +738,35 @@ typedef struct {
 | Python参考实现 | `edgetx-2.12.0/radio/util/crossfire-parse.py` | 帧解析的参考实现 |
 | C头文件 | `main/crsf_params.h` | 数据结构和API定义 |
 | C实现 | `main/crsf_params.c` | 完整的参数解析实现 |
+
+---
+
+## 11. 与上游最新实现对照（2026-11）
+
+对照来源：
+
+- 官方规范：[tbs-fpv/tbs-crsf-spec crsf.md](https://github.com/tbs-fpv/tbs-crsf-spec/blob/main/crsf.md)（main）
+- 主机侧参考：[ExpressLRS master `src/lua/elrs.lua`](https://github.com/ExpressLRS/ExpressLRS/blob/master/src/lua/elrs.lua)（r18）
+- 设备侧参考：[ExpressLRS master `CRSFEndpoint.cpp` / `CRSFParameters.h`](https://github.com/ExpressLRS/ExpressLRS/tree/master/src/lib/CrsfProtocol)
+- 电台侧参考：[EdgeTX `radio/src/telemetry/crossfire.cpp`、`radio/src/pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx)
+
+结论与差异：
+
+| 项目 | 上游最新行为 | 本项目 |
+|------|--------------|--------|
+| 多字节参数 | 大端（MSB first） | 已改为大端 |
+| FLOAT | int32 大端 value/min/max/default + 小数位 + int32 大端 step + 单位 | 一致；显示按 10^小数位 缩放 |
+| TEXT_SELECTION | 选项串 → value → min/max/default → 单位 | 一致（min/max/default 跳过不存） |
+| STRING | 字符串后可选 1 字节最大长度 | 已补 `string_max_len` |
+| chunk | `chunks_remaining` 为当前块之后的剩余块数；请求 chunk 从 0 开始 | 一致 |
+| 参数索引 | 0 可选为 root folder；实际字段 1..fields_count；无应答从 1 开始 | 请求 0..fields_count；连续 3 次无应答跳过 |
+| handset origin | ELRS Lua r18 由 0xEF 改为 0xEA | 一直使用 0xEA |
+| 0x32 Model Select | 0x32/0x10/0x05 + 双 CRC（0xBA 后 0xD5） | 一致 |
+| 0x29 版本字段 | `name, serial, hw, fw, params_total, param_version`，版本字节在 `14+n..16+n` | 一致 |
+| 0x2D 写 | [dest][origin][param][value...][crc]；FLOAT/SELECT/STRING 回 0x2D 确认，COMMAND 回 0x2B | 构造已一致；确认帧处理尚未接入（等 UI 写入功能） |
+| 0x2C/0x2D 首字节 | 规范允许 0xC8（串口 sync）或设备地址 0xEE；ELRS 两者都接受 | 使用 0xC8 |
+| 波特率 | EdgeTX 公开表 6 档；ELRS 内部自动协商另含 2250000 | 与 EdgeTX 6 档一致（未加 2.25M） |
+
+最新规范新增、但本项目尚未使用的帧：0x15 Link Statistics Repeater、0x23 GPS Home、0x32 的新命令（Factory Reset 等），以及 0x14 双天线字段的补充说明。这些属于后续功能，不影响参数读写。
+
 

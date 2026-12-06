@@ -1,0 +1,63 @@
+#pragma once
+
+// New board (ELRS helper V2): ST7789V 240x135 SPI, 3.3V 5-way key ladder,
+// SW3 bypass/master switch.
+#include "../user_config.h"
+
+#include "driver/gpio.h"
+#include "hal/spi_types.h"
+#include "esp_adc/adc_oneshot.h"
+
+// ---- Display: ST7789V 240x135 over 4-wire SPI ----
+#define LCD_SPI_HOST          SPI2_HOST
+#define LCD_PIN_SCLK          GPIO_NUM_6
+#define LCD_PIN_MOSI          GPIO_NUM_5
+#define LCD_PIN_CS            GPIO_NUM_10
+#define LCD_PIN_DC            GPIO_NUM_4
+#define LCD_PIN_RST           GPIO_NUM_1
+#define LCD_PIN_BL            GPIO_NUM_3
+#define LCD_H_RES             240
+#define LCD_V_RES             135
+#define LCD_PIXEL_CLOCK_HZ    (40 * 1000 * 1000)
+#define LCD_BL_ACTIVE_HIGH    1
+// 1.14" 135x240 glass on a 240x320 controller: native offsets are 52/40.
+// With swap_xy the draw axes are exchanged, so the gaps swap as well.
+#define LCD_SWAP_XY           1
+#define LCD_X_GAP             40
+#define LCD_Y_GAP             52
+#define LCD_MIRROR_X          0
+#define LCD_MIRROR_Y          1   // 240x135 landscape: MADCTL = MV|MY (rotation 3)
+#define LCD_INVERT_COLOR      1
+#define LCD_USE_LITTLE_ENDIAN 1
+
+// ---- Five-way key (SW2) ----
+#define V2_KEY_GPIO          GPIO_NUM_2
+#define V2_KEY_ADC_CHANNEL   ADC_CHANNEL_2  // GPIO2 / ADC1_CH2
+#define V2_KEY_ADC_UNIT      ADC_UNIT_1
+// Raw ADC above this is treated as "no key" (idle ~4095). Between the
+// centres everything is mapped to the nearest one, no dead zones.
+#define V2_KEY_IDLE_ABOVE   3300
+#define V2_KEY_DEBOUNCE     3
+// 1 = stream the raw ADC on the console at 10 Hz (calibration aid).
+#define V2_KEY_LOG_ADC      1
+// 1 = start-up wiring probe (drives the pin); hardware debugging only.
+#define V2_KEY_PROBE        0
+#define V2_KEY_LONG_MS      800
+#define V2_KEY_REPEAT_MS    140
+#define V2_KEY_REPEAT_DELAY_MS 500
+
+// ---- Bypass / master switch (SW3, first pole) ----
+#define V2_MODE_GPIO         GPIO_NUM_7
+#define V2_MODE_BYPASS_LEVEL 0
+#define V2_LISTEN_BAUDRATE   400000
+
+// ---- UI timing ----
+#define V2_UI_TICK_MS        20
+#define V2_UI_FRAME_MS       100
+#define V2_UI_SPLASH_MS      1200
+#define V2_UI_HISTORY_LEN    120
+#define V2_UI_HISTORY_MS     250
+#define V2_UI_STALE_MS       2000
+
+// 1 = dump the whole CRSF parameter tree on every load (debug).
+#define V2_UI_DUMP_PARAMS    0

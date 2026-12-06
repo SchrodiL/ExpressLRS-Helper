@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -10,3 +11,6 @@ esp_err_t halfduplex_uart_set_baudrate(uint32_t baudrate);
 uint32_t halfduplex_uart_get_baudrate(void);
 int halfduplex_uart_send_blocking(const uint8_t *buf, size_t len);
 int halfduplex_uart_read_bytes(uint8_t *buf, size_t max_len);
+
+// Line polarity. S.Port (external module bay single wire) is inverted.
+bool halfduplex_uart_get_inverted(void);

@@ -1,0 +1,2184 @@
+#include "v2_ui.h"
+
+#include <ctype.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+
+#include "esp_log.h"
+
+#include "crsf_driver.h"
+#include "crsf_params.h"
+#include "halfduplex_uart.h"
+
+#include "qrcodegen.h"
+#include "v2_config.h"
+#include "v2_display.h"
+#include "v2_key.h"
+
+static const char *TAG = "ui";
+
+#define MODULE_ID 0xEE
+#define RADIO_ID  0xEA
+#define MENU_MAX  64
+#define MENU_ID_RELOAD 0xFD
+#define MENU_ID_BACK   0xFE
+#define MENU_ID_ALL    0xFC
+#define MENU_DIR_ALL   0xFF
+#define MENU_STACK_MAX 8
+
+// Reference layout is 160x80; this panel is 240x135, so most sizes below are
+// the reference geometry scaled by ~1.5 and rounded to the 5x7 font grid.
+#define HDR_H   20
+
+typedef enum {
+    SC_SPLASH = 0,
+    SC_DASH,
+    SC_LINK,
+    SC_SCOPE,
+    SC_HOPS,
+    SC_DEVICE,
+    SC_MENU,
+    SC_VALUE,
+    SC_STREDIT,
+    SC_BIND,
+    SC_WIFI,
+    SC_MON_HOME,
+    SC_MON_STATS,
+    SC_MON_CHANNELS,
+    SC_MON_RAW,
+    SC_MON_DEVICE,
+} scene_t;
+
+typedef struct {
+    bool monitor;
+    scene_t scene;
+    uint32_t scene_ms;
+    uint32_t splash_until;
+    uint32_t last_draw_ms;
+    uint32_t last_poll_ms;
+    uint32_t last_hist_ms;
+    uint32_t last_fps_ms;
+
+    crsf_status_t status;
+    crsf_link_stats_t link;
+    crsf_monitor_t mon;
+    uint32_t prev_radio_frames;
+    uint32_t prev_module_frames;
+    uint32_t radio_fps;
+    uint32_t module_fps;
+    uint32_t listen_baud;
+
+    uint8_t hist_lq[V2_UI_HISTORY_LEN];
+    uint8_t hist_r1[V2_UI_HISTORY_LEN];
+    uint8_t hist_r2[V2_UI_HISTORY_LEN];
+    uint16_t hist_head;
+    uint16_t hist_count;
+
+    uint8_t wf[16][60];
+    uint8_t wf_head;
+
+    bool params_loaded;
+    bool load_requested;
+    bool rebuild_pending;
+    bool reload_scheduled;
+    uint32_t reload_due_ms;
+    uint32_t params_rev;
+    uint8_t menu_ids[MENU_MAX];
+    char menu_names[MENU_MAX][24];
+    int menu_n;
+    int menu_sel;
+    int menu_top;
+    uint8_t menu_dir;
+    uint8_t menu_stack_dir[MENU_STACK_MAX];
+    uint8_t menu_stack_sel[MENU_STACK_MAX];
+    uint8_t menu_stack_n;
+    int16_t id_rate;
+    int16_t id_power;
+    int16_t id_tlm;
+    int16_t id_temp;
+    int16_t id_dynamic;
+
+    uint8_t edit_id;
+    crsf_param_field_t edit_field;
+    int32_t edit_raw;
+    int32_t edit_sel;
+    int edit_orig_frac;
+    int edit_orig_sel;
+    char edit_str[64];
+    uint8_t edit_pos;
+    uint8_t edit_max;
+    char toast[32];
+    uint32_t toast_until;
+} ui_state_t;
+
+static ui_state_t s;
+
+static void draw_stredit(void);
+
+// ---------------------------------------------------------------- helpers
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static bool time_due(uint32_t now, uint32_t deadline)
+{
+    return (int32_t)(now - deadline) >= 0;
+}
+
+static void toast(const char *text)
+{
+    strncpy(s.toast, text, sizeof(s.toast) - 1);
+    s.toast[sizeof(s.toast) - 1] = '\0';
+    s.toast_until = now_ms() + 1200;
+}
+
+static void schedule_param_refresh(void)
+{
+    s.reload_scheduled = true;
+    s.reload_due_ms = now_ms() + 600;
+}
+
+static bool link_fresh(void)
+{
+    return s.link.valid &&
+           (TickType_t)(xTaskGetTickCount() - s.link.last_tick) < pdMS_TO_TICKS(V2_UI_STALE_MS);
+}
+
+static TickType_t monitor_last_tick(void)
+{
+    const TickType_t a = s.mon.last_radio_tick;
+    const TickType_t b = s.mon.last_module_tick;
+    return (TickType_t)(a - b) > 0x80000000U ? b : a;
+}
+
+static bool monitor_fresh(void)
+{
+    return s.mon.total_frames > 0 &&
+           (TickType_t)(xTaskGetTickCount() - monitor_last_tick()) < pdMS_TO_TICKS(V2_UI_STALE_MS);
+}
+
+static bool rc_fresh(void)
+{
+    return s.mon.channels_valid &&
+           (TickType_t)(xTaskGetTickCount() - s.mon.last_radio_tick) < pdMS_TO_TICKS(V2_UI_STALE_MS);
+}
+
+static void fmt_baud(uint32_t baud, char *out, size_t n)
+{
+    if (baud % 1000000U == 0U) {
+        snprintf(out, n, "%luM", (unsigned long)(baud / 1000000U));
+    } else if (baud >= 1000000U) {
+        const uint32_t whole = baud / 1000000U;
+        const uint32_t frac = (baud % 1000000U) / 10000U;
+        if (frac % 10U == 0U) {
+            snprintf(out, n, "%lu.%01luM", (unsigned long)whole,
+                     (unsigned long)(frac / 10U));
+        } else {
+            snprintf(out, n, "%lu.%02luM", (unsigned long)whole,
+                     (unsigned long)frac);
+        }
+    } else {
+        snprintf(out, n, "%luK", (unsigned long)(baud / 1000U));
+    }
+}
+
+static void fmt_age(TickType_t tick, char *out, size_t n)
+{
+    if (tick == 0) {
+        snprintf(out, n, "--");
+        return;
+    }
+    const uint32_t age = (uint32_t)(xTaskGetTickCount() - tick) * portTICK_PERIOD_MS;
+    if (age < 1000U) {
+        snprintf(out, n, "%lums", (unsigned long)age);
+    } else {
+        snprintf(out, n, "%lu.%lus", (unsigned long)(age / 1000U),
+                 (unsigned long)((age % 1000U) / 100U));
+    }
+}
+
+static const char *rf_mode_name(uint8_t mode)
+{
+    static const char *names[] = {
+        "4Hz", "25Hz", "50Hz", "100Hz", "150Hz", "200Hz",
+        "250Hz", "500Hz", "1K", "2K", "4K", "8K",
+    };
+    return mode < sizeof(names) / sizeof(names[0]) ? names[mode] : "?";
+}
+
+static const char *power_name(uint8_t level)
+{
+    static const char *names[] = {
+        "0mW", "10mW", "25mW", "50mW", "100mW", "250mW",
+        "500mW", "1W", "2W", "3W", "4W",
+    };
+    return level < sizeof(names) / sizeof(names[0]) ? names[level] : "?";
+}
+
+// ---------------------------------------------------------------- history
+
+static int hist_get(const uint8_t *hist, int i)
+{
+    const int start = (s.hist_head + V2_UI_HISTORY_LEN - s.hist_count) % V2_UI_HISTORY_LEN;
+    return hist[(start + i) % V2_UI_HISTORY_LEN];
+}
+
+static void hist_push(uint8_t lq, uint8_t r1, uint8_t r2)
+{
+    s.hist_lq[s.hist_head] = lq;
+    s.hist_r1[s.hist_head] = r1;
+    s.hist_r2[s.hist_head] = r2;
+    s.hist_head = (uint16_t)((s.hist_head + 1) % V2_UI_HISTORY_LEN);
+    if (s.hist_count < V2_UI_HISTORY_LEN) {
+        s.hist_count++;
+    }
+}
+
+static void wf_push(const uint16_t *channels)
+{
+    for (int r = 0; r < 16; r++) {
+        int v = channels[r];
+        if (v < 172) v = 172;
+        if (v > 1811) v = 1811;
+        s.wf[r][s.wf_head] = (uint8_t)((v - 172) * 255 / (1811 - 172));
+    }
+    s.wf_head = (uint8_t)((s.wf_head + 1) % 60);
+}
+
+// ---------------------------------------------------------------- params
+
+static bool name_contains(const char *name, const char *needle)
+{
+    const size_t nl = strlen(needle);
+    for (const char *p = name; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               toupper((unsigned char)p[i]) == toupper((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nl) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint8_t field_type(const crsf_param_field_t *f)
+{
+    return f->type & 0x7F;
+}
+
+static void dashboard_scan(void)
+{
+    s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (s.id_rate < 0 && name_contains(f.name, "RATE")) s.id_rate = id;
+        if (s.id_power < 0 && name_contains(f.name, "POWER") &&
+            !name_contains(f.name, "DYNAMIC")) s.id_power = id;
+        if (s.id_tlm < 0 && (name_contains(f.name, "TELEM") || name_contains(f.name, "TLM"))) {
+            s.id_tlm = id;
+        }
+        if (s.id_temp < 0 && name_contains(f.name, "TEMP")) s.id_temp = id;
+        if (s.id_dynamic < 0 && name_contains(f.name, "DYNAMIC")) s.id_dynamic = id;
+    }
+}
+
+static void menu_add(uint8_t id, const char *name)
+{
+    if (s.menu_n >= MENU_MAX) {
+        return;
+    }
+    s.menu_ids[s.menu_n] = id;
+    strncpy(s.menu_names[s.menu_n], name, sizeof(s.menu_names[0]) - 1);
+    s.menu_names[s.menu_n][sizeof(s.menu_names[0]) - 1] = '\0';
+    s.menu_n++;
+}
+
+#if V2_UI_DUMP_PARAMS
+static void dump_param_tree(void)
+{
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 0; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        ESP_LOGI(TAG, "P%02u par=%02u t=%02u hid=%d name=%s opts=%s val=%lu",
+                 id, f.parent, field_type(&f), f.hidden, f.name, f.values,
+                 (unsigned long)f.value);
+    }
+}
+#endif
+
+static void rebuild_menu(void)
+{
+    if (s.menu_dir != 0 && s.menu_dir != MENU_DIR_ALL) {
+        crsf_param_field_t df;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, s.menu_dir, &df) ||
+            field_type(&df) != PARAM_FIELD_FOLDER) {
+            s.menu_dir = 0;
+            s.menu_stack_n = 0;
+        }
+    }
+
+    s.menu_n = 0;
+    s.menu_sel = 0;
+    s.menu_top = 0;
+    dashboard_scan();
+
+    if (s.menu_dir == 0) {
+        menu_add(MENU_ID_RELOAD, "RELOAD PARAMS");
+    } else {
+        menu_add(MENU_ID_BACK, "BACK");
+    }
+
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (f.hidden || f.name[0] == '\0' || f.parent != s.menu_dir) {
+            continue;
+        }
+        const uint8_t t = field_type(&f);
+        if (t == PARAM_FIELD_INFO || t == PARAM_FIELD_BACK ||
+            t == PARAM_FIELD_DEVICE || t == PARAM_FIELD_DEVICE_FOLDER ||
+            t == PARAM_FIELD_OUT_OF_RANGE ||
+            t == PARAM_FIELD_UINT64 || t == PARAM_FIELD_INT64) {
+            continue;
+        }
+        menu_add(id, f.name);
+    }
+
+    s.params_loaded = crsf_params_is_loaded(MODULE_ID);
+    ESP_LOGI(TAG, "menu dir %u: %d entries", (unsigned)s.menu_dir, s.menu_n);
+}
+
+static bool param_get(int16_t id, crsf_param_field_t *out)
+{
+    return id >= 0 && crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)id, out);
+}
+
+static int select_count(const char *values)
+{
+    if (!values || !values[0]) {
+        return 0;
+    }
+    int n = 1;
+    for (const char *p = values; *p; p++) {
+        if (*p == ';') {
+            n++;
+        }
+    }
+    return n;
+}
+
+static const char *select_option(const char *values, int idx, char *buf, size_t n)
+{
+    if (!values || idx < 0) {
+        return NULL;
+    }
+    const char *p = values;
+    int cur = 0;
+    while (*p && cur < idx) {
+        if (*p == ';') {
+            cur++;
+        }
+        p++;
+    }
+    if (cur != idx) {
+        return NULL;
+    }
+    const char *end = strchr(p, ';');
+    size_t len = end ? (size_t)(end - p) : strlen(p);
+    if (len >= n) {
+        len = n - 1;
+    }
+    memcpy(buf, p, len);
+    buf[len] = '\0';
+
+    // "500Hz(-105dBm)" -> "500Hz": drop a trailing parenthesised note.
+    char *paren = strrchr(buf, '(');
+    if (paren && len > 0 && buf[len - 1] == ')') {
+        *paren = 0;
+        len = (size_t)(paren - buf);
+        while (len > 0 && buf[len - 1] == ' ') {
+            buf[--len] = 0;
+        }
+    }
+
+    return buf;
+}
+
+static void param_value_text(const crsf_param_field_t *f, char *out, size_t n)
+{
+    const uint8_t type = field_type(f);
+    switch (type) {
+    case PARAM_FIELD_SELECT: {
+        char opt[40];
+        if (select_option(f->values, (int)f->value, opt, sizeof(opt))) {
+            snprintf(out, n, "%s", opt);
+        } else {
+            snprintf(out, n, "%u", (unsigned)f->value);
+        }
+        break;
+    }
+    case PARAM_FIELD_FLOAT:
+        snprintf(out, n, "%.*f", f->decimals, (double)f->float_value);
+        break;
+    case PARAM_FIELD_INT8:
+        snprintf(out, n, "%d", (int)(int8_t)f->value);
+        break;
+    case PARAM_FIELD_UINT8:
+        snprintf(out, n, "%u", (unsigned)(uint8_t)f->value);
+        break;
+    case PARAM_FIELD_INT16:
+        snprintf(out, n, "%d", (int)(int16_t)f->value);
+        break;
+    case PARAM_FIELD_UINT16:
+        snprintf(out, n, "%u", (unsigned)(uint16_t)f->value);
+        break;
+    case PARAM_FIELD_INT32:
+        snprintf(out, n, "%ld", (long)(int32_t)f->value);
+        break;
+    case PARAM_FIELD_UINT32:
+        snprintf(out, n, "%lu", (unsigned long)f->value);
+        break;
+    case PARAM_FIELD_COMMAND:
+        snprintf(out, n, "RUN");
+        break;
+    case PARAM_FIELD_STRING:
+        snprintf(out, n, "%s", f->string_value);
+        break;
+    case PARAM_FIELD_INFO:
+        snprintf(out, n, "%s", f->info_value);
+        break;
+    default:
+        snprintf(out, n, "?");
+        break;
+    }
+}
+
+// ---------------------------------------------------------------- primitives
+
+static void draw_line(int x0, int y0, int x1, int y1, v2_color_t color)
+{
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    const int sx = x0 < x1 ? 1 : -1;
+    const int sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+
+    while (1) {
+        v2_display_pixel(x0, y0, color);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        const int e2 = err * 2;
+        if (e2 > -dy) {
+            err -= dy;
+            x0 += sx;
+        }
+        if (e2 < dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+static void draw_circle(int cx, int cy, int r, v2_color_t color)
+{
+    int x = r;
+    int y = 0;
+    int err = 1 - r;
+    while (x >= y) {
+        v2_display_pixel(cx + x, cy + y, color);
+        v2_display_pixel(cx + y, cy + x, color);
+        v2_display_pixel(cx - y, cy + x, color);
+        v2_display_pixel(cx - x, cy + y, color);
+        v2_display_pixel(cx - x, cy - y, color);
+        v2_display_pixel(cx - y, cy - x, color);
+        v2_display_pixel(cx + y, cy - x, color);
+        v2_display_pixel(cx + x, cy - y, color);
+        y++;
+        if (err < 0) {
+            err += 2 * y + 1;
+        } else {
+            x--;
+            err += 2 * (y - x) + 1;
+        }
+    }
+}
+
+static void dotted_hline(int x, int y, int w, int on, int off, v2_color_t color)
+{
+    for (int i = 0; i < w; i += on + off) {
+        int len = w - i;
+        if (len > on) {
+            len = on;
+        }
+        v2_display_hline(x + i, y, len, color);
+    }
+}
+
+static void dotted_vline(int x, int y, int h, int on, int off, v2_color_t color)
+{
+    for (int i = 0; i < h; i += on + off) {
+        int len = h - i;
+        if (len > on) {
+            len = on;
+        }
+        v2_display_vline(x, y + i, len, color);
+    }
+}
+
+static void seg_bar(int x, int y, int w, int h, int segs, int filled,
+                    v2_color_t on, v2_color_t off)
+{
+    if (segs <= 0 || w <= 0) {
+        return;
+    }
+    int step = w / segs;
+    if (step < 3) {
+        step = 3;
+    }
+    int segw = step - 2;
+    if (segw < 1) {
+        segw = 1;
+    }
+    for (int i = 0; i < segs; i++) {
+        v2_display_fill(x + i * step, y, segw, h, i < filled ? on : off);
+    }
+}
+
+static void tri_left(int x, int y, v2_color_t color)
+{
+    for (int i = 0; i < 8; i++) {
+        v2_display_vline(x + i, y - i, 2 * i + 1, color);
+    }
+}
+
+static void draw_corner_brackets(void)
+{
+    const int m = 8;
+    const int arm = 12;
+    v2_display_hline(m, m, arm, V2_G2);
+    v2_display_vline(m, m, arm, V2_G2);
+    v2_display_hline(LCD_H_RES - m - arm, m, arm, V2_G2);
+    v2_display_vline(LCD_H_RES - m - 1, m, arm, V2_G2);
+    v2_display_hline(m, LCD_V_RES - m - 1, arm, V2_G2);
+    v2_display_vline(m, LCD_V_RES - m - arm, arm, V2_G2);
+    v2_display_hline(LCD_H_RES - m - arm, LCD_V_RES - m - 1, arm, V2_G2);
+    v2_display_vline(LCD_H_RES - m - 1, LCD_V_RES - m - arm, arm, V2_G2);
+}
+
+static void draw_noise(int x, int y, int w, int h)
+{
+    for (int yy = y; yy < y + h; yy += 3) {
+        for (int xx = x; xx < x + w; xx += 3) {
+            if (((xx * 7 + yy * 13) % 7) < 2) {
+                v2_display_pixel(xx, yy, V2_G2);
+            }
+        }
+    }
+}
+
+static void draw_topbar(const char *title, v2_color_t dot,
+                        const char *right, v2_color_t right_color)
+{
+    v2_display_fill(5, 6, 7, 7, dot);
+    v2_display_text(16, 2, title, 2, V2_WHITE);
+    if (right && right[0]) {
+        v2_display_text_right(236, 2, right, 2, right_color);
+    }
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
+}
+
+static void draw_ant_icon(int x, int y)
+{
+    v2_display_fill(x, y + 1, 5, 5, V2_WHITE);
+    v2_display_fill(x + 8, y + 1, 3, 2, V2_G2);
+    v2_display_fill(x + 8, y + 5, 3, 2, V2_G2);
+    v2_display_fill(x + 8, y + 9, 3, 2, V2_G2);
+}
+
+static void draw_value_right(int x_right, int y, const char *text, int min_x)
+{
+    int scale = 3;
+    if (x_right - v2_display_text_width(text, scale) < min_x) {
+        scale = 2;
+    }
+    if (x_right - v2_display_text_width(text, scale) < min_x) {
+        scale = 1;
+    }
+    v2_display_text_right(x_right, y, text, scale, V2_WHITE);
+}
+
+static void draw_toast(void)
+{
+    if (s.toast[0] == '\0' || time_due(now_ms(), s.toast_until)) {
+        return;
+    }
+    v2_display_fill(0, LCD_V_RES - 18, LCD_H_RES, 18, V2_PANEL);
+    v2_display_hline(0, LCD_V_RES - 18, LCD_H_RES, V2_ORANGE);
+    v2_display_text_center(LCD_V_RES - 13, s.toast, 1, V2_ORANGE);
+}
+
+static void draw_graph(int x, int y, int w, int h, const uint8_t *hist,
+                       int lo, int hi, bool zero_is_gap, v2_color_t color)
+{
+    if (s.hist_count < 2) {
+        return;
+    }
+    const int n = s.hist_count;
+    int prev_x = -1, prev_y = 0;
+    for (int i = 0; i < n; i++) {
+        const int v = hist_get(hist, i);
+        const int px = x + (int)((long)i * (w - 1) / (n - 1));
+        if (zero_is_gap && v == 0) {
+            prev_x = -1;
+            continue;
+        }
+        int py = y + (v - lo) * (h - 1) / (hi - lo);
+        if (py < y) py = y;
+        if (py >= y + h) py = y + h - 1;
+        if (prev_x >= 0) {
+            draw_line(prev_x, prev_y, px, py, color);
+        }
+        prev_x = px;
+        prev_y = py;
+    }
+}
+
+// ---------------------------------------------------------------- scenes
+
+static void draw_dash(void)
+{
+    v2_display_clear(V2_BG);
+    const bool fresh = link_fresh();
+    const bool have_module = s.status.connected || fresh;
+    crsf_param_field_t f;
+
+    char temp[16] = "";
+    if (param_get(s.id_temp, &f)) {
+        char t[12];
+        param_value_text(&f, t, sizeof(t));
+        snprintf(temp, sizeof(temp), "%sC", t);
+    }
+    draw_topbar(fresh ? "LINK" : (have_module ? "LINK" : "ACQUIRING"),
+                fresh ? V2_WHITE : V2_ORANGE, temp, V2_G3);
+
+    // Left: LQ block.
+    dotted_vline(112, 22, 84, 2, 4, V2_G1);
+    v2_display_text(6, 22, "LQ", 2, V2_G3);
+    const int lq = fresh ? s.link.uplink_lq : 0;
+    if (fresh) {
+        char num[8];
+        snprintf(num, sizeof(num), "%d", lq);
+        v2_display_text(2, 38, num, 6, V2_WHITE);
+    } else {
+        v2_display_text(2, 38, "---", 6, V2_G1);
+        v2_display_fill(28, 52, 22, 5, V2_G2);
+        v2_display_fill(58, 52, 22, 5, V2_G2);
+    }
+    seg_bar(4, 84, 104, 4, 16, fresh ? lq * 16 / 100 : 0, V2_WHITE, V2_G1);
+    if (!fresh) {
+        v2_display_fill(4 + 3 * 6, 84, 4, 4, V2_ORANGE);
+    }
+
+    char rssi[16];
+    if (fresh) {
+        snprintf(rssi, sizeof(rssi), "-%udBm", (unsigned)s.link.uplink_rssi1);
+    } else {
+        snprintf(rssi, sizeof(rssi), "NO SIGNAL");
+    }
+    v2_display_text(4, 92, rssi, 2, V2_G3);
+
+    // Right: rate / power / telem.
+    char rate[24] = "--";
+    char power[24] = "--";
+    char tlm[24] = "--";
+    if (param_get(s.id_rate, &f)) {
+        param_value_text(&f, rate, sizeof(rate));
+    } else if (fresh) {
+        snprintf(rate, sizeof(rate), "%s", rf_mode_name(s.link.rf_mode));
+    }
+    if (param_get(s.id_power, &f)) {
+        param_value_text(&f, power, sizeof(power));
+    } else if (fresh) {
+        snprintf(power, sizeof(power), "%s", power_name(s.link.tx_power));
+    }
+    if (param_get(s.id_tlm, &f)) {
+        param_value_text(&f, tlm, sizeof(tlm));
+    }
+
+    v2_display_text(118, 25, "RATE", 2, V2_G3);
+    draw_value_right(234, 20, rate, 170);
+    dotted_hline(118, 46, 118, 2, 4, V2_G1);
+
+    v2_display_text(118, 51, "PWR", 2, V2_G3);
+    int pwr_min_x = 158;
+    if (param_get(s.id_dynamic, &f)) {
+        char dyn[12];
+        param_value_text(&f, dyn, sizeof(dyn));
+        if (strcmp(dyn, "0") != 0 && strcasecmp(dyn, "OFF") != 0) {
+            v2_display_text(118 + 3 * 12 + 4, 51, "DYN", 1, V2_ORANGE);
+            pwr_min_x = 178;
+        }
+    }
+    draw_value_right(234, 48, power, pwr_min_x);
+    dotted_hline(118, 72, 118, 2, 4, V2_G1);
+
+    v2_display_text(118, 77, "TLM", 2, V2_G3);
+    draw_value_right(234, 74, tlm, 158);
+
+    // Bottom: RSSI history strip.
+    v2_display_hline(0, 110, LCD_H_RES, V2_G1);
+    if (fresh && s.hist_count > 1) {
+        draw_graph(4, 112, 226, 20, s.hist_r1, 20, 120, true, V2_WHITE);
+        v2_display_fill(232, 118, 4, 4, V2_ORANGE);
+    } else {
+        draw_noise(2, 112, 236, 20);
+        v2_display_text_center(114, "NO SIGNAL", 2, V2_G3);
+    }
+}
+
+static void draw_link_column(int x0, int x1, const char *label, bool fresh,
+                             int lq, const char *rssi, int snr)
+{
+    v2_display_text(x0, 22, label, 2, V2_G3);
+
+    char num[8];
+    snprintf(num, sizeof(num), "%d", lq);
+    v2_display_text(x0, 38, num, 5, fresh ? V2_WHITE : V2_G2);
+    v2_display_text(x0 + 3 * 30 + 2, 60, "LQ", 1, V2_G3);
+
+    seg_bar(x0, 76, x1 - x0, 4, 20, fresh ? lq * 20 / 100 : 0, V2_WHITE, V2_G1);
+
+    v2_display_text(x0, 84, "RSSI", 2, V2_G3);
+    v2_display_text_right(x1, 84, fresh ? rssi : "--", 2, V2_WHITE);
+
+    char sn[8];
+    snprintf(sn, sizeof(sn), "%d", snr);
+    v2_display_text(x0, 102, "SNR", 2, V2_G3);
+    v2_display_text_right(x1, 102, fresh ? sn : "--", 2, V2_WHITE);
+}
+
+static void draw_link(void)
+{
+    v2_display_clear(V2_BG);
+    const bool fresh = link_fresh();
+
+    v2_display_fill(5, 6, 7, 7, fresh ? V2_RED : V2_ORANGE);
+    v2_display_text(16, 2, "LINK", 2, V2_WHITE);
+    if (fresh) {
+        char ant[12];
+        snprintf(ant, sizeof(ant), "ANT %u", (unsigned)s.link.active_antenna + 1);
+        v2_display_text_right(220, 2, ant, 2, V2_RED);
+        draw_ant_icon(224, 5);
+    }
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
+
+    dotted_vline(120, 22, 108, 2, 4, V2_G1);
+
+    char rssi_up[16] = "--";
+    char rssi_dn[16] = "--";
+    if (fresh) {
+        snprintf(rssi_up, sizeof(rssi_up), "-%u/-%u",
+                 (unsigned)s.link.uplink_rssi1, (unsigned)s.link.uplink_rssi2);
+        snprintf(rssi_dn, sizeof(rssi_dn), "-%u", (unsigned)s.link.downlink_rssi);
+    }
+    draw_link_column(4, 114, "UPLINK", fresh, fresh ? s.link.uplink_lq : 0,
+                     rssi_up, s.link.uplink_snr);
+    draw_link_column(126, 236, "DOWNLINK", fresh, fresh ? s.link.downlink_lq : 0,
+                     rssi_dn, s.link.downlink_snr);
+}
+
+static void draw_scope(void)
+{
+    v2_display_clear(V2_BG);
+    const bool fresh = link_fresh();
+
+    v2_display_fill(5, 6, 7, 7, fresh ? V2_RED : V2_ORANGE);
+    v2_display_text(16, 2, "RSSI SCOPE", 2, V2_WHITE);
+    if (fresh) {
+        char v2[10], v1[10];
+        snprintf(v2, sizeof(v2), "-%u", (unsigned)s.link.uplink_rssi2);
+        snprintf(v1, sizeof(v1), "-%u", (unsigned)s.link.uplink_rssi1);
+        v2_display_text_right(236, 2, v2, 2, V2_WHITE);
+        v2_display_text_right(236 - v2_display_text_width(v2, 2) - 14, 2, v1, 2, V2_RED);
+    }
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
+
+    for (int x = 10; x < 236; x += 38) {
+        dotted_vline(x, 26, 100, 1, 3, V2_G1);
+    }
+    for (int y = 30; y <= 126; y += 24) {
+        dotted_hline(10, y, 224, 1, 3, V2_G1);
+    }
+    v2_display_text(12, 28, "-60", 1, V2_G3);
+    v2_display_text(12, 116, "-100", 1, V2_G3);
+
+    draw_graph(12, 30, 218, 94, s.hist_r1, 20, 120, true, V2_WHITE);
+    draw_graph(12, 30, 218, 94, s.hist_r2, 20, 120, true, V2_RED);
+}
+
+static void draw_hops(void)
+{
+    v2_display_clear(V2_BG);
+    v2_display_fill(5, 6, 7, 7, V2_RED);
+    v2_display_text(16, 2, "HOPS", 2, V2_WHITE);
+    draw_ant_icon(224, 5);
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
+
+    // Inactive RC channels over the recent samples (stand-in for weak hops,
+    // which the module does not expose over CRSF).
+    int weak = 0;
+    for (int r = 0; r < 16; r++) {
+        int mn = 255, mx = 0;
+        for (int c = 0; c < 8; c++) {
+            const int col = (s.wf_head + 60 - 1 - c) % 60;
+            const int v = s.wf[r][col];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        if (mx - mn < 4) {
+            weak++;
+        }
+    }
+
+    // Left: telemetry success.
+    v2_display_text(4, 22, "TLM OK", 1, V2_G3);
+    char tlm[8];
+    snprintf(tlm, sizeof(tlm), "%u", (unsigned)(link_fresh() ? s.link.downlink_lq : 0));
+    v2_display_text(4, 32, tlm, 5, link_fresh() ? V2_WHITE : V2_G2);
+    v2_display_text(4, 70, "%", 1, V2_G3);
+
+    // Right: channel summary.
+    v2_display_text_right(236, 18, "CHANNELS", 1, V2_G3);
+    v2_display_text_right(236, 26, s.mon.channels_valid ? "16" : "--", 4, V2_WHITE);
+    v2_display_text_right(236, 94, "WEAK", 1, V2_G3);
+    char weak_s[8];
+    snprintf(weak_s, sizeof(weak_s), "%d", weak);
+    v2_display_text_right(236, 102, weak_s, 4, V2_RED);
+
+    // Polar plot from the RC channel values.
+    const int cx = 112;
+    const int cy = 82;
+    draw_circle(cx, cy, 18, V2_G1);
+    draw_circle(cx, cy, 30, V2_G1);
+    draw_circle(cx, cy, 42, V2_G1);
+
+    static const int8_t cs[16] = {127, 117, 90, 49, 0, -49, -90, -117,
+                                  -127, -117, -90, -49, 0, 49, 90, 117};
+    static const int8_t sn[16] = {0, 49, 90, 117, 127, 117, 90, 49,
+                                  0, -49, -90, -117, -127, -117, -90, -49};
+    if (s.mon.channels_valid) {
+        for (int i = 0; i < 16; i++) {
+            int v = s.mon.channels[i];
+            if (v < 172) v = 172;
+            if (v > 1811) v = 1811;
+            int d = v - 992;
+            if (d < 0) d = -d;
+            const int len = 12 + d * 36 / 819;
+            draw_line(cx, cy, cx + (len * cs[i]) / 127, cy + (len * sn[i]) / 127,
+                      V2_WHITE);
+        }
+    }
+
+    draw_circle(cx, cy, 10, V2_G3);
+    v2_display_fill(cx - 2, cy - 2, 4, 4, V2_G3);
+}
+
+static void draw_device(void)
+{
+    v2_display_clear(V2_BG);
+    draw_topbar("DEVICE", s.status.connected ? V2_RED : V2_ORANGE,
+                s.params_loaded ? "READY" : "LOAD", V2_G3);
+
+    char buf[64];
+    v2_display_text_clip(6, 24, 234,
+                         s.status.device_name[0] ? s.status.device_name : "NO MODULE",
+                         2, s.status.device_name[0] ? V2_WHITE : V2_RED);
+
+    snprintf(buf, sizeof(buf), "FW %u.%u.%u", s.status.fw_major, s.status.fw_minor,
+             s.status.fw_revision);
+    v2_display_text(6, 44, buf, 1, V2_G3);
+    v2_display_text_clip(6, 54, 234,
+                         s.status.protocol[0] ? s.status.protocol : "PROTOCOL UNKNOWN",
+                         1, V2_WHITE);
+
+    crsf_discovered_device_t dev;
+    if (crsf_driver_get_discovered_device_snapshot(s.status.active_device_id, &dev)) {
+        snprintf(buf, sizeof(buf), "SERIAL %08lX", (unsigned long)dev.serial_number);
+        v2_display_text(6, 64, buf, 1, V2_WHITE);
+        snprintf(buf, sizeof(buf), "FIELDS %u", (unsigned)dev.fldcnt);
+        v2_display_text(6, 74, buf, 1, V2_WHITE);
+    } else {
+        v2_display_text(6, 64, "SERIAL ----", 1, V2_WHITE);
+        snprintf(buf, sizeof(buf), "FIELDS %u", crsf_params_get_count(MODULE_ID));
+        v2_display_text(6, 74, buf, 1, V2_WHITE);
+    }
+
+    snprintf(buf, sizeof(buf), "MODEL %u", (unsigned)crsf_driver_get_model_id());
+    v2_display_text(6, 84, buf, 1, V2_G3);
+    snprintf(buf, sizeof(buf), "RX %lu FRAMES", (unsigned long)s.status.rx_valid_frames);
+    v2_display_text(6, 94, buf, 1, V2_G3);
+    snprintf(buf, sizeof(buf), "RX BYTES %lu", (unsigned long)s.status.rx_total_bytes);
+    v2_display_text(6, 104, buf, 1, V2_G3);
+    snprintf(buf, sizeof(buf), "BAUD %lu", (unsigned long)crsf_driver_get_current_baudrate());
+    v2_display_text(6, 114, buf, 1, V2_G3);
+    snprintf(buf, sizeof(buf), "MODE %s IO%d %d", s.monitor ? "SILENT" : "MASTER",
+             (int)V2_MODE_GPIO, gpio_get_level(V2_MODE_GPIO));
+    v2_display_text(6, 124, buf, 1, V2_ORANGE);
+}
+
+static void draw_menu(void)
+{
+    v2_display_clear(V2_BG);
+    draw_corner_brackets();
+    dotted_vline(4, 8, 118, 2, 4, V2_G1);
+
+    if (s.menu_n == 0) {
+        v2_display_text_center(56, s.params_loaded ? "NO PARAMETERS" : "LOADING PARAMS",
+                               2, s.params_loaded ? V2_G3 : V2_ORANGE);
+        v2_display_text_center(120, "OK RELOAD", 1, V2_G2);
+        draw_toast();
+        return;
+    }
+
+    char now[40] = "";
+    char cnt[12];
+    char total[12];
+
+    const int prev = (s.menu_sel - 1 + s.menu_n) % s.menu_n;
+    const int next = (s.menu_sel + 1) % s.menu_n;
+
+    if (s.menu_dir == MENU_DIR_ALL) {
+        v2_display_text(26, 1, "ALL PARAMS", 1, V2_G3);
+    } else if (s.menu_dir != 0) {
+        crsf_param_field_t dirf;
+        if (crsf_params_get_field_snapshot(MODULE_ID, s.menu_dir, &dirf)) {
+            v2_display_text_clip(26, 1, 232, dirf.name, 1, V2_G3);
+        }
+    }
+
+    v2_display_text_clip(26, 10, 232, s.menu_names[prev], 2, V2_G2);
+
+    snprintf(cnt, sizeof(cnt), "%02d", s.menu_sel + 1);
+    snprintf(total, sizeof(total), "/%02d", s.menu_n);
+    v2_display_text(26, 28, cnt, 2, V2_RED);
+    v2_display_text(26 + v2_display_text_width(cnt, 2) + 2, 28, total, 2, V2_G1);
+
+    const int arrow_y = 56;
+    v2_display_hline(8, arrow_y, 10, V2_WHITE);
+    tri_left(18, arrow_y, V2_RED);
+    int name_scale = 3;
+    if (v2_display_text_width(s.menu_names[s.menu_sel], 3) > 200) {
+        name_scale = 2;
+    }
+    v2_display_text_clip(34, name_scale == 3 ? 46 : 50, 234,
+                         s.menu_names[s.menu_sel], name_scale, V2_WHITE);
+
+    crsf_param_field_t f;
+    if (s.menu_ids[s.menu_sel] == MENU_ID_RELOAD) {
+        snprintf(now, sizeof(now), "NOW RELOAD");
+    } else if (s.menu_ids[s.menu_sel] == MENU_ID_BACK) {
+        snprintf(now, sizeof(now), "< BACK");
+    } else if (crsf_params_get_field_snapshot(MODULE_ID, s.menu_ids[s.menu_sel], &f)) {
+        if (field_type(&f) == PARAM_FIELD_FOLDER) {
+            snprintf(now, sizeof(now), "ENTER >");
+        } else {
+            char val[32];
+            param_value_text(&f, val, sizeof(val));
+            snprintf(now, sizeof(now), "NOW %s", val);
+        }
+    }
+    if (now[0]) {
+        v2_display_text_clip(34, 78, 232, now, 2, V2_G3);
+    } else if (s.menu_n <= 1) {
+        v2_display_text(34, 78, "NO ITEMS IN FOLDER", 1, V2_ORANGE);
+    }
+
+    v2_display_text_clip(34, 102, 232, s.menu_names[next], 2, V2_G1);
+}
+
+static void format_edit_value(char *out, size_t n)
+{
+    const uint8_t type = field_type(&s.edit_field);
+    if (type == PARAM_FIELD_SELECT) {
+        char opt[40];
+        if (select_option(s.edit_field.values, (int)s.edit_sel, opt, sizeof(opt))) {
+            snprintf(out, n, "%s", opt);
+        } else {
+            snprintf(out, n, "%ld", (long)s.edit_sel);
+        }
+    } else if (type == PARAM_FIELD_FLOAT) {
+        const int32_t raw = s.edit_raw;
+        snprintf(out, n, "%.*f", s.edit_field.decimals,
+                 (double)raw / (double)(s.edit_field.decimals == 1 ? 10 :
+                                s.edit_field.decimals == 2 ? 100 :
+                                s.edit_field.decimals == 3 ? 1000 : 1));
+    } else if (type == PARAM_FIELD_INT8 || type == PARAM_FIELD_INT16 ||
+               type == PARAM_FIELD_INT32) {
+        snprintf(out, n, "%ld", (long)s.edit_raw);
+    } else {
+        snprintf(out, n, "%lu", (unsigned long)s.edit_raw);
+    }
+}
+
+static void draw_value(void)
+{
+    v2_display_clear(V2_BG);
+    v2_display_text_clip(6, 2, 196, s.edit_field.name, 2, V2_WHITE);
+
+    char cnt_cur[12];
+    char cnt_tot[12];
+    snprintf(cnt_cur, sizeof(cnt_cur), "%d", (int)(s.menu_sel + 1));
+    snprintf(cnt_tot, sizeof(cnt_tot), "/%d", (int)s.menu_n);
+    v2_display_text_right(236, 2, cnt_tot, 2, V2_WHITE);
+    v2_display_text_right(236 - v2_display_text_width(cnt_tot, 2) - 2, 2,
+                          cnt_cur, 2, V2_RED);
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G3);
+
+    char val[48];
+    format_edit_value(val, sizeof(val));
+    int scale = 4;
+    if (v2_display_text_width(val, 4) > 210) {
+        scale = 3;
+    }
+    v2_display_text_center(34, val, scale, V2_WHITE);
+
+    // Neighbour values clipped at the screen edges, like the reference.
+    const uint8_t type = field_type(&s.edit_field);
+    char left[32] = "";
+    char right[32] = "";
+    int frac = 0;
+    if (type == PARAM_FIELD_SELECT) {
+        const int count = select_count(s.edit_field.values);
+        if (count > 1) {
+            select_option(s.edit_field.values, (int)((s.edit_sel + count - 1) % count),
+                          left, sizeof(left));
+            select_option(s.edit_field.values, (int)((s.edit_sel + 1) % count),
+                          right, sizeof(right));
+            frac = (int)s.edit_sel;
+            if (count > 1) {
+                frac = frac * 100 / (count - 1);
+            }
+        }
+    } else if (type == PARAM_FIELD_FLOAT) {
+        snprintf(left, sizeof(left), "%.*f", s.edit_field.decimals, (double)s.edit_field.float_min);
+        snprintf(right, sizeof(right), "%.*f", s.edit_field.decimals, (double)s.edit_field.float_max);
+        if (s.edit_field.max > s.edit_field.min) {
+            frac = (int)((int64_t)(s.edit_raw - s.edit_field.min) * 100 /
+                         (s.edit_field.max - s.edit_field.min));
+        }
+    } else if (type != PARAM_FIELD_STRING && type != PARAM_FIELD_COMMAND) {
+        snprintf(left, sizeof(left), "%ld", (long)s.edit_field.min);
+        snprintf(right, sizeof(right), "%ld", (long)s.edit_field.max);
+        if (s.edit_field.max > s.edit_field.min) {
+            frac = (int)((int64_t)(s.edit_raw - s.edit_field.min) * 100 /
+                         (s.edit_field.max - s.edit_field.min));
+        }
+    }
+
+    if (left[0]) {
+        const int w = v2_display_text_width(left, 2);
+        v2_display_text(8 - w / 2, 52, left, 2, V2_G2);
+    }
+    if (right[0]) {
+        const int w = v2_display_text_width(right, 2);
+        v2_display_text(LCD_H_RES - 8 - w / 2, 52, right, 2, V2_G2);
+    }
+
+    const int vtop = 34;
+    const int vbot = vtop + 7 * scale;
+
+    if (s.edit_field.unit[0]) {
+        const int vw = v2_display_text_width(val, scale);
+        const int ux = (LCD_H_RES + vw) / 2 + 6;
+        if (ux + v2_display_text_width(s.edit_field.unit, 1) <= 236) {
+            v2_display_text(ux, vbot - 7, s.edit_field.unit, 1, V2_G3);
+        }
+    }
+
+    const bool is_numeric = (type == PARAM_FIELD_UINT8 || type == PARAM_FIELD_INT8 ||
+                             type == PARAM_FIELD_UINT16 || type == PARAM_FIELD_INT16 ||
+                             type == PARAM_FIELD_UINT32 || type == PARAM_FIELD_INT32 ||
+                             type == PARAM_FIELD_FLOAT);
+    const bool has_scale = (type == PARAM_FIELD_SELECT) || is_numeric;
+
+    if (has_scale) {
+        if (frac < 0) frac = 0;
+        if (frac > 100) frac = 100;
+        int ofrac = s.edit_orig_frac;
+        if (ofrac < 0) ofrac = 0;
+        if (ofrac > 100) ofrac = 100;
+
+        const int ty = 109;
+        const int count = (type == PARAM_FIELD_SELECT) ? select_count(s.edit_field.values) : 0;
+        const int head_y = 80;
+        const int line_top = head_y + 5;      // red pointer top
+        const int tick_top = line_top + 5;    // grey ticks 5 px shorter than the red line
+
+        // Grey baseline, 2 px thick.
+        v2_display_fill(0, ty, LCD_H_RES, 2, V2_G3);
+
+        // Grey ticks: one per option, rising from the baseline and stopping
+        // 2 px below the top of the red pointer.
+        const int tick_h = (ty - 1) - tick_top + 1;
+        if (type == PARAM_FIELD_SELECT && count > 1) {
+            for (int i = 0; i < count; i++) {
+                const int x = 20 + (200 * i) / (count - 1);
+                v2_display_fill(x - 2, tick_top, 4, tick_h, V2_G3);
+            }
+        } else {
+            for (int i = 0; i <= 10; i++) {
+                const int x = 20 + 20 * i;
+                v2_display_fill(x - 2, tick_top, 4, tick_h, V2_G3);
+            }
+        }
+
+        int px;
+        int ox;
+        if (type == PARAM_FIELD_SELECT && count > 1) {
+            px = 20 + (200 * (int)s.edit_sel) / (count - 1);
+            ox = 20 + (200 * s.edit_orig_sel) / (count - 1);
+        } else {
+            px = 20 + 200 * frac / 100;
+            ox = 20 + 200 * ofrac / 100;
+        }
+
+        // White square: value currently saved in the module.
+        v2_display_fill(ox - 2, head_y, 4, 4, V2_WHITE);
+
+        // Red pointer: 2 px taller than the grey ticks, triangle below.
+        if (ty - 1 > line_top) {
+            v2_display_fill(px - 2, line_top, 4, (ty - 1) - line_top, V2_RED);
+        }
+        for (int i = 0; i < 6; i++) {
+            v2_display_fill(px - 2 - i, ty + 2 + i, 4 + 2 * i, 1, V2_RED);
+        }
+    } else if (type == PARAM_FIELD_COMMAND) {
+        v2_display_text_center(86, "PRESS OK TO RUN", 1, V2_ORANGE);
+    }
+
+    v2_display_text(6, 126, "HOLD < BACK", 1, V2_WHITE);
+    v2_display_text_right(234, 126, "OK SAVE", 1, V2_WHITE);
+    draw_toast();
+}
+
+static void draw_bind(void)
+{
+    v2_display_clear(V2_BG);
+    v2_display_fill(8, 16, 6, 6, V2_RED);
+    v2_display_text(8, 26, "BINDING", 3, V2_WHITE);
+
+    char t[16];
+    const uint32_t secs = (now_ms() - s.scene_ms) / 1000U;
+    snprintf(t, sizeof(t), "T+%02lu", (unsigned long)secs);
+    v2_display_text(8, 54, t, 2, V2_RED);
+
+    const int cx = 180;
+    const int cy = 68;
+    draw_circle(cx, cy, 18, V2_G2);
+    draw_circle(cx, cy, 32, V2_G2);
+    draw_circle(cx, cy, 46, V2_G1);
+    draw_circle(cx, cy, 60, V2_G1);
+    draw_circle(cx, cy, 9, V2_WHITE);
+    v2_display_fill(cx - 3, cy - 3, 7, 7, V2_RED);
+
+    v2_display_text(8, 104, "put the RX in", 1, V2_G3);
+    v2_display_text(8, 116, "bind mode", 1, V2_G3);
+    draw_toast();
+}
+
+static uint8_t s_qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+static uint8_t s_qr_code[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+static bool s_qr_done;
+static bool s_qr_ok;
+
+static void draw_wifi(void)
+{
+    v2_display_clear(V2_BG);
+
+    if (!s_qr_done) {
+        s_qr_ok = qrcodegen_encodeText(
+            "WIFI:T:WPA;S:ExpressLRS TX;P:expresslrs;;",
+            s_qr_temp, s_qr_code, qrcodegen_Ecc_LOW, 1, 6, qrcodegen_Mask_AUTO, true);
+        s_qr_done = true;
+    }
+
+    if (s_qr_ok) {
+        const int size = qrcodegen_getSize(s_qr_code);
+        const int total = size + 8;
+        int scale = 92 / total;
+        if (scale < 2) {
+            scale = 2;
+        }
+        const int qx = 6;
+        const int qy = 14;
+        v2_display_fill(qx, qy, total * scale, total * scale, V2_WHITE);
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                if (qrcodegen_getModule(s_qr_code, x, y)) {
+                    v2_display_fill(qx + (x + 4) * scale, qy + (y + 4) * scale,
+                                    scale, scale, V2_BG);
+                }
+            }
+        }
+    } else {
+        v2_display_text(10, 40, "QR FAILED", 2, V2_RED);
+    }
+
+    v2_display_text(84, 18, "SSID", 1, V2_G3);
+    v2_display_text(84, 28, "ExpressLRS TX", 1, V2_WHITE);
+    v2_display_text(84, 48, "PASSWORD", 1, V2_G3);
+    v2_display_text(84, 58, "expresslrs", 1, V2_WHITE);
+    v2_display_text(84, 78, "THEN OPEN", 1, V2_G3);
+    v2_display_text(84, 88, "10.0.0.1", 1, V2_WHITE);
+    draw_toast();
+}
+
+// ---------------------------------------------------------------- monitor
+
+static void draw_mon_home(void)
+{
+    v2_display_clear(V2_BG);
+    const bool fresh = monitor_fresh();
+    const bool rf = link_fresh();
+
+    draw_topbar(fresh ? "SNIFFER" : "NO LINK", V2_ORANGE, "RX ONLY", V2_ORANGE);
+
+    dotted_vline(112, 22, 84, 2, 4, V2_G1);
+    v2_display_text(6, 24, "LQ", 2, V2_G3);
+    const int lq = rf ? s.link.uplink_lq : 0;
+    if (rf) {
+        char num[8];
+        snprintf(num, sizeof(num), "%d", lq);
+        v2_display_text(2, 38, num, 6, V2_WHITE);
+    } else {
+        v2_display_text(2, 38, "---", 6, V2_G1);
+    }
+    seg_bar(4, 84, 104, 4, 16, rf ? lq * 16 / 100 : 0, V2_WHITE, V2_G1);
+
+    char buf[24];
+    if (rf) {
+        snprintf(buf, sizeof(buf), "-%udBm", (unsigned)s.link.uplink_rssi1);
+    } else {
+        snprintf(buf, sizeof(buf), "NO SIGNAL");
+    }
+    v2_display_text(4, 92, buf, 2, V2_G3);
+
+    v2_display_text(118, 25, "RADIO", 2, V2_G3);
+    snprintf(buf, sizeof(buf), "%lu/s", (unsigned long)s.radio_fps);
+    draw_value_right(234, 20, buf, 182);
+    dotted_hline(118, 46, 118, 2, 4, V2_G1);
+
+    v2_display_text(118, 51, "MOD", 2, V2_G3);
+    snprintf(buf, sizeof(buf), "%lu/s", (unsigned long)s.module_fps);
+    draw_value_right(234, 48, buf, 158);
+    dotted_hline(118, 72, 118, 2, 4, V2_G1);
+
+    v2_display_text(118, 77, "SNR", 2, V2_G3);
+    if (rf) {
+        snprintf(buf, sizeof(buf), "%d", s.link.uplink_snr);
+    } else {
+        snprintf(buf, sizeof(buf), "--");
+    }
+    draw_value_right(234, 72, buf, 158);
+
+    v2_display_hline(0, 110, LCD_H_RES, V2_G1);
+    if (rf && s.hist_count > 1) {
+        draw_graph(4, 112, 226, 20, s.hist_lq, 0, 100, true, V2_ORANGE);
+    } else {
+        draw_noise(2, 112, 236, 20);
+        v2_display_text_center(114, s.radio_fps == 0 ? "NO HANDSET" : "NO SIGNAL", 2, V2_RED);
+    }
+}
+
+static void draw_mon_stats(void)
+{
+    v2_display_clear(V2_BG);
+    draw_topbar("STATS", V2_ORANGE, "", V2_G3);
+
+    char baud[10];
+    fmt_baud(s.listen_baud, baud, sizeof(baud));
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "RADIO   %lu", (unsigned long)s.mon.radio_frames);
+    v2_display_text(6, 24, buf, 1, V2_WHITE);
+    snprintf(buf, sizeof(buf), "MODULE  %lu", (unsigned long)s.mon.module_frames);
+    v2_display_text(6, 34, buf, 1, V2_WHITE);
+    snprintf(buf, sizeof(buf), "CRC %lu  OTHER %lu",
+             (unsigned long)s.mon.crc_errors, (unsigned long)s.mon.other_frames);
+    v2_display_text(6, 44, buf, 1, s.mon.crc_errors ? V2_RED : V2_G3);
+    snprintf(buf, sizeof(buf), "RATE %lu/%lu", (unsigned long)s.radio_fps,
+             (unsigned long)s.module_fps);
+    v2_display_text(6, 54, buf, 1, V2_WHITE);
+    snprintf(buf, sizeof(buf), "RX BYTES %lu", (unsigned long)s.status.rx_total_bytes);
+    v2_display_text(6, 64, buf, 1, V2_G3);
+    snprintf(buf, sizeof(buf), "LISTEN %s", baud);
+    v2_display_text(6, 74, buf, 1, V2_ORANGE);
+    snprintf(buf, sizeof(buf), "BAUD %lu", (unsigned long)crsf_driver_get_current_baudrate());
+    v2_display_text(6, 84, buf, 1, V2_G3);
+
+    char a1[12], a2[12];
+    fmt_age(s.mon.last_radio_tick, a1, sizeof(a1));
+    fmt_age(s.mon.last_module_tick, a2, sizeof(a2));
+    snprintf(buf, sizeof(buf), "LAST R %s M %s", a1, a2);
+    v2_display_text(6, 94, buf, 1, V2_G3);
+
+    v2_display_text(6, 110, "OK BAUD  UP/DN LEFT", 1, V2_G2);
+}
+
+static void draw_mon_channels(void)
+{
+    v2_display_clear(V2_BG);
+    draw_topbar("CHANNELS", V2_ORANGE, "", V2_G3);
+
+    if (!rc_fresh()) {
+        draw_noise(4, 30, 232, 80);
+        v2_display_text_center(60, "NO RC FRAMES", 2, V2_G3);
+        v2_display_text(6, 120, "UP/DN PAGE", 1, V2_G2);
+        return;
+    }
+
+    const int base_y = 110;
+    const int top_y = 40;
+    for (int i = 0; i < 16; i++) {
+        const int x = 6 + i * 14;
+        int v = s.mon.channels[i];
+        if (v < 172) v = 172;
+        if (v > 1811) v = 1811;
+        int h = (v - 172) * (base_y - top_y) / (1811 - 172);
+        v2_display_fill(x, base_y - h, 9, h, V2_ORANGE);
+        v2_display_hline(x, base_y, 9, V2_G2);
+    }
+    v2_display_text(6, 126, "UP/DN PAGE", 1, V2_G2);
+}
+
+static void draw_mon_raw(void)
+{
+    v2_display_clear(V2_BG);
+    draw_topbar("SNIFFER", V2_ORANGE, "", V2_G3);
+
+    if (!s.mon.total_frames) {
+        v2_display_text_center(56, "NO FRAMES", 2, V2_G3);
+        return;
+    }
+
+    char buf[64];
+    const char *dir = s.mon.last_dest == MODULE_ID ? "RADIO>MOD" :
+                      (s.mon.last_dest == RADIO_ID ? "MOD>RADIO" : "OTHER");
+    snprintf(buf, sizeof(buf), "TYPE %02X  LEN %u", s.mon.last_type, s.mon.last_len);
+    v2_display_text(6, 24, buf, 1, V2_WHITE);
+    v2_display_text(6, 34, dir, 1, V2_G3);
+
+    const int per_row = 6;
+    for (int row = 0; row < 6; row++) {
+        if (row * per_row >= s.mon.last_len) {
+            break;
+        }
+        char line[64];
+        int p = 0;
+        for (int i = 0; i < per_row; i++) {
+            const int idx = row * per_row + i;
+            if (idx < s.mon.last_len) {
+                p += snprintf(line + p, sizeof(line) - p, "%02X ", s.mon.last_frame[idx]);
+            } else {
+                p += snprintf(line + p, sizeof(line) - p, "   ");
+            }
+        }
+        v2_display_text(6, 48 + row * 10, line, 1, V2_G3);
+    }
+    v2_display_text(6, 120, "UP/DN PAGE", 1, V2_G2);
+}
+
+static void draw_splash(void)
+{
+    v2_display_clear(V2_BG);
+    v2_display_fill(8, 30, 6, 60, V2_ORANGE);
+    v2_display_text(24, 26, "ELRS HELPER", 3, V2_WHITE);
+    v2_display_text(24, 62, "HANDSET / SNIFFER", 1, V2_G3);
+    v2_display_text(24, 78, s.monitor ? "SILENT MONITOR" : "MASTER MODE", 2,
+                    s.monitor ? V2_ORANGE : V2_GREEN);
+    v2_display_text(24, 108, "ST7789 240x135", 1, V2_G3);
+    v2_display_flush();
+}
+
+static void draw_scene(void)
+{
+    switch (s.scene) {
+    case SC_SPLASH: draw_splash(); break;
+    case SC_DASH: draw_dash(); break;
+    case SC_LINK: draw_link(); break;
+    case SC_SCOPE: draw_scope(); break;
+    case SC_HOPS: draw_hops(); break;
+    case SC_DEVICE: draw_device(); break;
+    case SC_MENU: draw_menu(); break;
+    case SC_VALUE: draw_value(); break;
+    case SC_STREDIT: draw_stredit(); break;
+    case SC_BIND: draw_bind(); break;
+    case SC_WIFI: draw_wifi(); break;
+    case SC_MON_HOME: draw_mon_home(); break;
+    case SC_MON_STATS: draw_mon_stats(); break;
+    case SC_MON_CHANNELS: draw_mon_channels(); break;
+    case SC_MON_RAW: draw_mon_raw(); break;
+    case SC_MON_DEVICE: draw_device(); break;
+    default: break;
+    }
+}
+
+// ---------------------------------------------------------------- actions
+
+static void go_home(void)
+{
+    s.scene = s.monitor ? SC_MON_HOME : SC_DASH;
+    s.scene_ms = now_ms();
+}
+
+static void master_page_step(int dir)
+{
+    static const scene_t pages[] = {SC_DASH, SC_LINK, SC_SCOPE, SC_HOPS, SC_DEVICE};
+    int idx = 0;
+    for (int i = 0; i < 5; i++) {
+        if (pages[i] == s.scene) idx = i;
+    }
+    idx = (idx + dir + 5) % 5;
+    s.scene = pages[idx];
+    s.scene_ms = now_ms();
+}
+
+static void listen_baud_cycle(void)
+{
+    static const uint32_t table[] = {115200, 400000, 921600, 1870000, 3750000, 5250000};
+    size_t idx = 0;
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (table[i] == s.listen_baud) {
+            idx = i;
+            break;
+        }
+    }
+    idx = (idx + 1) % (sizeof(table) / sizeof(table[0]));
+    s.listen_baud = table[idx];
+    halfduplex_uart_set_baudrate(s.listen_baud);
+    char txt[24];
+    char baud[10];
+    fmt_baud(s.listen_baud, baud, sizeof(baud));
+    snprintf(txt, sizeof(txt), "LISTEN %s", baud);
+    toast(txt);
+}
+
+static void monitor_page_step(int dir)
+{
+    static const scene_t pages[] = {SC_MON_HOME, SC_MON_STATS, SC_MON_CHANNELS,
+                                    SC_MON_RAW, SC_MON_DEVICE};
+    int idx = 0;
+    for (int i = 0; i < 5; i++) {
+        if (pages[i] == s.scene) idx = i;
+    }
+    idx = (idx + dir + 5) % 5;
+    s.scene = pages[idx];
+    s.scene_ms = now_ms();
+}
+
+static void open_editor(void)
+{
+    if (s.menu_n == 0) {
+        return;
+    }
+    crsf_param_field_t f;
+    if (!crsf_params_get_field_snapshot(MODULE_ID, s.menu_ids[s.menu_sel], &f)) {
+        return;
+    }
+    if (field_type(&f) == PARAM_FIELD_STRING) {
+        toast("READ ONLY");
+        return;
+    }
+    s.edit_id = s.menu_ids[s.menu_sel];
+    s.edit_field = f;
+    s.edit_raw = (int32_t)f.value;
+    s.edit_sel = (int32_t)f.value;
+    s.edit_orig_frac = 0;
+    s.edit_orig_sel = (int)f.value;
+    if (field_type(&f) == PARAM_FIELD_SELECT) {
+        const int count = select_count(f.values);
+        if (count > 1) {
+            s.edit_orig_frac = (int)((uint32_t)f.value % (uint32_t)count) * 100 / (count - 1);
+        }
+    } else if (f.max > f.min) {
+        s.edit_orig_frac = (int)((int64_t)((int32_t)f.value - f.min) * 100 /
+                                 (f.max - f.min));
+    }
+    ESP_LOGI(TAG, "edit id=%u type=%u count=%d min=%ld max=%ld val=%ld",
+             (unsigned)s.edit_id, (unsigned)field_type(&f),
+             select_count(f.values), (long)f.min, (long)f.max, (long)f.value);
+    s.scene = SC_VALUE;
+    s.scene_ms = now_ms();
+}
+
+static void send_command(uint8_t field_id)
+{
+    const uint8_t status = 0;
+    if (crsf_driver_write_param(MODULE_ID, field_id, &status, 1)) {
+        toast("COMMAND SENT");
+        schedule_param_refresh();
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
+static void adjust_edit(int dir)
+{
+    const uint8_t type = field_type(&s.edit_field);
+    if (type == PARAM_FIELD_SELECT) {
+        const int count = select_count(s.edit_field.values);
+        if (count <= 0) {
+            return;
+        }
+        s.edit_sel = (s.edit_sel + dir + count) % count;
+        return;
+    }
+
+    if (type == PARAM_FIELD_FLOAT || type == PARAM_FIELD_UINT8 ||
+        type == PARAM_FIELD_INT8 || type == PARAM_FIELD_UINT16 ||
+        type == PARAM_FIELD_INT16 || type == PARAM_FIELD_UINT32 ||
+        type == PARAM_FIELD_INT32) {
+        int32_t step = s.edit_field.step;
+        if (step <= 0) {
+            step = 1;
+        }
+        int64_t v = (int64_t)s.edit_raw + (int64_t)dir * step;
+        if (s.edit_field.max > s.edit_field.min) {
+            if (v < s.edit_field.min) v = s.edit_field.min;
+            if (v > s.edit_field.max) v = s.edit_field.max;
+        }
+        s.edit_raw = (int32_t)v;
+    }
+}
+
+static void save_edit(void)
+{
+    uint8_t payload[8];
+    size_t len = 0;
+    const uint8_t type = field_type(&s.edit_field);
+
+    switch (type) {
+    case PARAM_FIELD_SELECT:
+        payload[0] = (uint8_t)s.edit_sel;
+        len = 1;
+        break;
+    case PARAM_FIELD_UINT8:
+    case PARAM_FIELD_INT8:
+        payload[0] = (uint8_t)s.edit_raw;
+        len = 1;
+        break;
+    case PARAM_FIELD_UINT16:
+    case PARAM_FIELD_INT16:
+        payload[0] = (uint8_t)((uint16_t)s.edit_raw >> 8);
+        payload[1] = (uint8_t)((uint16_t)s.edit_raw & 0xFF);
+        len = 2;
+        break;
+    case PARAM_FIELD_UINT32:
+    case PARAM_FIELD_INT32:
+    case PARAM_FIELD_FLOAT: {
+        const uint32_t raw = (uint32_t)s.edit_raw;
+        payload[0] = (uint8_t)(raw >> 24);
+        payload[1] = (uint8_t)(raw >> 16);
+        payload[2] = (uint8_t)(raw >> 8);
+        payload[3] = (uint8_t)raw;
+        len = 4;
+        break;
+    }
+    case PARAM_FIELD_COMMAND: {
+        payload[0] = 0;
+        len = 1;
+        break;
+    }
+    default:
+        toast("NOT WRITABLE");
+        return;
+    }
+
+    if (crsf_driver_write_param(MODULE_ID, s.edit_id, payload, len)) {
+        crsf_params_apply_write(MODULE_ID, s.edit_id, payload, len);
+        toast("SAVED");
+        s.scene = SC_MENU;
+        if (type == PARAM_FIELD_SELECT || type == PARAM_FIELD_COMMAND) {
+            // A select can unhide other parameters (Backpack, VTX band...).
+            schedule_param_refresh();
+        }
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
+static void menu_move(int dir)
+{
+    if (s.menu_n <= 0) {
+        return;
+    }
+    s.menu_sel = (s.menu_sel + dir + s.menu_n) % s.menu_n;
+    s.menu_top = s.menu_sel;
+}
+
+static const char s_charset[] =
+    " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.";
+
+static void open_string_editor(void)
+{
+    crsf_param_field_t f;
+    if (!crsf_params_get_field_snapshot(MODULE_ID, s.menu_ids[s.menu_sel], &f)) {
+        return;
+    }
+    s.edit_id = s.menu_ids[s.menu_sel];
+    s.edit_field = f;
+    size_t len = strlen(f.string_value);
+    if (len >= sizeof(s.edit_str)) {
+        len = sizeof(s.edit_str) - 1;
+    }
+    memcpy(s.edit_str, f.string_value, len);
+    s.edit_str[len] = '\0';
+    s.edit_max = f.string_max_len ? f.string_max_len : 32;
+    if (s.edit_max > sizeof(s.edit_str) - 1) {
+        s.edit_max = sizeof(s.edit_str) - 1;
+    }
+    if (s.edit_max > 56) {   // 0x2D frame limit: 6 + len <= 64
+        s.edit_max = 56;
+    }
+    s.edit_pos = (uint8_t)len;
+    s.scene = SC_STREDIT;
+    s.scene_ms = now_ms();
+}
+
+static void string_char_step(int dir)
+{
+    const size_t len = strlen(s.edit_str);
+    if (s.edit_pos > len) {
+        s.edit_pos = (uint8_t)len;
+    }
+    const char cur = s.edit_pos < len ? s.edit_str[s.edit_pos] : ' ';
+    const char *p = strchr(s_charset, cur);
+    int idx = p ? (int)(p - s_charset) : 0;
+    const int n = (int)strlen(s_charset);
+    idx = (idx + dir + n) % n;
+    const char c = s_charset[idx];
+
+    if (s.edit_pos < len) {
+        s.edit_str[s.edit_pos] = c;
+    } else if (len < s.edit_max) {
+        s.edit_str[len] = c;
+        s.edit_str[len + 1] = '\0';
+        s.edit_pos = (uint8_t)(len + 1);
+    }
+}
+
+static void save_string(void)
+{
+    uint8_t payload[64];
+    const size_t len = strlen(s.edit_str);
+    memcpy(payload, s.edit_str, len);
+    payload[len] = 0;
+
+    if (crsf_driver_write_param(MODULE_ID, s.edit_id, payload, len + 1)) {
+        crsf_params_apply_write(MODULE_ID, s.edit_id, payload, len + 1);
+        toast("SAVED");
+        s.scene = SC_MENU;
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
+static void draw_stredit(void)
+{
+    v2_display_clear(V2_BG);
+    v2_display_text_clip(6, 2, 190, s.edit_field.name, 2, V2_WHITE);
+    v2_display_text_right(236, 2, "STRING", 1, V2_G3);
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
+
+    const size_t len = strlen(s.edit_str);
+    uint8_t pos = s.edit_pos;
+    if (pos > len) {
+        pos = (uint8_t)len;
+    }
+    int start = 0;
+    if (pos > 18) {
+        start = pos - 18;
+    }
+
+    int x = 6;
+    for (size_t i = (size_t)start; i <= len && i < (size_t)start + 20; i++) {
+        char one[2] = { i < len ? s.edit_str[i] : ' ', 0 };
+        v2_display_text(x, 30, one, 2, i < len ? V2_WHITE : V2_G2);
+        if (i == pos) {
+            v2_display_fill(x - 1, 46, 12, 2, V2_ORANGE);
+        }
+        x += 12;
+    }
+
+    v2_display_text(6, 56, "CHAR", 1, V2_G3);
+    char cur[2] = { pos < len ? s.edit_str[pos] : ' ', 0 };
+    v2_display_text(44, 52, cur, 2, V2_ORANGE);
+
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%u/%u", (unsigned)len, (unsigned)s.edit_max);
+    v2_display_text_right(236, 56, buf, 2, V2_G3);
+
+    v2_display_text(6, 100, "LEFT/RIGHT MOVE", 1, V2_G3);
+    v2_display_text(6, 112, "UP/DOWN CHANGE", 1, V2_G3);
+    v2_display_text(6, 124, "OK SAVE   HOLD LEFT CANCEL", 1, V2_G2);
+    draw_toast();
+}
+
+static void menu_go_up(void)
+{
+    if (s.menu_dir == 0) {
+        go_home();
+        return;
+    }
+
+    uint8_t restore_sel = 0;
+    bool restore = false;
+    if (s.menu_stack_n > 0) {
+        s.menu_stack_n--;
+        s.menu_dir = s.menu_stack_dir[s.menu_stack_n];
+        restore_sel = s.menu_stack_sel[s.menu_stack_n];
+        restore = true;
+    } else if (s.menu_dir == MENU_DIR_ALL) {
+        s.menu_dir = 0;
+    } else {
+        crsf_param_field_t f;
+        if (crsf_params_get_field_snapshot(MODULE_ID, s.menu_dir, &f)) {
+            s.menu_dir = f.parent;
+        } else {
+            s.menu_dir = 0;
+        }
+    }
+
+    rebuild_menu();
+    if (restore && restore_sel < s.menu_n) {
+        s.menu_sel = restore_sel;
+    }
+}
+
+static void menu_enter(void)
+{
+    if (s.menu_n == 0) {
+        s.params_loaded = false;
+        s.load_requested = true;
+        crsf_driver_trigger_param_load();
+        toast("RELOADING PARAMS");
+        return;
+    }
+
+    const uint8_t id = s.menu_ids[s.menu_sel];
+    if (id == MENU_ID_RELOAD) {
+        s.menu_dir = 0;
+        s.menu_stack_n = 0;
+        s.params_loaded = false;
+        s.load_requested = true;
+        crsf_driver_trigger_param_load();
+        toast("RELOADING PARAMS");
+        return;
+    }
+    if (id == MENU_ID_BACK) {
+        menu_go_up();
+        return;
+    }
+    if (id == MENU_ID_ALL) {
+        if (s.menu_stack_n < MENU_STACK_MAX) {
+            s.menu_stack_dir[s.menu_stack_n] = s.menu_dir;
+            s.menu_stack_sel[s.menu_stack_n] = (uint8_t)s.menu_sel;
+            s.menu_stack_n++;
+        }
+        s.menu_dir = MENU_DIR_ALL;
+        rebuild_menu();
+        if (s.menu_n > 1) {
+            s.menu_sel = 1;
+        }
+        return;
+    }
+
+    crsf_param_field_t f;
+    if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+        return;
+    }
+    const uint8_t t = field_type(&f);
+    if (t == PARAM_FIELD_FOLDER) {
+        if (s.menu_stack_n < MENU_STACK_MAX) {
+            s.menu_stack_dir[s.menu_stack_n] = s.menu_dir;
+            s.menu_stack_sel[s.menu_stack_n] = (uint8_t)s.menu_sel;
+            s.menu_stack_n++;
+        }
+        s.menu_dir = id;
+        rebuild_menu();
+        if (s.menu_n > 1) {
+            s.menu_sel = 1;   // first actual item, not BACK
+        }
+        return;
+    }
+    if (t == PARAM_FIELD_COMMAND) {
+        const bool is_bind = name_contains(f.name, "BIND");
+        const bool is_wifi = name_contains(f.name, "WIFI");
+        send_command(id);
+        if (is_bind) {
+            s.scene = SC_BIND;
+            s.scene_ms = now_ms();
+        } else if (is_wifi) {
+            s.scene = SC_WIFI;
+            s.scene_ms = now_ms();
+        }
+        return;
+    }
+    if (t == PARAM_FIELD_STRING) {
+        open_string_editor();
+        return;
+    }
+    open_editor();
+}
+
+static void handle_key(const v2_key_event_t *ev)
+{
+    const bool press = ev->evt == V2_KEY_EVT_PRESS;
+    const bool repeat = ev->evt == V2_KEY_EVT_REPEAT;
+    const bool longp = ev->evt == V2_KEY_EVT_LONG;
+
+    if (s.scene == SC_SPLASH) {
+        if (press) {
+            go_home();
+        }
+        return;
+    }
+
+    if (s.scene == SC_STREDIT) {
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            if (longp && ev->key == V2_KEY_LEFT) {
+                s.scene = SC_MENU;
+                return;
+            }
+            if (press || repeat) {
+                if (ev->key == V2_KEY_LEFT) {
+                    if (s.edit_pos > 0) {
+                        s.edit_pos--;
+                    }
+                } else {
+                    const size_t len = strlen(s.edit_str);
+                    if (s.edit_pos < len && s.edit_pos < s.edit_max) {
+                        s.edit_pos++;
+                    }
+                }
+            }
+        } else if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
+            if (press || repeat) {
+                string_char_step(ev->key == V2_KEY_DOWN ? 1 : -1);
+            }
+        } else if (ev->key == V2_KEY_CENTER) {
+            if (longp) {
+                s.scene = SC_MENU;
+            } else if (press) {
+                save_string();
+            }
+        }
+        return;
+    }
+
+    if (s.scene == SC_BIND || s.scene == SC_WIFI) {
+        if (press && (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_CENTER)) {
+            go_home();
+        }
+        return;
+    }
+
+    if (s.scene == SC_VALUE) {
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            if (longp && ev->key == V2_KEY_LEFT) {
+                s.scene = SC_MENU;
+                return;
+            }
+            if (press || repeat) {
+                adjust_edit(ev->key == V2_KEY_RIGHT ? 1 : -1);
+            }
+        } else if (ev->key == V2_KEY_CENTER) {
+            if (longp) {
+                s.scene = SC_MENU;
+            } else if (press) {
+                save_edit();
+            }
+        }
+        return;
+    }
+
+    if (s.scene == SC_MENU) {
+        if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
+            if (press || repeat) {
+                menu_move(ev->key == V2_KEY_DOWN ? 1 : -1);
+            }
+        } else if (ev->key == V2_KEY_CENTER) {
+            if (longp) {
+                go_home();
+            } else if (press) {
+                menu_enter();
+            }
+        } else if (ev->key == V2_KEY_LEFT && press) {
+            menu_go_up();
+        }
+        return;
+    }
+
+    if (s.monitor) {
+        if (s.scene == SC_MON_STATS && ev->key == V2_KEY_CENTER && press) {
+            listen_baud_cycle();
+            return;
+        }
+        if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
+            if (press || repeat) {
+                monitor_page_step(ev->key == V2_KEY_DOWN ? 1 : -1);
+            }
+        } else if (ev->key == V2_KEY_LEFT && press) {
+            go_home();
+        }
+        return;
+    }
+
+    if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
+        if (press || repeat) {
+            master_page_step(ev->key == V2_KEY_DOWN ? 1 : -1);
+        }
+    } else if (ev->key == V2_KEY_CENTER && press) {
+        s.scene = SC_MENU;
+        s.menu_dir = 0;
+        s.menu_stack_n = 0;
+        s.scene_ms = now_ms();
+        if (crsf_params_is_loaded(MODULE_ID)) {
+            rebuild_menu();
+        }
+        if (!crsf_params_is_loaded(MODULE_ID) && !s.load_requested) {
+            crsf_driver_trigger_param_load();
+            s.load_requested = true;
+        }
+    } else if (ev->key == V2_KEY_LEFT && press && s.scene != SC_DASH) {
+        s.scene = SC_DASH;
+    }
+}
+
+// ---------------------------------------------------------------- polling
+
+static void poll_mode(uint32_t now)
+{
+    static bool sample = false;
+    static uint8_t stable = 0;
+
+    const bool raw = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
+    if (raw != sample) {
+        sample = raw;
+        stable = 1;
+    } else if (stable < 3) {
+        stable++;
+    }
+    if (stable < 3 || raw == s.monitor) {
+        return;
+    }
+
+    s.monitor = raw;
+    if (raw) {
+        crsf_driver_set_listen_only(true);
+        halfduplex_uart_set_baudrate(s.listen_baud);
+    } else {
+        halfduplex_uart_set_baudrate(crsf_driver_get_current_baudrate());
+        crsf_driver_set_listen_only(false);
+        s.load_requested = false;
+        s.params_loaded = false;
+    }
+    s.hist_head = 0;
+    s.hist_count = 0;
+    s.wf_head = 0;
+    memset(s.wf, 0, sizeof(s.wf));
+    s.scene = raw ? SC_MON_HOME : SC_DASH;
+    s.scene_ms = now;
+    ESP_LOGI(TAG, "mode: %s", raw ? "SILENT MONITOR" : "MASTER");
+}
+
+static void poll_crsf(uint32_t now)
+{
+    crsf_driver_get_status_snapshot(&s.status);
+    crsf_driver_get_link_stats_snapshot(&s.link);
+    crsf_driver_get_monitor_snapshot(&s.mon);
+
+    if ((int32_t)(now - s.last_fps_ms) >= 1000) {
+        const uint32_t d = now - s.last_fps_ms;
+        s.radio_fps = (uint32_t)((s.mon.radio_frames - s.prev_radio_frames) * 1000ULL / d);
+        s.module_fps = (uint32_t)((s.mon.module_frames - s.prev_module_frames) * 1000ULL / d);
+        s.prev_radio_frames = s.mon.radio_frames;
+        s.prev_module_frames = s.mon.module_frames;
+        s.last_fps_ms = now;
+    }
+
+    if ((int32_t)(now - s.last_hist_ms) >= V2_UI_HISTORY_MS) {
+        s.last_hist_ms = now;
+        if (link_fresh()) {
+            hist_push((uint8_t)s.link.uplink_lq, s.link.uplink_rssi1,
+                      s.link.uplink_rssi2);
+        } else {
+            hist_push(0, 0, 0);
+        }
+        if (s.mon.channels_valid) {
+            wf_push(s.mon.channels);
+        }
+    }
+
+    crsf_event_t evt;
+    QueueHandle_t q = crsf_driver_get_event_queue();
+    while (q && xQueueReceive(q, &evt, 0) == pdTRUE) {
+        if (evt.type == CRSF_EVT_DISCONNECTED) {
+            s.params_loaded = false;
+            s.load_requested = false;
+            s.rebuild_pending = false;
+            s.menu_n = 0;
+            s.menu_sel = 0;
+            s.menu_top = 0;
+            s.menu_dir = 0;
+            s.menu_stack_n = 0;
+        } else if (evt.type == CRSF_EVT_PARAMS_LOADED) {
+            s.rebuild_pending = true;
+        }
+    }
+
+    if (s.monitor) {
+        return;
+    }
+
+    if (s.rebuild_pending) {
+        s.rebuild_pending = false;
+        s.params_loaded = true;
+        s.load_requested = false;
+        s.params_rev = crsf_params_get_revision();
+#if V2_UI_DUMP_PARAMS
+        dump_param_tree();
+#endif
+        const int keep = s.menu_sel;
+        rebuild_menu();
+        if (s.menu_n > 0) {
+            s.menu_sel = keep < s.menu_n ? keep : s.menu_n - 1;
+        }
+        toast("PARAMS READY");
+    }
+
+    if (s.reload_scheduled && time_due(now, s.reload_due_ms)) {
+        s.reload_scheduled = false;
+        if (!s.monitor && !s.load_requested) {
+            s.params_loaded = false;
+            s.load_requested = true;
+            crsf_driver_trigger_param_load();
+            toast("REFRESH");
+        }
+    }
+
+    if (s.params_loaded && s.scene == SC_MENU) {
+        const uint32_t rev = crsf_params_get_revision();
+        if (rev != s.params_rev) {
+            s.params_rev = rev;
+            const int keep = s.menu_sel;
+            rebuild_menu();
+            if (s.menu_n > 0) {
+                s.menu_sel = keep < s.menu_n ? keep : s.menu_n - 1;
+            }
+        }
+    }
+
+    if (s.status.connected && s.status.device_info_ready && !s.load_requested &&
+        !crsf_params_is_loaded(MODULE_ID)) {
+        crsf_driver_trigger_param_load();
+        s.load_requested = true;
+        toast("LOADING PARAMS");
+    }
+}
+
+static void v2_ui_task(void *arg)
+{
+    uint32_t now = now_ms();
+    s.scene = SC_SPLASH;
+    s.splash_until = now + V2_UI_SPLASH_MS;
+    s.last_draw_ms = now;
+    s.last_poll_ms = now;
+    s.last_hist_ms = now;
+    s.last_fps_ms = now;
+
+    while (1) {
+        now = now_ms();
+        poll_mode(now);
+
+        v2_key_event_t ev;
+        while (v2_key_poll(&ev)) {
+            handle_key(&ev);
+        }
+
+        if (s.scene == SC_SPLASH && time_due(now, s.splash_until)) {
+            go_home();
+        }
+        if (s.scene == SC_BIND && (int32_t)(now - s.scene_ms) >= 15000) {
+            go_home();
+        }
+
+        if ((int32_t)(now - s.last_poll_ms) >= 100) {
+            s.last_poll_ms = now;
+            poll_crsf(now);
+        }
+
+        if ((int32_t)(now - s.last_draw_ms) >= V2_UI_FRAME_MS) {
+            s.last_draw_ms = now;
+            draw_scene();
+            if (s.scene != SC_SPLASH) {
+                v2_display_flush();
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(V2_UI_TICK_MS));
+    }
+}
+
+void v2_ui_start(void)
+{
+    gpio_config_t mode_cfg = {
+        .pin_bit_mask = 1ULL << V2_MODE_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&mode_cfg));
+
+    memset(&s, 0, sizeof(s));
+    s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
+    s.listen_baud = V2_LISTEN_BAUDRATE;
+    s.monitor = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
+    ESP_LOGI(TAG, "mode gpio IO%d level=%d -> %s", V2_MODE_GPIO,
+             gpio_get_level(V2_MODE_GPIO), s.monitor ? "SILENT MONITOR" : "MASTER");
+
+    if (s.monitor) {
+        crsf_driver_set_listen_only(true);
+        halfduplex_uart_set_baudrate(s.listen_baud);
+    }
+
+    if (v2_display_init() != ESP_OK) {
+        ESP_LOGW(TAG, "display init failed; UI will run without a panel");
+    }
+
+    ESP_LOGI(TAG, "boot mode: %s", s.monitor ? "SILENT MONITOR" : "MASTER");
+    xTaskCreate(v2_ui_task, "v2_ui", 4096, NULL, 2, NULL);
+}

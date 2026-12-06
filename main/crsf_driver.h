@@ -58,9 +58,49 @@ typedef struct {
 	uint8_t discovered_device_count;
 } crsf_status_t;
 
+// CRSF link statistics frame (0x14), as sent by the TX module to the handset.
+typedef struct {
+	bool valid;
+	uint8_t uplink_rssi1;   // positive dBm magnitude, 0 = no signal
+	uint8_t uplink_rssi2;
+	uint8_t uplink_lq;      // 0..100
+	int8_t uplink_snr;
+	uint8_t active_antenna; // 0/1
+	uint8_t rf_mode;        // CRSF RF mode index
+	uint8_t tx_power;       // CRSF power index
+	uint8_t downlink_rssi;
+	uint8_t downlink_lq;
+	int8_t downlink_snr;
+	TickType_t last_tick;
+} crsf_link_stats_t;
+
+// Passive monitor counters. Populated from every valid frame on the wire,
+// including frames the helper did not send (bypass/listen mode).
+typedef struct {
+	uint32_t radio_frames;    // dest 0xEE: radio -> module
+	uint32_t module_frames;   // dest 0xEA: module -> radio
+	uint32_t other_frames;
+	uint32_t crc_errors;
+	uint32_t total_frames;
+	TickType_t last_radio_tick;
+	TickType_t last_module_tick;
+	bool channels_valid;
+	uint16_t channels[CRSF_CHANNELS_COUNT];
+	uint8_t last_frame[64];
+	uint8_t last_len;
+	uint8_t last_dest;
+	uint8_t last_type;
+} crsf_monitor_t;
+
 esp_err_t crsf_driver_init(void);
+// CRSF-task internal view (not thread safe). UI tasks must use the snapshots below.
 const crsf_status_t *crsf_driver_get_status(void);
+// Thread-safe copy of the status for the UI task.
+void crsf_driver_get_status_snapshot(crsf_status_t *out);
+// CRSF-task internal view (not thread safe).
 const crsf_discovered_device_t *crsf_driver_get_discovered_device_by_id(uint8_t device_id);
+// Thread-safe copy of a discovered device for the UI task.
+bool crsf_driver_get_discovered_device_snapshot(uint8_t device_id, crsf_discovered_device_t *out);
 size_t crsf_driver_get_discovered_device_count(void);
 const crsf_discovered_device_t *crsf_driver_get_discovered_device(size_t index);
 
@@ -87,6 +127,19 @@ void crsf_driver_run_tx_step(TickType_t now);
 const crsf_status_t *crsf_driver_poll_and_process_replies(TickType_t now_after_tx);
 
 bool crsf_driver_trigger_param_load(void);
+
+// Bypass/listen mode (SW3): the radio drives SPORTI/SPORTO directly, so the
+// MCU must stay in RX and never transmit on the shared single wire.
+void crsf_driver_set_listen_only(bool enable);
+bool crsf_driver_is_listen_only(void);
+
+// Link statistics / passive monitor snapshots for the UI task.
+void crsf_driver_get_link_stats_snapshot(crsf_link_stats_t *out);
+void crsf_driver_get_monitor_snapshot(crsf_monitor_t *out);
+
+// Queue a 0x2D parameter write for the next CRSF slot.
+bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
+                             const uint8_t *value, size_t len);
 
 bool crsf_driver_request_next_baudrate(uint32_t *out_baudrate, uint32_t *out_period_ms);
 uint32_t crsf_driver_get_current_baudrate(void);

@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #define CRSF_FRAME_MAX_LEN 26
+#define CRSF_MAX_FRAME_LEN 64   // CRSF spec maximum, including sync byte and CRC
 
 // CRSF Parameter frame types (EdgeTX aligned)
 #define CRSF_FRAMETYPE_REQUEST_SETTINGS 0x2A
@@ -32,12 +33,14 @@ typedef enum {
 	PARAM_FIELD_BACK = 14,
 	PARAM_FIELD_DEVICE = 15,
 	PARAM_FIELD_DEVICE_FOLDER = 16,
+	PARAM_FIELD_OUT_OF_RANGE = 127,
 } crsf_param_field_type_t;
 
 #define CRSF_PARAM_FIELD_HIDDEN_FLAG 0x80
 
-// Maximum parameters per device (reduced to save RAM on ESP32-C3)
-#define CRSF_PARAM_MAX 32
+// Maximum parameters per device. CRSF allows up to 64; ELRS reserves ids
+// 0 (root folder) .. fields_count, so keep room for the full range.
+#define CRSF_PARAM_MAX 64
 
 // Parameter field definition (cached)
 typedef struct {
@@ -61,13 +64,14 @@ typedef struct {
 	int64_t max_i64;
 	int64_t default_i64;
 	uint8_t decimals;
+	int32_t step;
 
 	char unit[8];
-	char values[256];
-	char info_value[64];
+	char values[320];
+	char info_value[48];
 	uint8_t command_status;
 	uint8_t command_timeout;
-	char command_info[64];
+	char command_info[48];
 
 	float float_value;
 	float float_min;
@@ -75,6 +79,7 @@ typedef struct {
 	float float_default;
 
 	char string_value[64];
+	uint8_t string_max_len;
 } crsf_param_field_t;
 
 // Parameter request state machine
@@ -100,10 +105,26 @@ typedef struct {
 void crsf_params_init(void);
 void crsf_params_reset_device(uint8_t device_id);
 void crsf_params_start_load(uint8_t device_id, uint16_t field_count);
+void crsf_params_end_load(void);
 void crsf_params_handle_response(const uint8_t *frame, size_t frame_len);
 const crsf_param_field_t *crsf_params_get_field(uint8_t device_id, uint8_t field_id);
 const crsf_param_device_t *crsf_params_get_device(uint8_t device_id);
 void crsf_params_print_device(uint8_t device_id);
+
+// Thread-safe-ish copies for the UI task (fields are small and written only
+// during load / write echo, so a snapshot may briefly straddle an update).
+bool crsf_params_get_field_snapshot(uint8_t device_id, uint8_t field_id,
+                                    crsf_param_field_t *out);
+uint8_t crsf_params_get_count(uint8_t device_id);
+bool crsf_params_is_loaded(uint8_t device_id);
+// Apply the value echoed back by the module after a 0x2D write.
+void crsf_params_apply_write(uint8_t device_id, uint8_t field_id,
+                             const uint8_t *value, size_t len);
+// Apply an unsolicited 0x2B field update (value or visibility change).
+void crsf_params_apply_field(uint8_t device_id, uint8_t field_id,
+                             const uint8_t *payload, size_t len);
+// Increments whenever a field is parsed by either path.
+uint32_t crsf_params_get_revision(void);
 
 // 参数加载完成回调（由 crsf_driver 注册，在 handle_response 内部调用）
 typedef void (*crsf_params_loaded_cb_t)(uint8_t device_id);
@@ -111,9 +132,12 @@ void crsf_params_set_loaded_callback(crsf_params_loaded_cb_t cb);
 
 size_t crsf_params_build_request_frame(uint8_t device_id, uint8_t field_id, uint8_t chunk,
 									   uint8_t out[CRSF_FRAME_MAX_LEN]);
-size_t crsf_params_build_request_settings_frame(uint8_t device_id,
-											uint8_t out[CRSF_FRAME_MAX_LEN]);
-size_t crsf_params_build_request_settings_frame_extended(uint8_t device_id,
-												 uint8_t out[CRSF_FRAME_MAX_LEN]);
+// Build a 0x2D parameter write frame.
+// value_len is the type-dependent payload size: 1 byte for UINT8/INT8,
+// TEXT_SELECTION and COMMAND status; 2 bytes for UINT16/INT16; 4 bytes for
+// UINT32/INT32/FLOAT (big endian); up to 57 bytes for STRING.
+// The destination buffer must hold CRSF_MAX_FRAME_LEN bytes.
+// The device confirms a value write with a 0x2D echo (FLOAT/TEXT_SELECTION/
+// STRING) or a 0x2B entry (COMMAND); ack handling is not wired up yet.
 size_t crsf_params_build_write_frame(uint8_t device_id, uint8_t field_id, const uint8_t *value,
-									 size_t value_len, uint8_t out[CRSF_FRAME_MAX_LEN]);
+									 size_t value_len, uint8_t out[CRSF_MAX_FRAME_LEN]);

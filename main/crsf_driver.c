@@ -45,10 +45,12 @@ static uint32_t crsf_get_param_field_timeout_ms(bool device_known, bool is_elrs)
 #define CRSF_UART_SYNC            0xC8
 
 #define CRSF_FRAMETYPE_RC          0x16
+#define CRSF_FRAMETYPE_LINK_STATS  0x14
 #define CRSF_FRAMETYPE_PING        0x28
 #define CRSF_FRAMETYPE_DEVICE_INFO 0x29
 #define CRSF_FRAMETYPE_PARAM_RESPONSE 0x2B
 #define CRSF_FRAMETYPE_PARAM_REQUEST  0x2C
+#define CRSF_FRAMETYPE_PARAM_WRITE    0x2D
 #define CRSF_FRAMETYPE_COMMAND     0x32
 
 #define CRSF_SUBCMD           0x10
@@ -66,9 +68,6 @@ typedef enum {
 
 typedef struct {
 	crsf_init_counter_t init_counter;
-	bool modelid_waiting_reply;
-	uint32_t modelid_reply_base;
-	TickType_t modelid_sent_tick;
 	bool ping_waiting_reply;
 	uint32_t ping_reply_base;
 	TickType_t ping_sent_tick;
@@ -77,19 +76,15 @@ typedef struct {
 typedef struct {
 	bool module_alive;
 	uint8_t model_id;
-	uint8_t rc_frame[CRSF_FRAME_MAX_LEN];
 	uint8_t model_id_frame[10];
 	uint8_t ping_frame[6];
 	size_t model_id_len;
 	size_t ping_len;
 	crsf_soft_init_state_t soft_init;
-	uint32_t param_request_counter;
 	uint8_t param_request_field_id;
 	uint8_t param_request_chunk;
-	TickType_t param_load_start_tick;
 	bool param_load_enabled;
-	bool param_load_started;
-	bool param_response_seen;
+	bool param_load_request;
 	bool param_waiting_response;
 	uint8_t param_retry_count;
 	TickType_t param_last_request_tick;
@@ -99,16 +94,30 @@ typedef struct {
 	uint8_t baudrate_index;
 	bool baudrate_change_pending;
 	uint8_t pending_baudrate_index;
+	bool listen_only;
 } crsf_runtime_state_t;
 
 static crsf_status_t g_status;
 static uint16_t g_channels[CRSF_CHANNELS_COUNT];
 static crsf_discovered_device_t g_discovered_devices[CRSF_DISCOVERED_DEVICES_MAX];
 static size_t g_discovered_device_count = 0;
-static TickType_t g_last_valid_rx_tick = 0;
 static TickType_t g_last_alive_rx_tick = 0;
 static crsf_runtime_state_t g_runtime;
 static portMUX_TYPE g_runtime_lock = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_status_lock = portMUX_INITIALIZER_UNLOCKED;
+static crsf_link_stats_t g_link_stats;
+static crsf_monitor_t g_monitor;
+
+#define CRSF_WRITE_QUEUE_LEN 4
+typedef struct {
+	uint8_t device_id;
+	uint8_t field_id;
+	uint8_t len;
+	uint8_t value[CRSF_MAX_FRAME_LEN - 7];
+} crsf_write_req_t;
+static crsf_write_req_t g_write_queue[CRSF_WRITE_QUEUE_LEN];
+static uint8_t g_write_head = 0;
+static uint8_t g_write_tail = 0;
 
 // 事件队列：crsf_task 只收发包，其余事件投递到此队列供 ui_task 消费
 #define CRSF_EVENT_QUEUE_LEN 8
@@ -129,10 +138,12 @@ static void crsf_push_event(crsf_event_type_t type, uint8_t data_u8)
 
 static void crsf_clear_discovered_devices(void)
 {
+	portENTER_CRITICAL(&g_status_lock);
 	memset(g_discovered_devices, 0, sizeof(g_discovered_devices));
 	g_discovered_device_count = 0;
 	g_status.discovered_device_count = 0;
 	g_status.active_device_id = 0;
+	portEXIT_CRITICAL(&g_status_lock);
 }
 
 static crsf_discovered_device_t *crsf_get_or_add_discovered_device(uint8_t device_id)
@@ -399,8 +410,7 @@ static void crsf_parse_device_info_to_status(const uint8_t *frame, size_t frame_
 		return;
 	}
 
-	ESP_LOGI(TAG, "Device info frame: id=0x%02X name=%s fldcnt=%u serial=0x%08lX", 
-			device_id, info.device_name, info.fldcnt, (unsigned long)info.serial_number);
+	portENTER_CRITICAL(&g_status_lock);
 
 	// Update discovered device table (always, for all devices)
 	crsf_discovered_device_t *device = crsf_get_or_add_discovered_device(device_id);
@@ -414,23 +424,110 @@ static void crsf_parse_device_info_to_status(const uint8_t *frame, size_t frame_
 		device->fw_revision = info.fw_revision;
 		// ELRS 判断仅用于能力分支，protocol 显示始终使用模块原始回传
 		device->is_elrs = (memcmp(info.protocol_raw, "ELRS", 4) == 0);
-		
-		ESP_LOGD(TAG, "Device 0x%02X stored: fldcnt=%u is_elrs=%d", device_id, device->fldcnt, device->is_elrs);
 	}
 
 	// Only update current status for the main module (device_id == 0xEE)
-	if (device_id != CRSF_ADDRESS_DEST_MODULE) {
-		ESP_LOGD(TAG, "Skipping status update for non-main device 0x%02X", device_id);
+	if (device_id == CRSF_ADDRESS_DEST_MODULE) {
+		memcpy(g_status.device_name, info.device_name, sizeof(g_status.device_name));
+		memcpy(g_status.protocol, info.protocol, sizeof(g_status.protocol));
+		g_status.fw_major = info.fw_major;
+		g_status.fw_minor = info.fw_minor;
+		g_status.fw_revision = info.fw_revision;
+		g_status.device_info_ready = true;
+		g_status.active_device_id = device_id;
+	}
+
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+static void crsf_monitor_note_frame(const uint8_t *frame, size_t frame_len)
+{
+	const TickType_t now = xTaskGetTickCount();
+
+	portENTER_CRITICAL(&g_status_lock);
+	g_monitor.total_frames++;
+	if (frame_len > sizeof(g_monitor.last_frame)) {
+		frame_len = sizeof(g_monitor.last_frame);
+	}
+	memcpy(g_monitor.last_frame, frame, frame_len);
+	g_monitor.last_len = (uint8_t)frame_len;
+	g_monitor.last_dest = frame[0];
+	g_monitor.last_type = frame[2];
+	if (frame[0] == CRSF_ADDRESS_DEST_MODULE) {
+		g_monitor.radio_frames++;
+		g_monitor.last_radio_tick = now;
+	} else if (frame[0] == CRSF_ADDRESS_SOURCE_RADIO) {
+		g_monitor.module_frames++;
+		g_monitor.last_module_tick = now;
+	} else {
+		g_monitor.other_frames++;
+	}
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+static void crsf_parse_link_stats(const uint8_t *frame, size_t frame_len)
+{
+	if (frame_len < 14) {
 		return;
 	}
 
-	memcpy(g_status.device_name, info.device_name, sizeof(g_status.device_name));
-	memcpy(g_status.protocol, info.protocol, sizeof(g_status.protocol));
-	g_status.fw_major = info.fw_major;
-	g_status.fw_minor = info.fw_minor;
-	g_status.fw_revision = info.fw_revision;
-	g_status.device_info_ready = true;
-	g_status.active_device_id = device_id;
+	portENTER_CRITICAL(&g_status_lock);
+	g_link_stats.uplink_rssi1 = frame[3];
+	g_link_stats.uplink_rssi2 = frame[4];
+	g_link_stats.uplink_lq = frame[5] > 100 ? 100 : frame[5];
+	g_link_stats.uplink_snr = (int8_t)frame[6];
+	g_link_stats.active_antenna = frame[7];
+	g_link_stats.rf_mode = frame[8];
+	g_link_stats.tx_power = frame[9];
+	g_link_stats.downlink_rssi = frame[10];
+	g_link_stats.downlink_lq = frame[11] > 100 ? 100 : frame[11];
+	g_link_stats.downlink_snr = (int8_t)frame[12];
+	g_link_stats.last_tick = xTaskGetTickCount();
+	g_link_stats.valid = true;
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+static void crsf_parse_rc_channels(const uint8_t *frame, size_t frame_len)
+{
+	if (frame_len < 3 + CRSF_RC_PAYLOAD_LEN + 1) {
+		return;
+	}
+
+	uint16_t channels[CRSF_CHANNELS_COUNT];
+	uint32_t bitbuf = 0;
+	int bits = 0;
+	int ch = 0;
+
+	for (size_t i = 3; i < 3 + CRSF_RC_PAYLOAD_LEN && ch < CRSF_CHANNELS_COUNT; i++) {
+		bitbuf |= (uint32_t)frame[i] << bits;
+		bits += 8;
+		while (bits >= 11 && ch < CRSF_CHANNELS_COUNT) {
+			channels[ch++] = (uint16_t)(bitbuf & 0x07FF);
+			bitbuf >>= 11;
+			bits -= 11;
+		}
+	}
+	if (ch != CRSF_CHANNELS_COUNT) {
+		return;
+	}
+
+	portENTER_CRITICAL(&g_status_lock);
+	memcpy(g_monitor.channels, channels, sizeof(channels));
+	g_monitor.channels_valid = true;
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+static void crsf_parse_param_write_echo(const uint8_t *frame, size_t frame_len)
+{
+	// The module answers a 0x2D write with dest = radio (0xEA).
+	if (frame_len < 6 || frame[3] != CRSF_ADDRESS_SOURCE_RADIO) {
+		return;
+	}
+	const size_t value_len = frame_len - 6;
+	if (value_len == 0) {
+		return;
+	}
+	crsf_params_apply_write(CRSF_ADDRESS_DEST_MODULE, frame[4], &frame[5], value_len);
 }
 
 static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
@@ -484,6 +581,15 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 		const uint8_t crc_calc = crsf_crc8(&frame[2], payload_len - 1);
 
 		if (crc_calc == crc_rx) {
+			crsf_monitor_note_frame(frame, frame_len);
+			if (frame[2] == CRSF_FRAMETYPE_LINK_STATS) {
+				crsf_parse_link_stats(frame, frame_len);
+			} else if (frame[2] == CRSF_FRAMETYPE_RC) {
+				crsf_parse_rc_channels(frame, frame_len);
+			} else if (frame[2] == CRSF_FRAMETYPE_PARAM_WRITE) {
+				crsf_parse_param_write_echo(frame, frame_len);
+			}
+
 			const bool is_local_rc_echo =
 				(frame[0] == CRSF_ADDRESS_DEST_MODULE) && (frame[2] == CRSF_FRAMETYPE_RC);
 			const bool from_module_ext =
@@ -499,9 +605,10 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 				g_last_alive_rx_tick = xTaskGetTickCount();
 
 				if (from_module) {
+					portENTER_CRITICAL(&g_status_lock);
 					g_status.connected = true;
-					g_last_valid_rx_tick = xTaskGetTickCount();
 					g_status.rx_valid_frames++;
+					portEXIT_CRITICAL(&g_status_lock);
 				}
 
 				if (frame[2] == CRSF_FRAMETYPE_DEVICE_INFO) {
@@ -510,18 +617,17 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 						// query_completed 只表示当前链路已完成查询；首次初始化状态单独维护，
 						// 避免波特率切换后再次被视为“首次连接”。
 						bool first_query = !g_runtime.initial_query_initialized;
+						portENTER_CRITICAL(&g_status_lock);
 						g_status.query_completed = true;
-						const crsf_discovered_device_t *main_device = 
+						portEXIT_CRITICAL(&g_status_lock);
+						const crsf_discovered_device_t *main_device =
 							crsf_driver_get_discovered_device_by_id(CRSF_ADDRESS_DEST_MODULE);
 						if (main_device && main_device->fldcnt > 0) {
 							g_runtime.pending_param_count = main_device->fldcnt;
 							if (first_query) {
-								g_runtime.param_load_start_tick = xTaskGetTickCount();
 								g_runtime.param_load_enabled = false;
-								g_runtime.param_load_started = false;
 								g_runtime.param_request_field_id = 0;
 								g_runtime.param_request_chunk = 0;
-								g_runtime.param_response_seen = false;
 								g_runtime.param_waiting_response = false;
 								g_runtime.param_retry_count = 0;
 								g_runtime.param_last_request_tick = 0;
@@ -533,30 +639,40 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 						// 推送事件让 ui_task 处理打印（不在收发循环里 log）
 						crsf_push_event(CRSF_EVT_DEVICE_INFO, frame[4]);
 					}
-				} else if (frame[2] == CRSF_FRAMETYPE_PARAM_RESPONSE) {
-					// Handle parameter response frame (0x2B)
-					const uint8_t chunks_remain = (frame_len > 6) ? frame[6] : 0;
-					g_runtime.param_response_seen = true;
-					crsf_params_handle_response(frame, frame_len);
-					if (g_runtime.param_load_enabled && g_runtime.param_waiting_response) {
+				} else if (frame[2] == CRSF_FRAMETYPE_PARAM_RESPONSE && frame_len >= 7) {
+					// Only a response matching the outstanding request may advance the
+					// loader (elrs.lua does the same device/field check).
+					const uint8_t device_id = frame[4];
+					const uint8_t field_id = frame[5];
+					const uint8_t chunks_remain = frame[6];
+					if (g_runtime.param_load_enabled && g_runtime.param_waiting_response &&
+						device_id == CRSF_ADDRESS_DEST_MODULE &&
+						field_id == g_runtime.param_request_field_id) {
+						crsf_params_handle_response(frame, frame_len);
 						// Keep waiting across multi-chunk responses; advance only on last chunk.
-						g_runtime.param_last_request_tick = xTaskGetTickCount();
+						g_runtime.param_waiting_response = false;
+						g_runtime.param_retry_count = 0;
 						if (chunks_remain == 0) {
-							g_runtime.param_waiting_response = false;
-							g_runtime.param_retry_count = 0;
 							g_runtime.param_request_chunk = 0;
 							g_runtime.param_request_field_id++;
 						} else {
 							// Request next chunk of same field on next scheduler slot.
-							g_runtime.param_waiting_response = false;
-							g_runtime.param_retry_count = 0;
 							g_runtime.param_request_chunk++;
 						}
+					} else if (device_id == CRSF_ADDRESS_DEST_MODULE &&
+					           chunks_remain == 0 && frame_len > 8) {
+						// Unsolicited parameter update: value echo, command status
+						// or a visibility (hidden flag) change after a write.
+						crsf_params_apply_field(device_id, field_id, &frame[7],
+						                        frame_len - 8);
 					}
 				}
 			}
 		} else {
-			ESP_LOGW(TAG,
+			portENTER_CRITICAL(&g_status_lock);
+			g_monitor.crc_errors++;
+			portEXIT_CRITICAL(&g_status_lock);
+			ESP_LOGD(TAG,
 					 "RX CRC fail: hdr=0x%02X len=%u type=0x%02X calc=0x%02X rx=0x%02X",
 					 frame[0],
 					 (unsigned)payload_len,
@@ -577,9 +693,6 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 static void crsf_soft_init_reset(crsf_soft_init_state_t *state)
 {
 	state->init_counter = CRSF_FRAME_MODELID;
-	state->modelid_waiting_reply = false;
-	state->modelid_reply_base = 0;
-	state->modelid_sent_tick = 0;
 	state->ping_waiting_reply = false;
 	state->ping_reply_base = 0;
 	state->ping_sent_tick = 0;
@@ -588,6 +701,8 @@ static void crsf_soft_init_reset(crsf_soft_init_state_t *state)
 static void crsf_reset_link_runtime_state(void)
 {
 	g_runtime.module_alive = false;
+
+	portENTER_CRITICAL(&g_status_lock);
 	g_status.connected = false;
 	g_status.query_completed = false;
 	g_status.device_info_ready = false;
@@ -597,15 +712,16 @@ static void crsf_reset_link_runtime_state(void)
 	g_status.fw_minor = 0;
 	g_status.fw_revision = 0;
 	g_status.active_device_id = 0;
+	g_link_stats.valid = false;
+	g_monitor.channels_valid = false;
+	portEXIT_CRITICAL(&g_status_lock);
+
 	g_last_alive_rx_tick = 0;
-	g_last_valid_rx_tick = 0;
 	crsf_soft_init_reset(&g_runtime.soft_init);
-	g_runtime.param_request_counter = 0;
 	g_runtime.param_request_field_id = 0;
 	g_runtime.param_request_chunk = 0;
 	g_runtime.param_load_enabled = false;
-	g_runtime.param_load_started = false;
-	g_runtime.param_response_seen = false;
+	g_runtime.param_load_request = false;
 	g_runtime.param_waiting_response = false;
 	g_runtime.param_retry_count = 0;
 	g_runtime.param_last_request_tick = 0;
@@ -666,6 +782,7 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 		if (!module_recently_alive) {
 			if (g_runtime.module_alive) {
 				g_runtime.module_alive = false;
+				portENTER_CRITICAL(&g_status_lock);
 				g_status.connected = false;
 				g_status.query_completed = false;
 				g_status.device_info_ready = false;
@@ -675,21 +792,21 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 				g_status.fw_minor = 0;
 				g_status.fw_revision = 0;
 				g_status.active_device_id = 0;
+				portEXIT_CRITICAL(&g_status_lock);
 				g_last_alive_rx_tick = 0;
 				// 断连时重置 soft_init，下次重连重发 model ID
 				crsf_soft_init_reset(soft_init);
 				// 重置参数加载状态
-				g_runtime.param_request_counter = 0;
 				g_runtime.param_request_field_id = 0;
 				g_runtime.param_request_chunk = 0;
 				g_runtime.param_load_enabled = false;
-				g_runtime.param_load_started = false;
-				g_runtime.param_response_seen = false;
+				g_runtime.param_load_request = false;
 				g_runtime.param_waiting_response = false;
 				g_runtime.param_retry_count = 0;
 				g_runtime.param_last_request_tick = 0;
 				g_runtime.pending_param_count = 0;
 				g_runtime.initial_query_initialized = false;
+				crsf_params_end_load();
 				crsf_push_event(CRSF_EVT_DISCONNECTED, 0);
 				ESP_LOGD(TAG, "TX disconnected");
 			}
@@ -706,9 +823,7 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 	}
 }
 
-static void crsf_send_modelid_step(const crsf_status_t *status,
-							   TickType_t now,
-							   const uint8_t *model_id_frame,
+static void crsf_send_modelid_step(const uint8_t *model_id_frame,
 							   size_t model_id_len,
 							   crsf_soft_init_state_t *soft_init)
 {
@@ -719,7 +834,6 @@ static void crsf_send_modelid_step(const crsf_status_t *status,
 		ESP_LOGW(TAG, "send model id: tx failed (%d/%u)", written, (unsigned)model_id_len);
 	}
 	// Fire-and-forget: 不等回复，直接进入 ping 阶段
-	soft_init->modelid_waiting_reply = false;
 	soft_init->init_counter = CRSF_FRAME_MODELID_SENT;
 }
 
@@ -739,6 +853,20 @@ static void crsf_send_query_ping_step(const crsf_status_t *status,
 	}
 }
 
+static void crsf_param_finish_load(const char *reason)
+{
+	if (!g_runtime.param_load_enabled && !g_runtime.param_waiting_response) {
+		return;
+	}
+	ESP_LOGI(TAG, "Parameter load finished (%s): last field=%u",
+			 reason, (unsigned)g_runtime.param_request_field_id);
+	g_runtime.param_load_enabled = false;
+	g_runtime.param_waiting_response = false;
+	g_runtime.param_request_chunk = 0;
+	g_runtime.param_retry_count = 0;
+	crsf_params_end_load();
+}
+
 static bool crsf_start_param_load_now(TickType_t now, const char *reason)
 {
 	if (g_runtime.pending_param_count == 0) {
@@ -752,15 +880,16 @@ static bool crsf_start_param_load_now(TickType_t now, const char *reason)
 	}
 
 	g_runtime.param_load_enabled = true;
-	g_runtime.param_load_started = true;
+	// Field ids are inclusive: ELRS uses 0 (root folder) .. fields_count.
 	g_runtime.param_request_field_id = 0;
 	g_runtime.param_request_chunk = 0;
-	g_runtime.param_response_seen = false;
 	g_runtime.param_waiting_response = false;
 	g_runtime.param_retry_count = 0;
 	g_runtime.param_last_request_tick = now;
 
-	ESP_LOGI(TAG, "Starting parameter load (%s): %u fields", reason, g_runtime.pending_param_count);
+	ESP_LOGI(TAG, "Starting parameter load (%s): fields 0..%u query_completed=%d",
+			 reason, (unsigned)g_runtime.pending_param_count,
+			 g_status.query_completed ? 1 : 0);
 	crsf_params_start_load(CRSF_ADDRESS_DEST_MODULE, g_runtime.pending_param_count);
 	return true;
 }
@@ -784,63 +913,167 @@ static void crsf_param_timeout_check(TickType_t now)
 	}
 
 	g_runtime.param_retry_count++;
-	ESP_LOGW(TAG, "Param response timeout: field=%u chunk=%u, retry=%u",
-			 g_runtime.param_request_field_id,
-			 g_runtime.param_request_chunk,
-			 g_runtime.param_retry_count);
-	// EdgeTX 对齐：超时后继续重试当前 field/chunk，不在驱动层 skip 参数
 	g_runtime.param_waiting_response = false;
+	if (g_runtime.param_retry_count >= CRSF_PARAM_MAX_RETRIES) {
+		// Older ELRS firmwares do not expose field 0 and unknown ids never
+		// answer; skip the field instead of stalling the whole load.
+		ESP_LOGW(TAG, "Param field %u unanswered after %u tries, skipping",
+				 (unsigned)g_runtime.param_request_field_id,
+				 (unsigned)g_runtime.param_retry_count);
+		g_runtime.param_retry_count = 0;
+		g_runtime.param_request_chunk = 0;
+		if (g_runtime.param_request_field_id < 0xFFU) {
+			g_runtime.param_request_field_id++;
+		}
+	} else {
+		ESP_LOGW(TAG, "Param response timeout: field=%u chunk=%u, retry=%u",
+				 (unsigned)g_runtime.param_request_field_id,
+				 (unsigned)g_runtime.param_request_chunk,
+				 (unsigned)g_runtime.param_retry_count);
+	}
 }
 
 // 尝试构建待发参数帧，返回帧长度（0=本周期无参数帧可发）
 // 对齐 EdgeTX ELRS Lua：不发 0x2A，直接用 0x2C 逐个请求
 static size_t crsf_param_try_build_frame(uint8_t *out, TickType_t now)
 {
-	if (!g_runtime.param_load_enabled || !g_status.query_completed) {
+	// Do not gate on query_completed: a manual reload started during the
+	// initial handshake would otherwise stall silently (no requests, no
+	// timeouts, load never finishes).
+	if (!g_runtime.param_load_enabled) {
 		return 0;
 	}
 
-	if (!g_runtime.param_waiting_response) {
-		if (g_runtime.param_request_field_id < g_runtime.pending_param_count) {
-			size_t len = crsf_params_build_request_frame(
-				CRSF_ADDRESS_DEST_MODULE,
-				g_runtime.param_request_field_id,
-				g_runtime.param_request_chunk,
-				out
-			);
-			if (len > 0) {
-				g_runtime.param_waiting_response = true;
-				g_runtime.param_last_request_tick = now;
-				return len;
-			}
-		} else {
-			ESP_LOGI(TAG, "Parameter request cycle finished up to field=%u", g_runtime.pending_param_count);
-			g_runtime.param_load_enabled = false;
-		}
+	if (g_runtime.param_waiting_response) {
+		return 0;
 	}
 
-	return 0;
+	if (g_runtime.param_request_field_id > g_runtime.pending_param_count) {
+		crsf_param_finish_load("all fields requested");
+		return 0;
+	}
+
+	if (g_runtime.param_request_field_id >= CRSF_PARAM_MAX) {
+		crsf_param_finish_load("field limit reached");
+		return 0;
+	}
+
+	size_t len = crsf_params_build_request_frame(
+		CRSF_ADDRESS_DEST_MODULE,
+		g_runtime.param_request_field_id,
+		g_runtime.param_request_chunk,
+		out
+	);
+	if (len > 0) {
+		g_runtime.param_waiting_response = true;
+		g_runtime.param_last_request_tick = now;
+	}
+	return len;
 }
 
 bool crsf_driver_trigger_param_load(void)
 {
-	return crsf_start_param_load_now(xTaskGetTickCount(), "manual-trigger");
+	// Queue the request; the CRSF task owns all parameter state.
+	portENTER_CRITICAL(&g_runtime_lock);
+	g_runtime.param_load_request = true;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return true;
+}
+
+void crsf_driver_set_listen_only(bool enable)
+{
+	portENTER_CRITICAL(&g_runtime_lock);
+	g_runtime.listen_only = enable;
+	if (enable) {
+		// Drop anything queued while we are not allowed to transmit.
+		g_runtime.param_load_request = false;
+		g_runtime.param_waiting_response = false;
+		g_runtime.param_load_enabled = false;
+		g_runtime.baudrate_change_pending = false;
+		g_write_head = 0;
+		g_write_tail = 0;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+}
+
+bool crsf_driver_is_listen_only(void)
+{
+	bool listen_only;
+	portENTER_CRITICAL(&g_runtime_lock);
+	listen_only = g_runtime.listen_only;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return listen_only;
+}
+
+void crsf_driver_get_link_stats_snapshot(crsf_link_stats_t *out)
+{
+	if (!out) {
+		return;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	memcpy(out, &g_link_stats, sizeof(*out));
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+void crsf_driver_get_monitor_snapshot(crsf_monitor_t *out)
+{
+	if (!out) {
+		return;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	memcpy(out, &g_monitor, sizeof(*out));
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
+                             const uint8_t *value, size_t len)
+{
+	if (!value || len == 0 || len > CRSF_MAX_FRAME_LEN - 7) {
+		return false;
+	}
+
+	bool queued = false;
+	portENTER_CRITICAL(&g_runtime_lock);
+	const uint8_t next = (uint8_t)((g_write_tail + 1) % CRSF_WRITE_QUEUE_LEN);
+	if (next != g_write_head) {
+		crsf_write_req_t *req = &g_write_queue[g_write_tail];
+		req->device_id = device_id;
+		req->field_id = field_id;
+		req->len = (uint8_t)len;
+		memcpy(req->value, value, len);
+		g_write_tail = next;
+		queued = true;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return queued;
+}
+
+static bool crsf_pop_write_frame(uint8_t *out, size_t *out_len)
+{
+	crsf_write_req_t req;
+	bool have = false;
+
+	portENTER_CRITICAL(&g_runtime_lock);
+	if (g_write_head != g_write_tail) {
+		req = g_write_queue[g_write_head];
+		g_write_head = (uint8_t)((g_write_head + 1) % CRSF_WRITE_QUEUE_LEN);
+		have = true;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+
+	if (!have) {
+		return false;
+	}
+
+	*out_len = crsf_params_build_write_frame(req.device_id, req.field_id,
+	                                         req.value, req.len, out);
+	return *out_len > 0;
 }
 
 static void crsf_process_reply_state(const crsf_status_t *status,
 							 TickType_t now_after_tx,
 							 crsf_soft_init_state_t *soft_init)
 {
-	if (soft_init->modelid_waiting_reply) {
-		if (status->connected || status->rx_valid_frames > soft_init->modelid_reply_base) {
-			ESP_LOGI(TAG, "model id reply: success");
-			soft_init->modelid_waiting_reply = false;
-		} else if ((now_after_tx - soft_init->modelid_sent_tick) > pdMS_TO_TICKS(CRSF_LINK_TIMEOUT_MS)) {
-			ESP_LOGW(TAG, "model id reply: timeout");
-			soft_init->modelid_waiting_reply = false;
-		}
-	}
-
 	if (soft_init->ping_waiting_reply) {
 		if (status->query_completed || status->rx_valid_frames > soft_init->ping_reply_base) {
 			ESP_LOGI(TAG, "ping reply: success");
@@ -863,6 +1096,10 @@ esp_err_t crsf_driver_init(void)
 
 	// 创建事件队列（ui_task 消费）
 	g_event_queue = xQueueCreate(CRSF_EVENT_QUEUE_LEN, sizeof(crsf_event_t));
+	if (!g_event_queue) {
+		ESP_LOGE(TAG, "Failed to create CRSF event queue");
+		return ESP_ERR_NO_MEM;
+	}
 
 	// 注册参数加载完成回调
 	crsf_params_set_loaded_callback(crsf_on_params_loaded);
@@ -870,7 +1107,6 @@ esp_err_t crsf_driver_init(void)
 	memset(&g_status, 0, sizeof(g_status));
 	crsf_clear_discovered_devices();
 	crsf_params_init();
-	g_last_valid_rx_tick = 0;
 	g_last_alive_rx_tick = 0;
 
 	for (int i = 0; i < CRSF_CHANNELS_COUNT; i++) {
@@ -894,6 +1130,32 @@ esp_err_t crsf_driver_init(void)
 const crsf_status_t *crsf_driver_get_status(void)
 {
 	return &g_status;
+}
+
+void crsf_driver_get_status_snapshot(crsf_status_t *out)
+{
+	if (!out) {
+		return;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	*out = g_status;
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+bool crsf_driver_get_discovered_device_snapshot(uint8_t device_id, crsf_discovered_device_t *out)
+{
+	bool found = false;
+	if (!out) {
+		return false;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	const crsf_discovered_device_t *device = crsf_get_discovered_device_by_id(device_id);
+	if (device) {
+		*out = *device;
+		found = true;
+	}
+	portEXIT_CRITICAL(&g_status_lock);
+	return found;
 }
 
 size_t crsf_driver_get_discovered_device_count(void)
@@ -921,7 +1183,9 @@ void crsf_driver_set_model_id(uint8_t model_id)
 	crsf_runtime_refresh_model_id_frame();
 	crsf_soft_init_reset(&g_runtime.soft_init);
 	g_runtime.module_alive = false;
+	portENTER_CRITICAL(&g_status_lock);
 	g_status.query_completed = false;
+	portEXIT_CRITICAL(&g_status_lock);
 }
 
 uint8_t crsf_driver_get_model_id(void)
@@ -1010,7 +1274,9 @@ void crsf_driver_poll_rx(void)
 		if (n <= 0) {
 			break;
 		}
+		portENTER_CRITICAL(&g_status_lock);
 		g_status.rx_total_bytes += (uint32_t)n;
+		portEXIT_CRITICAL(&g_status_lock);
 		crsf_consume_rx_bytes(rx_buf, (size_t)n);
 	}
 }
@@ -1023,12 +1289,46 @@ const crsf_status_t *crsf_driver_poll_and_handle_link(void)
 
 void crsf_driver_run_tx_step(TickType_t now)
 {
-	crsf_apply_pending_baudrate_change();
+	bool listen_only;
+	portENTER_CRITICAL(&g_runtime_lock);
+	listen_only = g_runtime.listen_only;
+	portEXIT_CRITICAL(&g_runtime_lock);
+
+	if (!listen_only) {
+		crsf_apply_pending_baudrate_change();
+	}
+
+	// Consume a parameter load request queued by the UI task.
+	bool load_requested = false;
+	portENTER_CRITICAL(&g_runtime_lock);
+	if (g_runtime.param_load_request) {
+		g_runtime.param_load_request = false;
+		load_requested = true;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (load_requested && !listen_only) {
+		crsf_start_param_load_now(now, "manual-trigger");
+	}
+
 	const crsf_status_t *status = crsf_driver_get_status();
 	crsf_handle_module_alive_state(now, &g_runtime.soft_init);
 
 	// 参数状态机：仅做超时处理；启动只允许手动触发（上键）
 	crsf_param_timeout_check(now);
+
+	if (listen_only) {
+		// The radio is talking to the module; we only parse RX.
+		return;
+	}
+
+	// Parameter writes take priority over keep-alive frames (EdgeTX does the
+	// same: a pending config write replaces one RC slot).
+	uint8_t write_buf[CRSF_MAX_FRAME_LEN];
+	size_t write_len = 0;
+	if (crsf_pop_write_frame(write_buf, &write_len)) {
+		(void)crsf_driver_send_frame_blocking(write_buf, write_len);
+		return;
+	}
 
 	// ---- EdgeTX 风格 if-else 链：每周期严格只发一帧 ----
 	uint8_t tx_buf[CRSF_FRAME_MAX_LEN];
@@ -1036,8 +1336,7 @@ void crsf_driver_run_tx_step(TickType_t now)
 
 	if (g_runtime.soft_init.init_counter == CRSF_FRAME_MODELID) {
 		// ① ModelID（fire-and-forget）
-		crsf_send_modelid_step(status, now,
-					   g_runtime.model_id_frame,
+		crsf_send_modelid_step(g_runtime.model_id_frame,
 					   g_runtime.model_id_len,
 					   &g_runtime.soft_init);
 	} else if (!status->query_completed) {

@@ -2,75 +2,72 @@
 
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_check.h"
 #include "esp_log.h"
-#include "esp_rom_sys.h"
+#include "esp_rom_gpio.h"
+#include "freertos/FreeRTOS.h"
+#include "soc/gpio_pins.h"
+#include "soc/gpio_sig_map.h"
 
-#include "crsf_driver.h"
 #include "user_config.h"
 
 static const char *TAG = "crsf_tx";
 
-static uint32_t g_tx_delay_us_by_len[CRSF_FRAME_MAX_LEN + 1];
+// Routed through the GPIO matrix exactly like ExpressLRS
+// CRSFHandset::duplex_set_TX()/duplex_set_RX().
+_Static_assert(CRSF_UART_NUM == UART_NUM_1,
+               "update CRSF_TX_SIG/CRSF_RX_SIG for the selected UART");
+#define CRSF_TX_SIG U1TXD_OUT_IDX
+#define CRSF_RX_SIG U1RXD_IN_IDX
+
 static uint32_t g_current_baudrate = CRSF_BAUDRATE;
+static bool g_inverted = (CRSF_TXRX_INVERTED != 0);
 
-static void halfduplex_log_bus_switch_error(const char *phase, esp_err_t err)
+// ExpressLRS duplex_set_TX():
+//   floating pulls -> preload idle level -> output direction ->
+//   detach UART RX (feed a constant) -> route UART TX onto the pad.
+//
+// The order matters: gpio_set_direction(OUTPUT) internally calls
+// gpio_output_enable(), which routes FUNCx_OUT_SEL to SIG_GPIO_OUT_IDX and
+// disconnects the UART. Routing the UART TX must therefore happen AFTER it.
+static void halfduplex_bus_set_tx(void)
 {
-	ESP_LOGW(TAG, "%s bus switch failed: 0x%x", phase, (unsigned)err);
+	gpio_set_pull_mode(CRSF_GPIO_TXRX, GPIO_FLOATING);
+	gpio_set_level(CRSF_GPIO_TXRX, g_inverted ? 0 : 1);
+	gpio_set_direction(CRSF_GPIO_TXRX, GPIO_MODE_OUTPUT);
+
+	// Feed a constant into the RX matrix while we drive the pad so our own
+	// bytes are never received (ExpressLRS MATRIX_DETACH_IN_LOW/HIGH).
+	esp_rom_gpio_connect_in_signal(
+		g_inverted ? GPIO_MATRIX_CONST_ZERO_INPUT : GPIO_MATRIX_CONST_ONE_INPUT,
+		CRSF_RX_SIG, false);
+
+	esp_rom_gpio_connect_out_signal(CRSF_GPIO_TXRX, CRSF_TX_SIG, g_inverted, false);
 }
 
-static esp_err_t halfduplex_bus_set_tx(void)
+// ExpressLRS duplex_set_RX():
+//   input direction -> route the pad into the UART RX matrix -> pulls.
+// gpio_set_direction(INPUT) calls gpio_output_disable(), which clears the
+// output enable and switches OEN_SEL to the GPIO register, so the pad is
+// really released on ESP32-C3.
+static void halfduplex_bus_set_rx(void)
 {
-	esp_err_t err = gpio_set_direction(CRSF_GPIO_TXRX, GPIO_MODE_INPUT_OUTPUT);
-	if (err != ESP_OK) {
-		return err;
+	gpio_set_direction(CRSF_GPIO_TXRX, GPIO_MODE_INPUT);
+	esp_rom_gpio_connect_in_signal(CRSF_GPIO_TXRX, CRSF_RX_SIG, g_inverted);
+
+	if (g_inverted) {
+		gpio_pulldown_en(CRSF_GPIO_TXRX);
+		gpio_pullup_dis(CRSF_GPIO_TXRX);
+	} else {
+		gpio_pullup_en(CRSF_GPIO_TXRX);
+		gpio_pulldown_dis(CRSF_GPIO_TXRX);
 	}
-
-	err = gpio_pullup_dis(CRSF_GPIO_TXRX);
-	if (err != ESP_OK) {
-		return err;
-	}
-
-	return uart_set_pin(CRSF_UART_NUM,
-					CRSF_GPIO_TXRX,
-					CRSF_GPIO_TXRX,
-					UART_PIN_NO_CHANGE,
-					UART_PIN_NO_CHANGE);
-}
-
-static esp_err_t halfduplex_bus_set_rx(void)
-{
-	esp_err_t err = gpio_set_direction(CRSF_GPIO_TXRX, GPIO_MODE_INPUT);
-	if (err != ESP_OK) {
-		return err;
-	}
-
-	return gpio_pullup_en(CRSF_GPIO_TXRX);
-}
-
-static uint32_t halfduplex_compute_tx_delay_us(size_t len)
-{
-	if (len == 0U || g_current_baudrate == 0U) {
-		return (uint32_t)CRSF_TXRX_GUARD_US;
-	}
-
-	const uint64_t bits = (uint64_t)len * 10ULL;
-	const uint64_t us = (bits * 1000000ULL + (uint64_t)g_current_baudrate - 1ULL) /
-						 (uint64_t)g_current_baudrate;
-	return (uint32_t)us + (uint32_t)CRSF_TXRX_GUARD_US;
-}
-
-static uint32_t halfduplex_get_tx_delay_us(size_t len)
-{
-	if (len <= CRSF_FRAME_MAX_LEN) {
-		return g_tx_delay_us_by_len[len];
-	}
-
-	return halfduplex_compute_tx_delay_us(len);
 }
 
 esp_err_t halfduplex_uart_init(void)
 {
 	g_current_baudrate = CRSF_BAUDRATE;
+	g_inverted = (CRSF_TXRX_INVERTED != 0);
 
 	const uart_config_t cfg = {
 		.baud_rate = (int)g_current_baudrate,
@@ -82,24 +79,26 @@ esp_err_t halfduplex_uart_init(void)
 	};
 
 	ESP_RETURN_ON_ERROR(uart_driver_install(CRSF_UART_NUM, 1024, 0, 0, NULL, 0), TAG,
-					"uart_driver_install failed");
+						"uart_driver_install failed");
 	ESP_RETURN_ON_ERROR(uart_param_config(CRSF_UART_NUM, &cfg), TAG,
-					"uart_param_config failed");
+						"uart_param_config failed");
 	ESP_RETURN_ON_ERROR(uart_set_pin(CRSF_UART_NUM,
-						 CRSF_GPIO_TXRX,
-						 CRSF_GPIO_TXRX,
-						 UART_PIN_NO_CHANGE,
-						 UART_PIN_NO_CHANGE),
-				TAG,
-				"uart_set_pin failed");
+							 CRSF_GPIO_TXRX,
+							 CRSF_GPIO_TXRX,
+							 UART_PIN_NO_CHANGE,
+							 UART_PIN_NO_CHANGE),
+					TAG,
+					"uart_set_pin failed");
 	ESP_RETURN_ON_ERROR(uart_set_mode(CRSF_UART_NUM, UART_MODE_UART), TAG,
-					"uart_set_mode failed");
-	ESP_RETURN_ON_ERROR(halfduplex_bus_set_rx(), TAG, "halfduplex_bus_set_rx failed");
+						"uart_set_mode failed");
 
-	for (size_t len = 0; len <= CRSF_FRAME_MAX_LEN; len++) {
-		g_tx_delay_us_by_len[len] = halfduplex_compute_tx_delay_us(len);
-	}
+	halfduplex_bus_set_rx();
+	uart_flush_input(CRSF_UART_NUM);
 
+	ESP_LOGI(TAG, "CRSF UART ready: pin=%d baud=%lu polarity=%s",
+			 (int)CRSF_GPIO_TXRX,
+			 (unsigned long)g_current_baudrate,
+			 g_inverted ? "inverted (S.Port)" : "normal");
 	return ESP_OK;
 }
 
@@ -110,13 +109,9 @@ esp_err_t halfduplex_uart_set_baudrate(uint32_t baudrate)
 	}
 
 	ESP_RETURN_ON_ERROR(uart_set_baudrate(CRSF_UART_NUM, baudrate), TAG,
-					"uart_set_baudrate failed");
+						"uart_set_baudrate failed");
 
 	g_current_baudrate = baudrate;
-	for (size_t len = 0; len <= CRSF_FRAME_MAX_LEN; len++) {
-		g_tx_delay_us_by_len[len] = halfduplex_compute_tx_delay_us(len);
-	}
-
 	ESP_LOGI(TAG, "UART baudrate switched to %lu", (unsigned long)g_current_baudrate);
 	return ESP_OK;
 }
@@ -126,27 +121,30 @@ uint32_t halfduplex_uart_get_baudrate(void)
 	return g_current_baudrate;
 }
 
+bool halfduplex_uart_get_inverted(void)
+{
+	return g_inverted;
+}
+
 int halfduplex_uart_send_blocking(const uint8_t *buf, size_t len)
 {
 	if (!buf || len == 0U) {
 		return -1;
 	}
 
-	const esp_err_t err = halfduplex_bus_set_tx();
-	if (err != ESP_OK) {
-		halfduplex_log_bus_switch_error("TX", err);
-	}
+	halfduplex_bus_set_tx();
 
 	const int written = uart_write_bytes(CRSF_UART_NUM, buf, len);
-	esp_rom_delay_us(halfduplex_get_tx_delay_us((size_t)((written > 0) ? written : 0)));
 
-	// 丢弃半双工回显：TX 期间 UART RX 收到的自身发送字节
-	uart_flush_input(CRSF_UART_NUM);
-
-	const esp_err_t rx_err = halfduplex_bus_set_rx();
-	if (rx_err != ESP_OK) {
-		halfduplex_log_bus_switch_error("RX", rx_err);
+	// ExpressLRS waits until the transmitter is idle, then immediately goes
+	// back to RX so the module can answer in the very next bit times.
+	const esp_err_t wait_err = uart_wait_tx_done(CRSF_UART_NUM, pdMS_TO_TICKS(20));
+	if (wait_err != ESP_OK) {
+		ESP_LOGW(TAG, "uart_wait_tx_done failed: 0x%x", (unsigned)wait_err);
 	}
+
+	// RX was detached during TX, so there is no echo to flush.
+	halfduplex_bus_set_rx();
 
 	return written;
 }
