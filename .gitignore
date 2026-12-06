@@ -83,3 +83,9 @@ Desktop.ini
 
 # Local reference source dump (kept on disk, not in the repo)
 edgetx-2.12.0/
+
+# Local reference source dumps (kept on disk, not in the repo)
+ExpressLRS-4.0.0/
+TBS agent/
+elrs.lua
+.devcontainer/
