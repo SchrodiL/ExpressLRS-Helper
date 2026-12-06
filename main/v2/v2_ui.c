@@ -46,6 +46,7 @@ typedef enum {
     SC_HOPS,
     SC_DEVICE,
     SC_MODEL,
+    SC_QUICK,
     SC_MENU,
     SC_VALUE,
     SC_STREDIT,
@@ -123,6 +124,12 @@ typedef struct {
     crsf_elrs_status_t elrs;
     uint32_t next_rx_req_ms;
     uint32_t rf_refresh_ms;
+
+    int8_t quick_sel;          // -1 = nothing preselected, 0..2 = row
+    bool quick_edit;
+    int8_t quick_id[3];
+    uint8_t quick_opt[3];
+    uint8_t quick_cnt[3];
 
     char toast[32];
     uint32_t toast_until;
@@ -1314,6 +1321,174 @@ static void draw_model(void)
     v2_display_text_right(234, 126, "OK SEND", 1, V2_G2);
 }
 
+// ------------------------------------------------------------- settings page
+
+static const char *quick_label(int i)
+{
+    return i == 0 ? "RATE" : (i == 1 ? "TELE" : "SWCH");
+}
+
+static void quick_find_params(void)
+{
+    s.quick_id[0] = find_param_by_name("PACKET RATE");
+    s.quick_id[1] = find_param_by_name("TELEM RATIO");
+    s.quick_id[2] = find_param_by_name("SWITCH MODE");
+    for (int i = 0; i < 3; i++) {
+        s.quick_cnt[i] = 0;
+        s.quick_opt[i] = 0;
+        crsf_param_field_t f;
+        if (s.quick_id[i] >= 0 &&
+            crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f) &&
+            field_type(&f) == PARAM_FIELD_SELECT) {
+            const int c = select_count(f.values);
+            if (c > 0) {
+                s.quick_cnt[i] = (uint8_t)c;
+                s.quick_opt[i] = (uint8_t)((uint32_t)f.value % (uint32_t)c);
+            }
+        }
+    }
+}
+
+static void quick_row_value(int i, char *out, size_t n)
+{
+    crsf_param_field_t f;
+    if (s.quick_id[i] < 0 ||
+        !crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f)) {
+        snprintf(out, n, "--");
+        return;
+    }
+    if (field_type(&f) == PARAM_FIELD_SELECT && s.quick_cnt[i] > 0) {
+        const int idx = (s.quick_edit && s.quick_sel == i)
+                            ? (int)s.quick_opt[i]
+                            : (int)((uint32_t)f.value % s.quick_cnt[i]);
+        select_option(f.values, idx, out, n);
+        if (i == 0) {
+            char *full = strstr(out, " Full");
+            if (full) {
+                full[1] = 'F';
+                full[2] = 0;
+            }
+        } else if (i == 2 && strstr(out, "Hybrid")) {
+            snprintf(out, n, "HYB");
+        }
+    } else {
+        param_value_text(&f, out, n);
+    }
+}
+
+static void quick_text_bold(int x, int y, int max_x, const char *t, int scale, v2_color_t c)
+{
+    v2_display_text_clip(x, y, max_x, t, scale, c);
+    v2_display_text_clip(x + 1, y, max_x, t, scale, c);
+}
+
+static void quick_fill_disc(int cx, int cy, int r, v2_color_t c)
+{
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r * r) {
+                v2_display_pixel(cx + dx, cy + dy, c);
+            }
+        }
+    }
+}
+
+static void quick_fill_round(int x, int y, int w, int h, int r, v2_color_t c)
+{
+    v2_display_fill(x + r, y, w - 2 * r, h, c);
+    v2_display_fill(x, y + r, w, h - 2 * r, c);
+    quick_fill_disc(x + r, y + r, r, c);
+    quick_fill_disc(x + w - 1 - r, y + r, r, c);
+    quick_fill_disc(x + r, y + h - 1 - r, r, c);
+    quick_fill_disc(x + w - 1 - r, y + h - 1 - r, r, c);
+}
+
+static void quick_text_bold_right(int xr, int y, const char *t, int scale, v2_color_t c)
+{
+    const int x = xr - v2_display_text_width(t, scale);
+    v2_display_text(x, y, t, scale, c);
+    v2_display_text(x + 1, y, t, scale, c);
+}
+
+static void draw_quick(void)
+{
+    v2_display_clear(V2_BG);
+
+    const int slot_h = 45;
+    for (int i = 0; i < 3; i++) {
+        const int sy = i * slot_h;
+        char val[44];
+        quick_row_value(i, val, sizeof(val));
+        const char *name = quick_label(i);
+
+        const bool editing = s.quick_edit && s.quick_sel == i;
+        const bool selected = !s.quick_edit && s.quick_sel == i;
+
+        if (editing) {
+            v2_display_fill(0, sy + 4, LCD_H_RES, slot_h - 8, V2_ORANGE);
+        }
+
+        int ns;
+        int vs;
+        int nx;
+        int vr = 220;
+        v2_color_t nc;
+        if (editing || selected) {
+            ns = 3;
+            vs = 3;
+            nx = editing ? 10 : 20;
+            nc = editing ? V2_BG : V2_WHITE;
+            // grow to scale 4 whenever the row still fits
+            if (v2_display_text_width(name, 4) + v2_display_text_width(val, 3) + 6 <=
+                vr - nx) {
+                ns = 4;
+            }
+        } else {
+            ns = 2;
+            vs = 2;
+            nx = 20;
+            nc = V2_G3;
+        }
+
+        const int ny = sy + (slot_h - 7 * ns) / 2;
+        const int vy = sy + (slot_h - 7 * vs) / 2;
+        const int wv = v2_display_text_width(val, vs);
+
+        if (selected) {
+            const int ly = sy + slot_h / 2 - 2;
+            v2_display_fill(2, ly, 12, 4, V2_ORANGE);
+            v2_display_fill(LCD_H_RES - 12, ly, 12, 4, V2_ORANGE);
+            // rounded orange frame around the selected option text
+            const int bx = vr - wv - 5;
+            const int by = vy - 5;
+            const int bw = wv + 10;
+            const int bh = 7 * vs + 10;
+            quick_fill_round(bx, by, bw, bh, 5, V2_ORANGE);
+            quick_fill_round(bx + 2, by + 2, bw - 4, bh - 4, 4, V2_BG);
+        }
+
+        quick_text_bold(nx, ny, vr - wv - 8, name, ns, nc);
+        quick_text_bold_right(vr, vy, val, vs, nc);
+    }
+}
+
+static void quick_save(void)
+{
+    const int i = s.quick_sel;
+    if (i < 0 || s.quick_id[i] < 0 || s.quick_cnt[i] == 0) {
+        toast("NOT AVAILABLE");
+        return;
+    }
+    const uint8_t payload = s.quick_opt[i];
+    if (crsf_driver_write_param(MODULE_ID, (uint8_t)s.quick_id[i], &payload, 1)) {
+        crsf_params_apply_write(MODULE_ID, (uint8_t)s.quick_id[i], &payload, 1);
+        toast("SAVED");
+        schedule_param_refresh();
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
 static void draw_menu(void)
 {
     v2_display_clear(V2_BG);
@@ -1798,6 +1973,7 @@ static void draw_scene(void)
     case SC_HOPS: draw_hops(); break;
     case SC_DEVICE: draw_device(); break;
     case SC_MODEL: draw_model(); break;
+    case SC_QUICK: draw_quick(); break;
     case SC_MENU: draw_menu(); break;
     case SC_VALUE: draw_value(); break;
     case SC_STREDIT: draw_stredit(); break;
@@ -2247,6 +2423,61 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
+    if (s.scene == SC_QUICK) {
+        if (s.quick_edit) {
+            if (ev->key == V2_KEY_LEFT && longp) {
+                s.quick_edit = false;
+                s.scene = SC_DEVICE;
+                return;
+            }
+            if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+                if ((press || repeat) && s.quick_sel >= 0 &&
+                    s.quick_cnt[s.quick_sel] > 0) {
+                    const int i = s.quick_sel;
+                    const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
+                    s.quick_opt[i] = (uint8_t)((s.quick_opt[i] + d + s.quick_cnt[i]) %
+                                               s.quick_cnt[i]);
+                }
+            } else if (ev->key == V2_KEY_CENTER && press) {
+                quick_save();
+                s.quick_edit = false;
+            }
+            return;
+        }
+        if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
+            s.scene = SC_DEVICE;
+            s.scene_ms = now_ms();
+            return;
+        }
+        if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
+            if (press || repeat) {
+                if (s.quick_sel < 0) {
+                    s.quick_sel = 0;
+                } else {
+                    const int d = (ev->key == V2_KEY_DOWN) ? 1 : -1;
+                    s.quick_sel = (int8_t)((s.quick_sel + d + 3) % 3);
+                }
+            }
+        } else if (ev->key == V2_KEY_CENTER && press) {
+            if (s.quick_sel < 0) {
+                s.quick_sel = 0;
+            } else if (s.quick_id[s.quick_sel] >= 0 && s.quick_cnt[s.quick_sel] > 0) {
+                crsf_param_field_t f;
+                if (crsf_params_get_field_snapshot(MODULE_ID,
+                                                   (uint8_t)s.quick_id[s.quick_sel],
+                                                   &f)) {
+                    const int c = select_count(f.values);
+                    if (c > 0) {
+                        s.quick_opt[s.quick_sel] =
+                            (uint8_t)((uint32_t)f.value % (uint32_t)c);
+                    }
+                }
+                s.quick_edit = true;
+            }
+        }
+        return;
+    }
+
     if (s.scene == SC_STREDIT) {
         if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
             if (longp && ev->key == V2_KEY_LEFT) {
@@ -2337,28 +2568,26 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
-    if (ev->key == V2_KEY_CENTER) {
-        if (longp) {
-            s.scene = SC_MENU;
-            s.menu_dir = 0;
-            s.menu_stack_n = 0;
+    if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+        if (press) {
+            s.scene = SC_QUICK;
             s.scene_ms = now_ms();
-            if (crsf_params_is_loaded(MODULE_ID)) {
-                rebuild_menu();
-            }
+            s.quick_sel = 0;
+            s.quick_edit = false;
+            quick_find_params();
             if (!crsf_params_is_loaded(MODULE_ID) && !s.load_requested) {
                 crsf_driver_trigger_param_load();
                 s.load_requested = true;
             }
-        } else if (press) {
-            if (!s.status.connected) {
-                toast("NO MODULE");
-                return;
-            }
-            s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
-            s.scene = SC_MODEL;
-            s.scene_ms = now_ms();
         }
+    } else if (ev->key == V2_KEY_CENTER && press) {
+        if (!s.status.connected) {
+            toast("NO MODULE");
+            return;
+        }
+        s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
+        s.scene = SC_MODEL;
+        s.scene_ms = now_ms();
     }
 }
 
@@ -2479,6 +2708,9 @@ static void poll_crsf(uint32_t now)
             s.menu_sel = keep < s.menu_n ? keep : s.menu_n - 1;
         }
         refresh_rf_info();
+        if (!s.quick_edit) {
+            quick_find_params();
+        }
         toast("PARAMS READY");
     }
 
@@ -2492,14 +2724,18 @@ static void poll_crsf(uint32_t now)
         }
     }
 
-    if (s.params_loaded && s.scene == SC_MENU) {
+    if (s.params_loaded && (s.scene == SC_MENU || s.scene == SC_QUICK)) {
         const uint32_t rev = crsf_params_get_revision();
         if (rev != s.params_rev) {
             s.params_rev = rev;
-            const int keep = s.menu_sel;
-            rebuild_menu();
-            if (s.menu_n > 0) {
-                s.menu_sel = keep < s.menu_n ? keep : s.menu_n - 1;
+            if (s.scene == SC_MENU) {
+                const int keep = s.menu_sel;
+                rebuild_menu();
+                if (s.menu_n > 0) {
+                    s.menu_sel = keep < s.menu_n ? keep : s.menu_n - 1;
+                }
+            } else if (!s.quick_edit) {
+                quick_find_params();
             }
         }
     }
