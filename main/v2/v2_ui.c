@@ -48,6 +48,8 @@ typedef enum {
     SC_DEVICE,
     SC_MODEL,
     SC_QUICK,
+    SC_BINDING,
+    SC_KEYPAD,
     SC_MENU,
     SC_VALUE,
     SC_STREDIT,
@@ -137,6 +139,13 @@ typedef struct {
     uint8_t quick_row_kind[4];
     uint8_t quick_row_slot[4];
     bool dev_mode;             // show every settings row / page
+
+    uint8_t bind_sel;          // 0 = set phrase, 1 = bind
+    uint8_t phrase_len;
+    char phrase[8];
+    uint8_t key_sel;           // 0..11 on the keypad grid
+    uint32_t uid_req_ms;
+    uint32_t bind_flash_until; // BIND button stays inverted until this time
 
     char toast[32];
     uint32_t toast_until;
@@ -1686,6 +1695,200 @@ static void quick_save(void)
     }
 }
 
+// ------------------------------------------------------------- binding page
+
+static bool module_uid_supported(void)
+{
+    // The MSP-over-CRSF endpoint (UID read / bind phrase) landed in ELRS 4.1.
+    return s.status.connected &&
+           (s.status.fw_major > 4 ||
+            (s.status.fw_major == 4 && s.status.fw_minor >= 1));
+}
+
+static int16_t find_command_by_name(const char *needle)
+{
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (field_type(&f) != PARAM_FIELD_COMMAND) {
+            continue;
+        }
+        if (name_contains(f.name, needle)) {
+            return (int16_t)id;
+        }
+    }
+    return -1;
+}
+
+static void binding_bind(void)
+{
+    if (!crsf_params_is_loaded(MODULE_ID)) {
+        if (!s.load_requested) {
+            crsf_driver_trigger_param_load();
+            s.load_requested = true;
+        }
+        toast("LOADING PARAMS");
+        return;
+    }
+    const int16_t id = find_command_by_name("BIND");
+    if (id < 0) {
+        toast("NOT AVAILABLE");
+        return;
+    }
+    const uint8_t start = 0;
+    if (crsf_driver_write_param(MODULE_ID, (uint8_t)id, &start, 1)) {
+        // invert the BIND button while the module runs its binding sequence
+        s.bind_flash_until = now_ms() + 5000;
+        toast("BINDING");
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
+static void bind_box(int x, int y, int w, int h, bool selected, bool filled)
+{
+    // 2 px ring: orange when preselected, dim grey otherwise; filled = inverted
+    quick_fill_round(x, y, w, h, 5, (selected || filled) ? V2_ORANGE : V2_G1);
+    if (!filled) {
+        quick_fill_round(x + 2, y + 2, w - 4, h - 4, 4, V2_BG);
+    }
+}
+
+static void bind_word_line(int x, int y, int w, const char *t, int scale, v2_color_t c)
+{
+    v2_display_text(x + (w - v2_display_text_width(t, scale)) / 2, y, t, scale, c);
+}
+
+static void draw_binding(void)
+{
+    v2_display_clear(V2_BG);
+    const bool uid_ok = module_uid_supported();
+    const int sel = uid_ok ? s.bind_sel : 1;
+
+    if (uid_ok) {
+        v2_display_text_center(4, "UID", 1, V2_ORANGE);
+        char hex[20];
+        if (s.status.uid_valid) {
+            snprintf(hex, sizeof(hex), "%02X%02X%02X%02X%02X%02X",
+                     s.status.uid[0], s.status.uid[1], s.status.uid[2],
+                     s.status.uid[3], s.status.uid[4], s.status.uid[5]);
+        } else {
+            strcpy(hex, "------------");
+        }
+        bind_word_line(0, 14, LCD_H_RES, hex, 2, V2_WHITE);
+    }
+
+    // two equal-height frames filling the rest of the screen
+    const int box_y = 36;
+    const int box_h = LCD_V_RES - box_y - 5;
+
+    const bool flashing = (int32_t)(now_ms() - s.bind_flash_until) < 0;
+
+    if (uid_ok) {
+        bind_box(6, box_y, 110, box_h, sel == 0, false);
+        const v2_color_t pc = sel == 0 ? V2_WHITE : V2_G3;
+        const int lh = 7 * 2;
+        const int gap = 10;
+        const int step = lh + gap;
+        const int lines_h = 3 * lh + 2 * gap;
+        const int ty = box_y + (box_h - lines_h) / 2;
+        bind_word_line(6, ty, 110, "SET", 2, pc);
+        bind_word_line(6, ty + step, 110, "BINDING", 2, pc);
+        bind_word_line(6, ty + 2 * step, 110, "PHRASE", 2, pc);
+        bind_box(124, box_y, 110, box_h, sel == 1, flashing);
+        bind_word_line(124, box_y + (box_h - 7 * 3) / 2, 110, "BIND", 3,
+                       flashing ? V2_BG : (sel == 1 ? V2_WHITE : V2_G3));
+    } else {
+        bind_box(65, box_y, 110, box_h, true, flashing);
+        bind_word_line(65, box_y + (box_h - 7 * 3) / 2, 110, "BIND", 3,
+                       flashing ? V2_BG : V2_WHITE);
+    }
+}
+
+static const char *keypad_label(int i)
+{
+    static const char *const labels[12] = {
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "RTN", "0", "OK"
+    };
+    return labels[i];
+}
+
+static void draw_keypad(void)
+{
+    v2_display_clear(V2_BG);
+
+    // six phrase slots on the top strip
+    const int adv = 18;
+    const int x0 = (LCD_H_RES - (6 * adv - 3)) / 2;
+    for (int k = 0; k < 6; k++) {
+        const bool filled = k < (int)s.phrase_len;
+        const char t[2] = { filled ? s.phrase[k] : '-', 0 };
+        v2_display_text(x0 + k * adv, 6, t, 3, filled ? V2_WHITE : V2_G2);
+    }
+    v2_display_hline(0, 31, LCD_H_RES, V2_G1);
+
+    // 3 x 4 key grid
+    const int top = 34;
+    const int cw = LCD_H_RES / 3;
+    const int ch = (LCD_V_RES - top) / 4;
+    for (int c = 1; c < 3; c++) {
+        v2_display_fill(c * cw, top, 2, 4 * ch, V2_G1);
+    }
+    for (int r = 1; r < 4; r++) {
+        v2_display_fill(0, top + r * ch, LCD_H_RES, 2, V2_G1);
+    }
+    for (int i = 0; i < 12; i++) {
+        const int cx = (i % 3) * cw;
+        const int cy = top + (i / 3) * ch;
+        const bool sel = (i == s.key_sel);
+        if (sel) {
+            quick_fill_round(cx + 2, cy + 2, cw - 4, ch - 4, 4, V2_ORANGE);
+        }
+        const char *t = keypad_label(i);
+        const int sc = (i == 9 || i == 11) ? 2 : 3;
+        const int tw = v2_display_text_width(t, sc);
+        v2_display_text(cx + (cw - tw) / 2, cy + (ch - 7 * sc) / 2, t, sc,
+                        sel ? V2_BG : V2_WHITE);
+    }
+}
+
+static void keypad_press(void)
+{
+    if (s.key_sel == 9) {          // DEL, bottom-left
+        if (s.phrase_len > 0) {
+            s.phrase_len--;
+            s.phrase[s.phrase_len] = 0;
+        } else {
+            // nothing to delete: a DEL press leaves the keypad
+            s.scene = SC_BINDING;
+            s.scene_ms = now_ms();
+        }
+        return;
+    }
+    if (s.key_sel == 11) {         // OK, bottom-right
+        if (s.phrase_len == 0) {
+            toast("ENTER PHRASE");
+            return;
+        }
+        if (crsf_driver_set_bind_phrase(s.phrase, s.phrase_len)) {
+            toast("PHRASE SENT");
+        } else {
+            toast("SEND FAILED");
+        }
+        s.scene = SC_BINDING;
+        s.scene_ms = now_ms();
+        return;
+    }
+    if (s.phrase_len < 6) {
+        s.phrase[s.phrase_len++] =
+            (s.key_sel == 10) ? '0' : (char)('1' + s.key_sel);
+        s.phrase[s.phrase_len] = 0;
+    }
+}
+
 static void draw_menu(void)
 {
     v2_display_clear(V2_BG);
@@ -2171,6 +2374,8 @@ static void draw_scene(void)
     case SC_DEVICE: draw_device(); break;
     case SC_MODEL: draw_model(); break;
     case SC_QUICK: draw_quick(); break;
+    case SC_BINDING: draw_binding(); break;
+    case SC_KEYPAD: draw_keypad(); break;
     case SC_MENU: draw_menu(); break;
     case SC_VALUE: draw_value(); break;
     case SC_STREDIT: draw_stredit(); break;
@@ -2702,6 +2907,64 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
+    if (s.scene == SC_BINDING) {
+        const bool uid_ok = module_uid_supported();
+        const int sel = uid_ok ? s.bind_sel : 1;
+        if ((ev->key == V2_KEY_UP && press) || (ev->key == V2_KEY_LEFT && longp)) {
+            // UP (or long LEFT) goes back to the Device page
+            s.scene = SC_DEVICE;
+            s.scene_ms = now_ms();
+            return;
+        }
+        if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && (press || repeat)) {
+            if (uid_ok) {
+                const bool fwd = ev->key == V2_KEY_RIGHT;
+                s.bind_sel = (uint8_t)((s.bind_sel + (fwd ? 1 : -1) + 2) % 2);
+            }
+        } else if (ev->key == V2_KEY_CENTER && press) {
+            if (sel == 0) {
+                s.phrase_len = 0;
+                memset(s.phrase, 0, sizeof(s.phrase));
+                s.key_sel = 10;
+                s.scene = SC_KEYPAD;
+                s.scene_ms = now_ms();
+            } else {
+                binding_bind();
+            }
+        }
+        return;
+    }
+
+    if (s.scene == SC_KEYPAD) {
+        if (ev->key == V2_KEY_LEFT && longp) {
+            s.scene = SC_BINDING;
+            s.scene_ms = now_ms();
+            return;
+        }
+        if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN ||
+            ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            if (press || repeat) {
+                const int row = s.key_sel / 3;
+                const int col = s.key_sel % 3;
+                int r = row;
+                int c = col;
+                if (ev->key == V2_KEY_UP) {
+                    r = (row + 3) % 4;
+                } else if (ev->key == V2_KEY_DOWN) {
+                    r = (row + 1) % 4;
+                } else if (ev->key == V2_KEY_LEFT) {
+                    c = (col + 2) % 3;
+                } else {
+                    c = (col + 1) % 3;
+                }
+                s.key_sel = (uint8_t)(r * 3 + c);
+            }
+        } else if (ev->key == V2_KEY_CENTER && press) {
+            keypad_press();
+        }
+        return;
+    }
+
     if (s.scene == SC_BIND || s.scene == SC_WIFI) {
         if (press && (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_CENTER)) {
             go_home();
@@ -2774,6 +3037,15 @@ static void handle_key(const v2_key_event_t *ev)
         }
         s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
         s.scene = SC_MODEL;
+        s.scene_ms = now_ms();
+    } else if (ev->key == V2_KEY_DOWN && press) {
+        if (!s.status.connected) {
+            toast("NO MODULE");
+            return;
+        }
+        s.bind_sel = 0;
+        s.uid_req_ms = 0;
+        s.scene = SC_BINDING;
         s.scene_ms = now_ms();
     } else if (ev->key == V2_KEY_UP && longp) {
         // dev mode: show every settings row and the band/antenna page
@@ -2880,6 +3152,12 @@ static void poll_crsf(uint32_t now)
         time_due(now, s.next_rx_req_ms)) {
         s.next_rx_req_ms = now + V2_RX_STATUS_INTERVAL_MS;
         crsf_driver_request_elrs_status();
+    }
+
+    if (!s.monitor && s.scene == SC_BINDING && module_uid_supported() &&
+        time_due(now, s.uid_req_ms)) {
+        s.uid_req_ms = now + 1000;
+        crsf_driver_request_uid();
     }
 
     if (s.monitor) {

@@ -52,6 +52,8 @@ typedef struct {
 	uint8_t fw_major;
 	uint8_t fw_minor;
 	uint8_t fw_revision;
+	uint8_t uid[6];          // ELRS 4.1+ UID read over MSP-over-CRSF
+	bool uid_valid;
 	uint32_t rx_valid_frames;
 	uint32_t rx_total_bytes;
 	uint8_t active_device_id;
@@ -154,6 +156,12 @@ void crsf_driver_get_monitor_snapshot(crsf_monitor_t *out);
 
 // ELRS status (0x2E). Request it with a parameter-0 write of value 0.
 bool crsf_driver_request_elrs_status(void);
+
+// ELRS 4.1+ MSP-over-CRSF endpoint: read the receiver UID (reply lands in
+// crsf_status_t.uid) and set the binding phrase (6 raw bytes). Both frames
+// are queued and sent at the next CRSF slot, like parameter writes.
+bool crsf_driver_request_uid(void);
+bool crsf_driver_set_bind_phrase(const char *phrase, size_t len);
 void crsf_driver_get_elrs_status_snapshot(crsf_elrs_status_t *out);
 
 // Queue a 0x2D parameter write for the next CRSF slot.

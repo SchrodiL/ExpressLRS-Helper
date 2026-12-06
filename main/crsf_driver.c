@@ -53,6 +53,14 @@ static uint32_t crsf_get_param_field_timeout_ms(bool device_known, bool is_elrs)
 #define CRSF_FRAMETYPE_PARAM_WRITE    0x2D
 #define CRSF_FRAMETYPE_COMMAND     0x32
 #define CRSF_FRAMETYPE_ELRS_STATUS 0x2E
+#define CRSF_FRAMETYPE_MSP_REQ   0x7A
+#define CRSF_FRAMETYPE_MSP_RESP  0x7B
+#define CRSF_FRAMETYPE_MSP_WRITE 0x7C
+
+// ELRS 4.1+ MSP-over-CRSF endpoint (MSP_ELRS_RXTX_CONFIG) and its sub-commands.
+#define CRSF_MSP_ELRS_RXTX     0x2D
+#define CRSF_MSP_SUBCMD_UID    0x00
+#define CRSF_MSP_SUBCMD_PHRASE 0x01
 
 #define CRSF_SUBCMD           0x10
 #define CRSF_CMD_MODEL_SELECT 0x05
@@ -97,6 +105,9 @@ typedef struct {
 	uint8_t pending_baudrate_index;
 	bool listen_only;
 	bool model_id_pending;
+	bool msp_pending;
+	uint8_t msp_frame[32];
+	size_t msp_len;
 } crsf_runtime_state_t;
 
 static crsf_status_t g_status;
@@ -319,6 +330,33 @@ size_t crsf_build_ping_frame(uint8_t out[6])
 	out[4] = CRSF_ADDRESS_SOURCE_RADIO;
 	out[5] = crsf_crc8(&out[2], 3);
 	return 6;
+}
+
+static size_t crsf_build_msp_rxtx_frame(uint8_t type, uint8_t subcmd,
+										const uint8_t *data, size_t data_len,
+										uint8_t *out, size_t out_sz)
+{
+	// sync | len | type | dest | origin | 0x30 | size | 0x2D | subcmd | data | crc
+	const size_t total = 10 + data_len;
+	if (!out || data_len > 16 || out_sz < total) {
+		return 0;
+	}
+	size_t n = 0;
+	out[n++] = CRSF_UART_SYNC;
+	out[n++] = (uint8_t)(total - 2);
+	out[n++] = type;
+	out[n++] = CRSF_ADDRESS_DEST_MODULE;
+	out[n++] = CRSF_ADDRESS_SOURCE_RADIO;
+	out[n++] = 0x30;
+	out[n++] = (uint8_t)(data_len + 1);
+	out[n++] = CRSF_MSP_ELRS_RXTX;
+	out[n++] = subcmd;
+	if (data_len > 0) {
+		memcpy(&out[n], data, data_len);
+		n += data_len;
+	}
+	out[n] = crsf_crc8(&out[2], n - 2);
+	return n + 1;
 }
 
 static bool crsf_is_valid_header(uint8_t b)
@@ -564,6 +602,19 @@ static void crsf_parse_elrs_status(const uint8_t *frame, size_t frame_len)
 	portEXIT_CRITICAL(&g_status_lock);
 }
 
+static void crsf_parse_msp_resp(const uint8_t *frame, size_t frame_len)
+{
+	// [0xC8][len][0x7B][origin][dest][0x30][size][0x2D][subcmd][data...][crc]
+	if (frame_len < 16 || frame[5] != 0x30 || frame[7] != CRSF_MSP_ELRS_RXTX ||
+	    frame[8] != CRSF_MSP_SUBCMD_UID) {
+		return;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	memcpy(g_status.uid, &frame[9], 6);
+	g_status.uid_valid = true;
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
 static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 {
 	static uint8_t accum[CRSF_RX_ACCUM_SIZE];
@@ -624,6 +675,8 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 				crsf_parse_param_write_echo(frame, frame_len);
 			} else if (frame[2] == CRSF_FRAMETYPE_ELRS_STATUS) {
 				crsf_parse_elrs_status(frame, frame_len);
+			} else if (frame[2] == CRSF_FRAMETYPE_MSP_RESP) {
+				crsf_parse_msp_resp(frame, frame_len);
 			}
 
 			const bool is_local_rc_echo =
@@ -1104,6 +1157,44 @@ bool crsf_driver_request_elrs_status(void)
 	return crsf_driver_write_param(CRSF_ADDRESS_DEST_MODULE, 0, &zero, 1);
 }
 
+bool crsf_driver_request_uid(void)
+{
+	uint8_t frame[16];
+	const size_t len = crsf_build_msp_rxtx_frame(CRSF_FRAMETYPE_MSP_REQ,
+	                                             CRSF_MSP_SUBCMD_UID, NULL, 0,
+	                                             frame, sizeof(frame));
+	if (len == 0) {
+		return false;
+	}
+	portENTER_CRITICAL(&g_runtime_lock);
+	memcpy(g_runtime.msp_frame, frame, len);
+	g_runtime.msp_len = len;
+	g_runtime.msp_pending = true;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return true;
+}
+
+bool crsf_driver_set_bind_phrase(const char *phrase, size_t len)
+{
+	if (!phrase || len == 0 || len > 16) {
+		return false;
+	}
+	uint8_t frame[32];
+	const size_t flen = crsf_build_msp_rxtx_frame(CRSF_FRAMETYPE_MSP_WRITE,
+	                                              CRSF_MSP_SUBCMD_PHRASE,
+	                                              (const uint8_t *)phrase, len,
+	                                              frame, sizeof(frame));
+	if (flen == 0) {
+		return false;
+	}
+	portENTER_CRITICAL(&g_runtime_lock);
+	memcpy(g_runtime.msp_frame, frame, flen);
+	g_runtime.msp_len = flen;
+	g_runtime.msp_pending = true;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return true;
+}
+
 void crsf_driver_get_elrs_status_snapshot(crsf_elrs_status_t *out)
 {
 	if (!out) {
@@ -1397,6 +1488,19 @@ void crsf_driver_run_tx_step(TickType_t now)
 	portEXIT_CRITICAL(&g_runtime_lock);
 	if (send_model_id) {
 		(void)crsf_driver_send_frame_blocking(g_runtime.model_id_frame, g_runtime.model_id_len);
+		return;
+	}
+
+	// MSP-over-CRSF requests (UID read / bind phrase) also go out at once.
+	bool send_msp = false;
+	portENTER_CRITICAL(&g_runtime_lock);
+	if (g_runtime.msp_pending) {
+		g_runtime.msp_pending = false;
+		send_msp = true;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (send_msp) {
+		(void)crsf_driver_send_frame_blocking(g_runtime.msp_frame, g_runtime.msp_len);
 		return;
 	}
 
