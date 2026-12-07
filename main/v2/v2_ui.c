@@ -14,6 +14,7 @@
 #include "freertos/queue.h"
 
 #include "esp_log.h"
+#include "nvs.h"
 
 #include "crsf_driver.h"
 #include "crsf_params.h"
@@ -56,6 +57,9 @@ typedef enum {
     SC_BIND,
     SC_WIFI,
     SC_BLE,
+    SC_PROFILE,
+    SC_PROFILE_SLOT,
+    SC_PROFILE_CONFIRM,
     SC_MON_HOME,
     SC_MON_STATS,
     SC_MON_CHANNELS,
@@ -149,6 +153,9 @@ typedef struct {
     uint8_t quick_row_slot[8];
     int8_t quick_sel_from;     // previous row, animates the side bars
     uint32_t quick_sel_ms;
+    int8_t quick_val_dir;      // option switch animation direction
+    uint32_t quick_val_ms;
+    int8_t quick_row_dir;      // UP/DOWN row switch animation direction
     bool dev_mode;             // show every settings row / page
 
     uint8_t bind_sel;          // 0 = set phrase, 1 = bind
@@ -157,6 +164,15 @@ typedef struct {
     uint8_t key_sel;           // 0..11 on the keypad grid
     uint32_t uid_req_ms;
     uint32_t bind_flash_until; // BIND button stays inverted until this time
+
+    uint8_t profile_sel;       // 0..2 on the profile overview
+    uint8_t profile_slot;      // slot being viewed
+    uint8_t profile_btn;       // 0 = overwrite/save, 1 = apply
+    uint8_t profile_confirm;   // 0 = save, 1 = apply
+    int8_t profile_sel_dir;    // slot-strip slide direction
+    uint32_t profile_sel_ms;
+    uint8_t profile_btn_from;  // Overwrite/Apply preselection animation
+    uint32_t profile_btn_ms;
 
     bool lock_armed;           // WiFi / BLE status page holds the UI
     int8_t lock_cmd_id;        // command parameter behind that page
@@ -1887,6 +1903,7 @@ static void quick_goto(int page)
     s.quick_page = (uint8_t)page;
     s.quick_sel = 0;
     s.quick_sel_ms = 0;
+    s.quick_val_ms = 0;
     s.quick_edit = false;
     quick_find_params();
     s.scene = SC_QUICK;
@@ -2198,8 +2215,8 @@ static void stop_mode(void)
 static void draw_quick_carousel(int rows)
 {
     const int sel = s.quick_sel >= 0 && s.quick_sel < rows ? s.quick_sel : 0;
-    const int prev = (sel - 1 + rows) % rows;
-    const int next = (sel + 1) % rows;
+    const int prev = rows > 1 ? (sel - 1 + rows) % rows : -1;
+    const int next = rows > 1 ? (sel + 1) % rows : -1;
 
     const int x_text = 34;
     const int y_prev = 14;
@@ -2244,34 +2261,54 @@ static void draw_quick_carousel(int rows)
     // counter sits exactly halfway between the row above and the label
     const int y_cnt = (name_y + 21) / 2;
 
+    // UP/DOWN switch: the whole column slides one step in the key's direction
+    int rdy = 0;
+    const int row_el = (int)(now_ms() - s.quick_sel_ms);
+    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+        s.quick_sel_from != s.quick_sel) {
+        const int span = 40;
+        rdy = s.quick_row_dir * (span - (span * row_el) / V2_UI_VAL_MS);
+    }
+
     // rail: a tick centred on each grey option, the arrow on the selected one
-    v2_display_fill(16, y_prev + 6, 8, 2, V2_G2);
-    v2_display_fill(16, y_next + 6, 8, 2, V2_G1);
-    tri_left(16, y_sel, V2_RED);
+    tri_left(16, y_sel + rdy, V2_RED);
+    if (rows > 1) {
+        v2_display_fill(16, y_prev + 6 + rdy, 8, 2, V2_G2);
+        v2_display_fill(16, y_next + 6 + rdy, 8, 2, V2_G1);
+        quick_draw_label(x_text, y_prev + rdy, 232, quick_label(prev), 2, V2_G2);
+    }
 
-    quick_draw_label(x_text, y_prev, 232, quick_label(prev), 2, V2_G2);
-
-    char cnt[8];
-    char total[8];
-    snprintf(cnt, sizeof(cnt), "%02d", sel + 1);
-    snprintf(total, sizeof(total), "/%02d", rows);
-    v2_display_text(x_text, y_cnt, cnt, 1, V2_RED);
-    v2_display_text(x_text + v2_display_text_width(cnt, 1) + 2, y_cnt, total,
+    // the counter stays, even on a page with a single row (01/01)
+    char cnt[16];
+    char total[16];
+    snprintf(cnt, sizeof(cnt), "%02u", (unsigned)(sel + 1));
+    snprintf(total, sizeof(total), "/%02u", (unsigned)rows);
+    v2_display_text(x_text, y_cnt + rdy, cnt, 1, V2_RED);
+    v2_display_text(x_text + v2_display_text_width(cnt, 1) + 2, y_cnt + rdy, total,
                     1, V2_G1);
 
-    quick_draw_label(x_text, name_y, 234, name, nscale, V2_WHITE);
+    quick_draw_label(x_text, name_y + rdy, 234, name, nscale, V2_WHITE);
 
     // value frame: outlined while browsing, inverted while editing or while
     // the command is running (WiFi / BLE active, press again to stop)
-    const bool inverted = s.quick_edit || quick_row_running(sel);
-    quick_fill_round(vx - 5, vy - 5, vw + 10, vh, 5, V2_ORANGE);
-    if (!inverted) {
-        quick_fill_round(vx - 3, vy - 3, vw + 6, vh - 4, 4, V2_BG);
+    // option switch: the value chip slides in from the key's direction
+    int vdx = 0;
+    const int val_el = (int)(now_ms() - s.quick_val_ms);
+    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < V2_UI_VAL_MS) {
+        const int span = 26;
+        vdx = s.quick_val_dir * (span - (span * val_el) / V2_UI_VAL_MS);
     }
-    v2_display_text_clip(vx, vy, 238, val, vscale,
+    const bool inverted = s.quick_edit || quick_row_running(sel);
+    quick_fill_round(vx - 5 + vdx, vy - 5 + rdy, vw + 10, vh, 5, V2_ORANGE);
+    if (!inverted) {
+        quick_fill_round(vx - 3 + vdx, vy - 3 + rdy, vw + 6, vh - 4, 4, V2_BG);
+    }
+    v2_display_text_clip(vx + vdx, vy + rdy, 238, val, vscale,
                          inverted ? V2_BG : V2_WHITE);
 
-    quick_draw_label(x_text, y_next, 232, quick_label(next), 2, V2_G1);
+    if (rows > 1) {
+        quick_draw_label(x_text, y_next + rdy, 232, quick_label(next), 2, V2_G1);
+    }
 }
 
 static void draw_quick_solo(int row)
@@ -2330,75 +2367,15 @@ static void draw_quick(void)
         return;
     }
     // the stacked single-item view is only for the VTX / Backpack toggles;
-    // any other one-row page keeps the regular layout
+    // every other page uses the carousel layout, including single-row pages
     if (rows == 1 && (s.quick_row_kind[0] == QK_VTXB ||
                       s.quick_row_kind[0] == QK_BPEN)) {
         draw_quick_solo(0);
         return;
     }
-    if (rows > 1 && (s.quick_page >= 3 || rows > 3)) {
-        draw_quick_carousel(rows);
-        return;
-    }
-    const int slot_h = LCD_V_RES / rows;
-    for (int i = 0; i < rows; i++) {
-        const int sy = i * slot_h;
-        char val[44];
-        quick_row_value(i, val, sizeof(val));
-        const char *name = quick_label(i);
-
-        const bool active = s.quick_sel == i;
-        const bool editing = s.quick_edit && active;
-
-        int ns;
-        int vs;
-        v2_color_t nc;
-        if (active) {
-            ns = 3;
-            vs = 3;
-            nc = V2_WHITE;
-        } else {
-            ns = 2;
-            vs = 2;
-            nc = V2_G3;
-        }
-
-        // name and value sit 8 px apart, the pair is centred on the row
-        const int nw = v2_display_text_width(name, ns);
-        const int vw = v2_display_text_width(val, vs);
-        const int fw = active ? vw + 10 : vw;
-        int x0 = (LCD_H_RES - (nw + 8 + fw)) / 2;
-        if (x0 < 4) {
-            x0 = 4;
-        }
-        const int fx = x0 + nw + 8;
-        const int vx = active ? fx + 5 : fx;
-        const int ny = sy + (slot_h - 7 * ns) / 2;
-        const int vy = sy + (slot_h - 7 * vs) / 2;
-
-        if (active) {
-            // side bars slide to the new row in 100 ms
-            int ly = sy + slot_h / 2 - 2;
-            const uint32_t sel_el = now_ms() - s.quick_sel_ms;
-            if (s.quick_sel_ms != 0 && (int32_t)(sel_el - V2_UI_SEL_MS) < 0) {
-                const int from = s.quick_sel_from * slot_h + slot_h / 2 - 2;
-                ly = from + (ly - from) * (int)sel_el / V2_UI_SEL_MS;
-            }
-            v2_display_fill(2, ly, 12, 4, V2_ORANGE);
-            v2_display_fill(LCD_H_RES - 12, ly, 12, 4, V2_ORANGE);
-            // frame: outlined when preselected, inverted inside while editing
-            const int fh = 7 * vs + 10;
-            quick_fill_round(fx, vy - 5, vw + 10, fh, 5, V2_ORANGE);
-            if (!editing) {
-                quick_fill_round(fx + 2, vy - 3, vw + 6, fh - 4, 4, V2_BG);
-            }
-        }
-
-        // the name always carries the value's stroke weight
-        quick_text_bold(x0, ny, LCD_H_RES, name, ns, nc);
-        quick_text_bold(vx, vy, LCD_H_RES, val, vs, editing ? V2_BG : nc);
-    }
+    draw_quick_carousel(rows);
 }
+
 
 // Command rows have no value: CENTER fires them straight away.
 static bool quick_kind_command(uint8_t kind)
@@ -3035,6 +3012,831 @@ static void draw_ble_status(void)
     draw_toast();
 }
 
+// ------------------------------------------------------------- profiles
+
+#define PROFILE_SLOTS 3
+#define PROFILE_MAX_FIELDS 64
+#define PROFILE_NAME_LEN 16
+#define PROFILE_LABEL_LEN 20
+#define PROFILE_DEVICE_LEN 24
+#define P_OFF_TYPE (PROFILE_NAME_LEN + PROFILE_LABEL_LEN)
+#define P_OFF_LEN (P_OFF_TYPE + 1)
+#define P_OFF_VALUE (P_OFF_LEN + 1)
+#define PROFILE_ENTRY_LEN (P_OFF_VALUE + 4)
+#define PROFILE_VERSION 2
+#define PROFILE_BTN_ANIM_MS 60   // Overwrite/Apply preselection slide
+
+// Slots store parameter values by NAME (and, for selects, by option label)
+// instead of by field id: CRSF ids are assigned per firmware build and shift
+// whenever features are compiled in or out, so ids are not portable.
+typedef struct __attribute__((packed)) {
+    uint8_t version;
+    uint8_t count;
+    uint8_t model;      // model id at save time (informational only)
+    uint8_t band;       // 1 = 2.4 GHz, 2 = 900 MHz, 0 = unknown
+    uint8_t fw_major;
+    uint8_t fw_minor;
+    uint8_t fw_revision;
+    uint8_t reserved;
+    char device[PROFILE_DEVICE_LEN];
+    uint8_t e[PROFILE_MAX_FIELDS][PROFILE_ENTRY_LEN];
+} profile_blob_t;
+
+static uint8_t s_prof_valid[PROFILE_SLOTS];
+static uint8_t s_prof_model[PROFILE_SLOTS];
+static char s_prof_dev[PROFILE_SLOTS][PROFILE_DEVICE_LEN];
+static profile_blob_t s_prof_scratch;
+static profile_blob_t s_apply_blob;
+static bool s_apply_active;
+static uint8_t s_apply_idx;
+static uint8_t s_apply_ok;
+static uint8_t s_apply_tries;
+static uint32_t s_apply_next_ms;
+
+static void profile_copy_str(char *dst, size_t cap, const char *src)
+{
+    if (cap == 0) {
+        return;
+    }
+    size_t n = src ? strlen(src) : 0;
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    if (n > 0) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = 0;
+}
+
+static void profile_nvs_key(uint8_t slot, char key[4])
+{
+    key[0] = 'p';
+    key[1] = (char)('0' + slot);
+    key[2] = 0;
+}
+
+static bool profile_read_slot(uint8_t slot, profile_blob_t *out)
+{
+    if (slot >= PROFILE_SLOTS) {
+        return false;
+    }
+    nvs_handle_t h;
+    if (nvs_open("profiles", NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    char key[4];
+    profile_nvs_key(slot, key);
+    size_t len = sizeof(*out);
+    const esp_err_t err = nvs_get_blob(h, key, out, &len);
+    nvs_close(h);
+    return err == ESP_OK && len >= 8 && out->version == PROFILE_VERSION &&
+           out->count <= PROFILE_MAX_FIELDS;
+}
+
+static bool profile_write_slot(uint8_t slot, const profile_blob_t *b)
+{
+    if (slot >= PROFILE_SLOTS) {
+        return false;
+    }
+    nvs_handle_t h;
+    if (nvs_open("profiles", NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    char key[4];
+    profile_nvs_key(slot, key);
+    esp_err_t err = nvs_set_blob(h, key, b, sizeof(*b));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+static void profiles_refresh_meta(void)
+{
+    for (int i = 0; i < PROFILE_SLOTS; i++) {
+        s_prof_valid[i] = 0;
+        s_prof_model[i] = 0;
+        s_prof_dev[i][0] = 0;
+        if (profile_read_slot((uint8_t)i, &s_prof_scratch)) {
+            s_prof_valid[i] = 1;
+            s_prof_model[i] = s_prof_scratch.model;
+            profile_copy_str(s_prof_dev[i], sizeof(s_prof_dev[i]),
+                             s_prof_scratch.device);
+        }
+    }
+}
+
+static uint8_t profile_field_len(uint8_t type)
+{
+    switch (type) {
+    case PARAM_FIELD_SELECT:
+    case PARAM_FIELD_UINT8:
+    case PARAM_FIELD_INT8:
+        return 1;
+    case PARAM_FIELD_UINT16:
+    case PARAM_FIELD_INT16:
+        return 2;
+    case PARAM_FIELD_UINT32:
+    case PARAM_FIELD_INT32:
+        return 4;
+    // FLOAT is skipped: the cache keeps a scaled integer while the wire
+    // format is IEEE-754, so a raw copy would corrupt the value.
+    default:
+        return 0;
+    }
+}
+
+// ---- name and option helpers
+
+static void profile_norm(char *dst, size_t dst_len, const char *src)
+{
+    if (dst_len == 0) {
+        return;
+    }
+    size_t o = 0;
+    for (const char *p = src; p && *p && o + 1 < dst_len; p++) {
+        char c = *p;
+        if (c >= 'A' && c <= 'Z') {
+            c = (char)(c - 'A' + 'a');
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            dst[o++] = c;
+        }
+    }
+    dst[o] = 0;
+}
+
+static bool profile_name_matches(const char *a, const char *b)
+{
+    char na[24];
+    char nb[24];
+    profile_norm(na, sizeof(na), a);
+    profile_norm(nb, sizeof(nb), b);
+    if (!na[0] || !nb[0]) {
+        return false;
+    }
+    if (strcmp(na, nb) == 0) {
+        return true;
+    }
+    const bool telem_a = strcmp(na, "telemratio") == 0 ||
+                         strcmp(na, "telemetryratio") == 0;
+    const bool telem_b = strcmp(nb, "telemratio") == 0 ||
+                         strcmp(nb, "telemetryratio") == 0;
+    if (telem_a && telem_b) {
+        return true;
+    }
+    const bool ant_a = strcmp(na, "antennamode") == 0 ||
+                       strcmp(na, "antmode") == 0;
+    const bool ant_b = strcmp(nb, "antennamode") == 0 ||
+                       strcmp(nb, "antmode") == 0;
+    return ant_a && ant_b;
+}
+
+static uint8_t profile_band_token(const char *s)
+{
+    char n[32];
+    profile_norm(n, sizeof(n), s);
+    if (strstr(n, "24ghz") || strstr(n, "24g")) {
+        return 1;
+    }
+    if (strstr(n, "900") || strstr(n, "915") || strstr(n, "868")) {
+        return 2;
+    }
+    return 0;
+}
+
+static bool profile_select_label(const crsf_param_field_t *f, uint8_t index,
+                                 char *out, size_t out_len)
+{
+    if (out_len == 0) {
+        return false;
+    }
+    out[0] = 0;
+    const char *p = f->values;
+    if (!p || !p[0]) {
+        return false;
+    }
+    for (uint8_t i = 0;; i++) {
+        const char *sep = strchr(p, ';');
+        size_t n = sep ? (size_t)(sep - p) : strlen(p);
+        if (i == index) {
+            if (n >= out_len) {
+                n = out_len - 1;
+            }
+            if (n > 0) {
+                memcpy(out, p, n);
+            }
+            out[n] = 0;
+            return true;
+        }
+        if (!sep) {
+            return false;
+        }
+        p = sep + 1;
+    }
+}
+
+// Resolve an option label on the target device. Exact labels win; otherwise
+// "250Hz" matches "250Hz 2.4GHz" (and vice versa) with the stored band used
+// as a tie-breaker on dual-band option lists.
+static int profile_label_index(const crsf_param_field_t *f, const char *label,
+                               uint8_t prefer_band)
+{
+    if (!f || !label) {
+        return -1;
+    }
+    char want[PROFILE_LABEL_LEN + 1];
+    profile_norm(want, sizeof(want), label);
+    if (!want[0]) {
+        return -1;
+    }
+
+    const int count = select_count(f->values);
+    int best = -1;
+    int best_score = -1;
+    char opt[PROFILE_LABEL_LEN + 1];
+    for (int i = 0; i < count; i++) {
+        if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+            break;
+        }
+        char norm[PROFILE_LABEL_LEN + 1];
+        profile_norm(norm, sizeof(norm), opt);
+        if (!norm[0]) {
+            continue;
+        }
+        int score = -1;
+        if (strcmp(norm, want) == 0) {
+            score = 4;
+        } else if (strlen(want) >= 2 && strstr(norm, want)) {
+            score = 2;   // "250Hz" inside "250Hz 2.4GHz"
+        } else if (strlen(norm) >= 2 && strncmp(want, norm, strlen(norm)) == 0) {
+            score = 1;   // "250Hz 2.4GHz" starts with "250Hz"
+        }
+        if (score < 0) {
+            continue;
+        }
+        if (prefer_band) {
+            const uint8_t tok = profile_band_token(opt);
+            if (tok == prefer_band) {
+                score += 3;
+            } else if (tok != 0) {
+                score -= 1;
+            }
+        }
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static int profile_option_contains(const crsf_param_field_t *f, const char *needle)
+{
+    const int count = select_count(f->values);
+    char opt[PROFILE_LABEL_LEN + 1];
+    for (int i = 0; i < count; i++) {
+        if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+            break;
+        }
+        char norm[PROFILE_LABEL_LEN + 1];
+        profile_norm(norm, sizeof(norm), opt);
+        if (strstr(norm, needle)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Band of the source device: option labels first, then a packet-rate
+// heuristic (2.4 GHz builds offer 500 Hz and faster, 900 MHz tops out at
+// 200 Hz).
+static uint8_t profile_rate_band(const crsf_param_field_t *f)
+{
+    char lbl[PROFILE_LABEL_LEN + 1];
+    if (profile_select_label(f, (uint8_t)f->value, lbl, sizeof(lbl))) {
+        const uint8_t tok = profile_band_token(lbl);
+        if (tok) {
+            return tok;
+        }
+    }
+    if (strstr(f->values, "500") || strstr(f->values, "1000")) {
+        return 1;
+    }
+    if (strstr(f->values, "200")) {
+        return 2;
+    }
+    return 0;
+}
+
+static bool profile_collect(profile_blob_t *b)
+{
+    memset(b, 0, sizeof(*b));
+    b->version = PROFILE_VERSION;
+    b->model = (uint8_t)(crsf_driver_get_model_id() % 64);
+    const crsf_status_t *st = crsf_driver_get_status();
+    if (st) {
+        profile_copy_str(b->device, sizeof(b->device), st->device_name);
+        b->fw_major = st->fw_major;
+        b->fw_minor = st->fw_minor;
+        b->fw_revision = st->fw_revision;
+    }
+    b->band = profile_band_token(b->device);
+
+    const uint8_t n = crsf_params_get_count(MODULE_ID);
+    bool rate_seen = false;
+    for (uint8_t id = 1; id <= n && id < CRSF_PARAM_MAX &&
+                         b->count < PROFILE_MAX_FIELDS; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        const uint8_t type = field_type(&f);
+        const uint8_t len = profile_field_len(type);
+        if (len == 0) {
+            continue;
+        }
+        if (type == PARAM_FIELD_SELECT && select_count(f.values) <= 0) {
+            continue;
+        }
+
+        char norm[24];
+        profile_norm(norm, sizeof(norm), f.name);
+        if (strcmp(norm, "modelmatch") == 0 || strcmp(norm, "modelid") == 0) {
+            continue;   // device-local binding setting, not portable
+        }
+        if (!rate_seen && strcmp(norm, "packetrate") == 0) {
+            rate_seen = true;
+            const uint8_t rb = profile_rate_band(&f);
+            if (rb) {
+                b->band = rb;
+            }
+        }
+
+        uint8_t *e = b->e[b->count];
+        memset(e, 0, PROFILE_ENTRY_LEN);
+        profile_copy_str((char *)e, PROFILE_NAME_LEN, f.name);
+        if (type == PARAM_FIELD_SELECT) {
+            profile_select_label(&f, (uint8_t)f.value,
+                                 (char *)(e + PROFILE_NAME_LEN), PROFILE_LABEL_LEN);
+        }
+        e[P_OFF_TYPE] = type;
+        e[P_OFF_LEN] = len;
+        uint8_t *d = e + P_OFF_VALUE;
+        const uint32_t v = f.value;
+        if (len == 1) {
+            d[0] = (uint8_t)v;
+        } else if (len == 2) {
+            d[0] = (uint8_t)(v >> 8);
+            d[1] = (uint8_t)v;
+        } else {
+            d[0] = (uint8_t)(v >> 24);
+            d[1] = (uint8_t)(v >> 16);
+            d[2] = (uint8_t)(v >> 8);
+            d[3] = (uint8_t)v;
+        }
+        b->count++;
+    }
+    return b->count > 0;
+}
+
+static bool profile_do_save(void)
+{
+    if (!crsf_params_is_loaded(MODULE_ID)) {
+        toast("LOADING PARAMS");
+        return false;
+    }
+    if (!profile_collect(&s_prof_scratch)) {
+        toast("NO PARAMS");
+        return false;
+    }
+    if (!profile_write_slot(s.profile_slot, &s_prof_scratch)) {
+        toast("SAVE FAILED");
+        return false;
+    }
+    profiles_refresh_meta();
+    toast("SAVED");
+    return true;
+}
+
+// Find the target field by name (never by id). For selects the option label
+// must also resolve, which disambiguates same-named fields such as the VTX
+// band (A/B/E/F/R) and an RF band (2.4G/900M).
+static int profile_lookup_field(const char *name, uint8_t type, const char *label,
+                                uint8_t band, crsf_param_field_t *out, int *sel_index)
+{
+    const uint8_t n = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= n && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (field_type(&f) != type) {
+            continue;
+        }
+        if (!profile_name_matches(name, f.name)) {
+            continue;
+        }
+        if (type == PARAM_FIELD_SELECT) {
+            const int idx = profile_label_index(&f, label, band);
+            if (idx < 0) {
+                continue;
+            }
+            *out = f;
+            if (sel_index) {
+                *sel_index = idx;
+            }
+            return id;
+        }
+        *out = f;
+        return id;
+    }
+    return -1;
+}
+
+static bool profile_value_in_range(uint8_t type, const uint8_t *v, uint8_t len,
+                                   const crsf_param_field_t *f)
+{
+    if (f->max <= f->min) {
+        return true;   // module did not give a usable range
+    }
+    const uint32_t be32 = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) |
+                          ((uint32_t)v[2] << 8) | v[3];
+    int64_t x;
+    switch (type) {
+    case PARAM_FIELD_UINT8:
+        x = v[0];
+        break;
+    case PARAM_FIELD_INT8:
+        x = (int8_t)v[0];
+        break;
+    case PARAM_FIELD_UINT16:
+        if (len < 2) {
+            return false;
+        }
+        x = ((uint16_t)v[0] << 8) | v[1];
+        break;
+    case PARAM_FIELD_INT16:
+        if (len < 2) {
+            return false;
+        }
+        x = (int16_t)(((uint16_t)v[0] << 8) | v[1]);
+        break;
+    case PARAM_FIELD_UINT32:
+        if (len < 4) {
+            return false;
+        }
+        x = (int64_t)(uint32_t)be32;
+        break;
+    case PARAM_FIELD_INT32:
+        if (len < 4) {
+            return false;
+        }
+        x = (int32_t)be32;
+        break;
+    default:
+        return true;
+    }
+    return x >= (int64_t)f->min && x <= (int64_t)f->max;
+}
+
+static bool profile_has_antenna_entry(const profile_blob_t *b)
+{
+    for (uint8_t i = 0; i < b->count; i++) {
+        char norm[24];
+        profile_norm(norm, sizeof(norm), (const char *)b->e[i]);
+        if (strstr(norm, "antenna")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool profile_has_band_entry(const profile_blob_t *b)
+{
+    for (uint8_t i = 0; i < b->count; i++) {
+        const uint8_t *e = b->e[i];
+        char norm[24];
+        profile_norm(norm, sizeof(norm), (const char *)e);
+        if (strcmp(norm, "band") && strcmp(norm, "rfband") &&
+            strcmp(norm, "radioband")) {
+            continue;
+        }
+        if (profile_band_token((const char *)(e + PROFILE_NAME_LEN)) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void profile_queue_select(uint8_t id, uint8_t index)
+{
+    uint8_t v = index;
+    if (crsf_driver_write_param(MODULE_ID, id, &v, 1)) {
+        crsf_params_apply_write(MODULE_ID, id, &v, 1);
+    }
+}
+
+// Fill in settings the source device did not have: a single-antenna source
+// leaves the target's antenna mode at "Switch", and a single-band source
+// keeps its band when the target exposes an RF band select.
+static void profile_apply_defaults(const profile_blob_t *b)
+{
+    bool band_done = profile_has_band_entry(b);
+    bool ant_done = profile_has_antenna_entry(b);
+    const uint8_t n = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= n && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (field_type(&f) != PARAM_FIELD_SELECT) {
+            continue;
+        }
+        char norm[24];
+        profile_norm(norm, sizeof(norm), f.name);
+
+        if (!ant_done && strstr(norm, "antenna")) {
+            ant_done = true;
+            const int idx = profile_option_contains(&f, "switch");
+            if (idx >= 0 && (int)f.value != idx) {
+                profile_queue_select(id, (uint8_t)idx);
+            }
+            continue;
+        }
+        if (!band_done && b->band != 0 &&
+            (strcmp(norm, "band") == 0 || strcmp(norm, "rfband") == 0 ||
+             strcmp(norm, "radioband") == 0)) {
+            band_done = true;
+            const int idx = profile_label_index(
+                &f, b->band == 1 ? "2.4G" : "900M", b->band);
+            if (idx < 0 || (int)f.value == idx) {
+                continue;
+            }
+            char opt[PROFILE_LABEL_LEN + 1];
+            if (profile_select_label(&f, (uint8_t)idx, opt, sizeof(opt)) &&
+                profile_band_token(opt) == b->band) {
+                profile_queue_select(id, (uint8_t)idx);
+            }
+        }
+    }
+}
+
+static void profile_start_apply(void)
+{
+    s_apply_idx = 0;
+    s_apply_ok = 0;
+    s_apply_tries = 0;
+    s_apply_active = true;
+    s_apply_next_ms = now_ms();
+    profile_apply_defaults(&s_apply_blob);
+}
+
+static void profile_apply_abort(const char *msg)
+{
+    s_apply_active = false;
+    s_apply_tries = 0;
+    toast(msg);
+    scene_slide(SC_PROFILE, 1, -1);
+}
+
+// Paced restore: the CRSF write queue is only four deep, so one entry is
+// queued every ~35 ms and the UI shows the progress.
+static void profile_apply_step(uint32_t now)
+{
+    if (!s_apply_active) {
+        return;
+    }
+    if (!time_due(now, s_apply_next_ms)) {
+        return;
+    }
+    if (!crsf_params_is_loaded(MODULE_ID)) {
+        profile_apply_abort("DISCONNECTED");
+        return;
+    }
+    if (s_apply_idx >= s_apply_blob.count) {
+        s_apply_active = false;
+        toast("APPLIED");
+        schedule_param_refresh();
+        scene_slide(SC_PROFILE, 1, -1);
+        return;
+    }
+
+    const uint8_t *e = s_apply_blob.e[s_apply_idx];
+    const uint8_t type = e[P_OFF_TYPE];
+    const uint8_t len = e[P_OFF_LEN];
+    crsf_param_field_t f;
+    int sel = -1;
+    const int id = profile_lookup_field(
+        (const char *)e, type,
+        type == PARAM_FIELD_SELECT ? (const char *)(e + PROFILE_NAME_LEN) : NULL,
+        s_apply_blob.band, &f, &sel);
+    uint8_t payload[4] = {0};
+    uint8_t out_len = 0;
+    if (id >= 0) {
+        if (type == PARAM_FIELD_SELECT) {
+            payload[0] = (uint8_t)sel;
+            out_len = 1;
+        } else if (len >= 1 && len <= 4 &&
+                   profile_value_in_range(type, e + P_OFF_VALUE, len, &f)) {
+            memcpy(payload, e + P_OFF_VALUE, len);
+            out_len = len;
+        }
+    }
+    if (id < 0 || out_len == 0) {
+        s_apply_idx++;
+        s_apply_next_ms = now + 10;
+        return;
+    }
+    if (!crsf_driver_write_param(MODULE_ID, (uint8_t)id, payload, out_len)) {
+        // queue full: retry, but do not let one entry stall the whole apply
+        if (++s_apply_tries > 50) {
+            s_apply_tries = 0;
+            s_apply_idx++;
+        }
+        s_apply_next_ms = now + 20;
+        return;
+    }
+    s_apply_tries = 0;
+    crsf_params_apply_write(MODULE_ID, (uint8_t)id, payload, out_len);
+    s_apply_ok++;
+    s_apply_idx++;
+    s_apply_next_ms = now + 35;
+}
+
+static void profile_button_bg(int x, int y, int w, int h, v2_color_t ring)
+{
+    quick_fill_round(x, y, w, h, 7, ring);
+    quick_fill_round(x + 2, y + 2, w - 4, h - 4, 5, V2_BG);
+}
+
+static void profile_button_label(int x, int y, int w, int h, const char *label,
+                                 v2_color_t color)
+{
+    const int tw = v2_display_text_width(label, 2);
+    v2_display_text(x + (w - tw) / 2, y + (h - 14) / 2, label, 2, color);
+}
+
+static void profile_button(int x, int y, int w, int h, bool sel, const char *label,
+                           int scale)
+{
+    quick_fill_round(x, y, w, h, 7, sel ? V2_ORANGE : V2_G1);
+    quick_fill_round(x + 2, y + 2, w - 4, h - 4, 5, V2_BG);
+    const int tw = v2_display_text_width(label, scale);
+    v2_display_text(x + (w - tw) / 2, y + (h - 7 * scale) / 2, label, scale,
+                    sel ? V2_WHITE : V2_G3);
+}
+
+// Scale-1 label with a 1 px gap between glyphs: "PROFILE" then fits inside
+// one 80 px wide column.
+static void profile_label(int x, int y, const char *text, v2_color_t color)
+{
+    char one[2] = {0, 0};
+    for (const char *p = text; *p != 0; p++) {
+        one[0] = *p;
+        v2_display_text(x, y, one, 1, color);
+        x += 11;
+    }
+}
+
+static void draw_profile(void)
+{
+    v2_display_clear(V2_BG);
+
+    // three rounded cards with a 3 px gap; "PROFILE" is condensed to fit
+    const int w = 78;
+    const int gap = 3;
+    const int h = LCD_V_RES - 8;
+    const int y0 = 4;
+    int dx = 0;
+    const int sel_el = (int)(now_ms() - s.profile_sel_ms);
+    if (s.profile_sel_ms != 0 && sel_el >= 0 && sel_el < V2_UI_VAL_MS) {
+        const int span = 14;
+        dx = s.profile_sel_dir * (span - (span * sel_el) / V2_UI_VAL_MS);
+    }
+    for (int i = 0; i < PROFILE_SLOTS; i++) {
+        const int x = i * (w + gap) + dx;
+        const bool sel = s.profile_sel == i;
+        quick_fill_round(x, y0, w, h, 10, sel ? V2_ORANGE : V2_G2);
+        quick_fill_round(x + 1, y0 + 1, w - 2, h - 2, 9,
+                         sel ? V2_PANEL : V2_BG);
+
+        profile_label(x + (w - 76) / 2, y0 + 18, "PROFILE", sel ? V2_WHITE : V2_G3);
+
+        char t[8];
+        snprintf(t, sizeof(t), "%d", i + 1);
+        v2_display_text(x + (w - v2_display_text_width(t, 5)) / 2, y0 + 37, t, 5,
+                        sel ? V2_ORANGE : V2_WHITE);
+
+        if (s_prof_valid[i]) {
+            snprintf(t, sizeof(t), "M%02u", (unsigned)s_prof_model[i]);
+            v2_display_text(x + (w - v2_display_text_width(t, 2)) / 2, y0 + 81, t, 2,
+                            V2_WHITE);
+            v2_display_text(x + (w - v2_display_text_width("SAVED", 1)) / 2,
+                            y0 + 101, "SAVED", 1, V2_G3);
+        } else {
+            v2_display_text(x + (w - v2_display_text_width("EMPTY", 1)) / 2,
+                            y0 + 87, "EMPTY", 1, V2_G3);
+        }
+    }
+
+    draw_toast();
+}
+
+static void draw_profile_slot(void)
+{
+    v2_display_clear(V2_BG);
+
+    const bool valid = s_prof_valid[s.profile_slot] != 0;
+    if (valid) {
+        // source device name on the left, the saved model number on the right
+        char num[8];
+        snprintf(num, sizeof(num), "%u", (unsigned)s_prof_model[s.profile_slot]);
+        const int num_w = v2_display_text_width(num, 4);
+        v2_display_text_right(228, 8, num, 4, V2_ORANGE);
+        if (s_prof_dev[s.profile_slot][0]) {
+            const int name_max = 228 - num_w - 10;
+            if (name_max > 20) {
+                v2_display_text_clip(12, 15, name_max, s_prof_dev[s.profile_slot], 2,
+                                     V2_WHITE);
+            }
+        }
+        const int by0 = 48;
+        const int by1 = 88;
+        const int bh = 34;
+        int ring_y = -1;
+        const int bel = (int)(now_ms() - s.profile_btn_ms);
+        if (s.profile_btn_ms != 0 && bel >= 0 && bel < PROFILE_BTN_ANIM_MS &&
+            s.profile_btn_from != s.profile_btn) {
+            const int y_from = s.profile_btn_from ? by1 : by0;
+            const int y_to = s.profile_btn == 1 ? by1 : by0;
+            ring_y = y_from + (y_to - y_from) * bel / PROFILE_BTN_ANIM_MS;
+        }
+        if (ring_y >= 0) {
+            // neutral buttons, then one orange ring slides across them
+            profile_button_bg(20, by0, 200, bh, V2_G1);
+            profile_button_bg(20, by1, 200, bh, V2_G1);
+            quick_fill_round(20, ring_y, 200, bh, 7, V2_ORANGE);
+            quick_fill_round(22, ring_y + 2, 196, bh - 4, 5, V2_BG);
+            profile_button_label(20, by0, 200, bh, "OVERWRITE",
+                                 s.profile_btn == 0 ? V2_WHITE : V2_G3);
+            profile_button_label(20, by1, 200, bh, "APPLY",
+                                 s.profile_btn == 1 ? V2_WHITE : V2_G3);
+        } else {
+            profile_button(20, by0, 200, bh, s.profile_btn == 0, "OVERWRITE", 2);
+            profile_button(20, by1, 200, bh, s.profile_btn == 1, "APPLY", 2);
+        }
+    } else {
+        // larger and vertically centered together with the SAVE button
+        v2_display_text_center(24, "EMPTY", 4, V2_WHITE);
+        profile_button(20, 68, 200, 44, true, "SAVE", 3);
+    }
+
+    v2_display_text(6, 127, "< BACK", 1, V2_G2);
+    draw_toast();
+}
+
+static void draw_profile_confirm(void)
+{
+    v2_display_clear(V2_BG);
+
+    if (s_apply_active) {
+        v2_display_text_center(30, "APPLYING", 3, V2_ORANGE);
+        char t[16];
+        snprintf(t, sizeof(t), "%u/%u", (unsigned)s_apply_ok,
+                 (unsigned)s_apply_blob.count);
+        v2_display_text_center(62, t, 3, V2_WHITE);
+        const int bar_w = 200;
+        const int filled = s_apply_blob.count
+                               ? (int)((uint32_t)s_apply_idx * bar_w / s_apply_blob.count)
+                               : bar_w;
+        v2_display_fill(20, 96, bar_w, 6, V2_G1);
+        v2_display_fill(20, 96, filled, 6, V2_ORANGE);
+        draw_toast();
+        return;
+    }
+
+    // large two-line action label above a centered confirm button
+    if (s.profile_confirm == 0) {
+        if (s_prof_valid[s.profile_slot]) {
+            v2_display_text_center(18, "OVERWRITE", 3, V2_WHITE);
+            v2_display_text_center(45, "THIS SLOT", 3, V2_WHITE);
+        } else {
+            v2_display_text_center(18, "SAVE TO", 3, V2_WHITE);
+            v2_display_text_center(45, "THIS SLOT", 3, V2_WHITE);
+        }
+    } else {
+        v2_display_text_center(18, "APPLY TO", 3, V2_WHITE);
+        v2_display_text_center(45, "CURRENT MODEL", 3, V2_WHITE);
+    }
+
+    profile_button(20, 82, 200, 34, true, "CONFIRM", 2);
+
+    v2_display_text(6, 127, "< BACK", 1, V2_G2);
+    draw_toast();
+}
+
 // ---------------------------------------------------------------- monitor
 
 static void draw_mon_home(void)
@@ -3221,6 +4023,9 @@ static void draw_scene(void)
     case SC_BIND: draw_bind(); break;
     case SC_WIFI: draw_wifi(); break;
     case SC_BLE: draw_ble_status(); break;
+    case SC_PROFILE: draw_profile(); break;
+    case SC_PROFILE_SLOT: draw_profile_slot(); break;
+    case SC_PROFILE_CONFIRM: draw_profile_confirm(); break;
     case SC_MON_HOME: draw_mon_home(); break;
     case SC_MON_STATS: draw_mon_stats(); break;
     case SC_MON_CHANNELS: draw_mon_channels(); break;
@@ -3711,6 +4516,7 @@ static void handle_key(const v2_key_event_t *ev)
                             MODULE_ID, (uint8_t)s.quick_id[i], &f)) {
                         const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
                         const uint8_t type = field_type(&f);
+                        const uint8_t prev_opt = s.quick_opt[i];
                         if (type == PARAM_FIELD_SELECT && s.quick_cnt[i] > 0) {
                             s.quick_opt[i] = (uint8_t)select_step(
                                 f.values, s.quick_opt[i], d, s.quick_cnt[i]);
@@ -3722,6 +4528,10 @@ static void handle_key(const v2_key_event_t *ev)
                             const int v = lo + ((int)s.quick_opt[i] - lo + d +
                                                 range) % range;
                             s.quick_opt[i] = (uint8_t)v;
+                        }
+                        if (s.quick_opt[i] != prev_opt) {
+                            s.quick_val_dir = (int8_t)d;
+                            s.quick_val_ms = now_ms();
                         }
                     }
                 }
@@ -3752,6 +4562,7 @@ static void handle_key(const v2_key_event_t *ev)
                 if (s.quick_sel != prev) {
                     s.quick_sel_from = (int8_t)prev;
                     s.quick_sel_ms = now_ms();
+                    s.quick_row_dir = (int8_t)d;
                 }
             }
         } else if (ev->key == V2_KEY_CENTER && press) {
@@ -3904,6 +4715,78 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
+    if (s.scene == SC_PROFILE) {
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            if (press || repeat) {
+                const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
+                const uint8_t prev = s.profile_sel;
+                s.profile_sel = (uint8_t)((s.profile_sel + d + PROFILE_SLOTS) %
+                                          PROFILE_SLOTS);
+                if (s.profile_sel != prev) {
+                    s.profile_sel_dir = (int8_t)d;
+                    s.profile_sel_ms = now_ms();
+                }
+            }
+        } else if (ev->key == V2_KEY_CENTER && press) {
+            s.profile_slot = s.profile_sel;
+            s.profile_btn = 0;
+            s.profile_btn_ms = 0;
+            profiles_refresh_meta();
+            scene_slide(SC_PROFILE_SLOT, 1, 1);
+        } else if (ev->key == V2_KEY_DOWN) {
+            if (longp) {
+                // dev mode moved here: the device page UP now opens profiles
+                s.dev_mode = !s.dev_mode;
+                toast(s.dev_mode ? "DEV ON" : "DEV OFF");
+            } else if (press) {
+                scene_slide(SC_DEVICE, 0, 1);
+            }
+        }
+        return;
+    }
+
+    if (s.scene == SC_PROFILE_SLOT) {
+        const bool valid = s_prof_valid[s.profile_slot] != 0;
+        if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
+            if (valid && press) {
+                s.profile_btn_from = s.profile_btn;
+                s.profile_btn ^= 1;
+                s.profile_btn_ms = now_ms();
+            }
+        } else if (ev->key == V2_KEY_LEFT && (press || longp)) {
+            scene_slide(SC_PROFILE, 1, -1);
+        } else if (ev->key == V2_KEY_CENTER && press) {
+            s.profile_confirm = (valid && s.profile_btn == 1) ? 1 : 0;
+            scene_slide(SC_PROFILE_CONFIRM, 1, 1);
+        }
+        return;
+    }
+
+    if (s.scene == SC_PROFILE_CONFIRM) {
+        if (s_apply_active) {
+            return;
+        }
+        if (ev->key == V2_KEY_CENTER && press) {
+            if (s.profile_confirm == 0) {
+                if (profile_do_save()) {
+                    scene_slide(SC_PROFILE_SLOT, 1, -1);
+                }
+            } else {
+                if (!profile_read_slot(s.profile_slot, &s_apply_blob)) {
+                    toast("SLOT EMPTY");
+                    scene_slide(SC_PROFILE_SLOT, 1, -1);
+                } else if (!crsf_params_is_loaded(MODULE_ID)) {
+                    toast("LOADING PARAMS");
+                } else {
+                    profile_start_apply();
+                }
+            }
+        } else if (ev->key == V2_KEY_LEFT && press) {
+            scene_slide(SC_PROFILE_SLOT, 1, -1);
+        }
+        return;
+    }
+
     if (s.scene == SC_VALUE) {
         if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
             if (longp && ev->key == V2_KEY_LEFT) {
@@ -3984,10 +4867,10 @@ static void handle_key(const v2_key_event_t *ev)
         s.sel_from = 0;
         s.sel_anim_ms = 0;
         scene_slide(SC_BINDING, 0, 1);
-    } else if (ev->key == V2_KEY_UP && longp) {
-        // dev mode: show every settings row and the band/antenna page
-        s.dev_mode = !s.dev_mode;
-        toast(s.dev_mode ? "DEV ON" : "DEV OFF");
+    } else if (ev->key == V2_KEY_UP && press) {
+        profiles_refresh_meta();
+        s.profile_sel = 0;
+        scene_slide(SC_PROFILE, 0, -1);
     }
 }
 
@@ -4100,6 +4983,8 @@ static void poll_crsf(uint32_t now)
     if (s.monitor) {
         return;
     }
+
+    profile_apply_step(now);
 
     if (s.rebuild_pending) {
         s.rebuild_pending = false;
@@ -4230,16 +5115,35 @@ static void v2_ui_task(void *arg)
             poll_crsf(now);
         }
 
+        const bool val_anim =
+            s.scene == SC_QUICK && s.quick_val_ms != 0 &&
+            (int32_t)(now - s.quick_val_ms) < V2_UI_VAL_MS;
+        const bool row_anim =
+            s.scene == SC_QUICK && s.quick_sel_ms != 0 &&
+            (int32_t)(now - s.quick_sel_ms) < V2_UI_VAL_MS &&
+            s.quick_sel_from != s.quick_sel;
+        const bool prof_anim =
+            (s.scene == SC_PROFILE && s.profile_sel_ms != 0 &&
+             (int32_t)(now - s.profile_sel_ms) < V2_UI_VAL_MS) ||
+            (s.scene == SC_PROFILE_SLOT && s.profile_btn_ms != 0 &&
+             (int32_t)(now - s.profile_btn_ms) < PROFILE_BTN_ANIM_MS);
         const uint32_t frame_ms =
-            s.slide_active ? V2_UI_ANIM_FRAME_MS : V2_UI_FRAME_MS;
+            (s.slide_active || val_anim || row_anim || prof_anim)
+                ? V2_UI_ANIM_FRAME_MS
+                : V2_UI_FRAME_MS;
         if ((int32_t)(now - s.last_draw_ms) >= (int32_t)frame_ms) {
             s.last_draw_ms = now;
             draw_scene();
             if (s.scene != SC_SPLASH) {
                 if (s.slide_active) {
                     // reveal the new page as a band; the rest of the panel
-                    // still shows the previous page (no second framebuffer)
-                    const uint32_t el = now - s.slide_start_ms;
+                    // still shows the previous page (no second framebuffer).
+                    // Use a fresh tick: the key that started this transition
+                    // was handled after `now` was sampled, so subtracting
+                    // slide_start_ms from it underflows and ends the
+                    // transition on its first frame.
+                    const uint32_t draw_now = now_ms();
+                    const uint32_t el = draw_now - s.slide_start_ms;
                     if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
                         s.slide_active = false;
                         v2_display_flush();
@@ -4314,6 +5218,7 @@ void v2_ui_start(void)
     s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
     s.id_model_match = -1;
     s.lock_cmd_id = -1;
+    profiles_refresh_meta();
     s.listen_baud = V2_LISTEN_BAUDRATE;
     s.monitor = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
     ESP_LOGI(TAG, "mode gpio IO%d level=%d -> %s", V2_MODE_GPIO,
@@ -4329,5 +5234,5 @@ void v2_ui_start(void)
     }
 
     ESP_LOGI(TAG, "boot mode: %s", s.monitor ? "SILENT MONITOR" : "MASTER");
-    xTaskCreate(v2_ui_task, "v2_ui", 4096, NULL, 2, NULL);
+    xTaskCreate(v2_ui_task, "v2_ui", 8192, NULL, 2, NULL);
 }

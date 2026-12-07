@@ -866,10 +866,15 @@ static void crsf_apply_pending_baudrate_change(void)
 }
 static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_t *soft_init)
 {
+	(void)now;
 	if (soft_init->init_counter != CRSF_FRAME_MODELID) {
+		// Read the tick here: poll_rx updates g_last_alive_rx_tick after the
+		// caller sampled `now`, and the unsigned subtraction would underflow
+		// into a huge "silence" that forces a reconnect every cycle.
+		const TickType_t now_check = xTaskGetTickCount();
 		const TickType_t timeout_ticks = pdMS_TO_TICKS(CRSF_MODULE_ALIVE_TIMEOUT_MS);
 		const bool module_recently_alive =
-			(g_last_alive_rx_tick != 0) && ((now - g_last_alive_rx_tick) <= timeout_ticks);
+			(g_last_alive_rx_tick != 0) && ((now_check - g_last_alive_rx_tick) <= timeout_ticks);
 
 		if (!module_recently_alive) {
 			if (g_runtime.module_alive) {

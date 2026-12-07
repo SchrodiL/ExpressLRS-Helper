@@ -3,9 +3,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_task_wdt.h"
+#include "nvs_flash.h"
 
 #include "board.h"
 #include "crsf_driver.h"
@@ -21,7 +23,9 @@ static const char *TAG = "main_v2";
 static TaskHandle_t s_crsf_task_handle = NULL;
 static esp_timer_handle_t s_crsf_timer = NULL;
 
-static void crsf_timer_callback(void *arg)
+// Runs in ISR context (ESP_TIMER_ISR) and may fire while the flash cache is
+// disabled during an NVS/partition write, so it must live in IRAM.
+static void IRAM_ATTR crsf_timer_callback(void *arg)
 {
 	BaseType_t higher_woken = pdFALSE;
 	vTaskNotifyGiveFromISR(s_crsf_task_handle, &higher_woken);
@@ -46,6 +50,14 @@ static void crsf_task(void *arg)
 
 void board_app_main(void)
 {
+	// Profile slots live in NVS; initialise it before the UI can touch them.
+	esp_err_t nvs = nvs_flash_init();
+	if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+		ESP_ERROR_CHECK(nvs_flash_erase());
+		nvs = nvs_flash_init();
+	}
+	ESP_ERROR_CHECK(nvs);
+
 	ESP_ERROR_CHECK(crsf_driver_init());
 	ESP_ERROR_CHECK(v2_key_init());
 
