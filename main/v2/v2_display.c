@@ -24,10 +24,10 @@ static esp_lcd_panel_handle_t s_panel = NULL;
 static esp_lcd_panel_io_handle_t s_io = NULL;
 static bool s_ready = false;
 static uint16_t s_fb[LCD_H_RES * LCD_V_RES];
-// Temporary contiguous strip for partial column updates (rows in s_fb are
-// 240 px wide, so a column block cannot be passed to the panel directly).
-#define V2_STRIP_MAX_W 32
-static uint16_t s_strip[V2_STRIP_MAX_W * LCD_V_RES];
+// Staging buffer for one dissolve strip (rows in s_fb are 240 px wide, so a
+// partial-width rectangle cannot be passed to the panel in place).
+#define V2_STRIP_ROWS 8
+static uint16_t s_strip[LCD_H_RES * V2_STRIP_ROWS];
 
 static const uint8_t s_font_digits[10][5] = {
 	{0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00},
@@ -285,49 +285,67 @@ void v2_display_text_clip(int x, int y, int max_x, const char *text, int scale,
 	v2_display_text(x, y, buf, scale, color);
 }
 
-void v2_display_flush_cols(int x0, int x1)
+void v2_display_flush_strip(int x, int y, int w, int h, uint8_t edge_mask)
 {
-	if (!s_ready || !s_panel) {
+	if (!s_ready || !s_panel || w <= 0 || h <= 0 ||
+	    w > LCD_H_RES || h > V2_STRIP_ROWS) {
 		return;
 	}
-	if (x0 < 0) {
-		x0 = 0;
+	if (x < 0 || y < 0 || x + w > LCD_H_RES || y + h > LCD_V_RES) {
+		return;
 	}
-	if (x1 > LCD_H_RES) {
-		x1 = LCD_H_RES;
-	}
-	for (int x = x0; x < x1; x += V2_STRIP_MAX_W) {
-		const int w = (x1 - x < V2_STRIP_MAX_W) ? (x1 - x) : V2_STRIP_MAX_W;
-		for (int y = 0; y < LCD_V_RES; y++) {
-			memcpy(&s_strip[y * w], &s_fb[y * LCD_H_RES + x],
-			       (size_t)w * sizeof(uint16_t));
-		}
-		esp_err_t err =
-			esp_lcd_panel_draw_bitmap(s_panel, x, 0, x + w, LCD_V_RES, s_strip);
-		if (err == ESP_OK && s_io) {
-			(void)esp_lcd_panel_io_tx_param(s_io, 0x00, NULL, 0);
-		}
-	}
-}
 
-void v2_display_flush_band(int y0, int y1)
-{
-	if (!s_ready || !s_panel) {
-		return;
+	for (int row = 0; row < h; row++) {
+		memcpy(&s_strip[row * w], &s_fb[(y + row) * LCD_H_RES + x],
+		       (size_t)w * sizeof(uint16_t));
 	}
-	if (y0 < 0) {
-		y0 = 0;
+
+	if (edge_mask) {
+		// speckle the frontier edges with orange pixels so the boundary
+		// looks like a ragged, peeling edge rather than a straight cut
+		uint32_t rnd = 0x9E3779B9u ^ ((uint32_t)x * 73856093u) ^
+		               ((uint32_t)y * 19349663u);
+		for (int row = 0; row < h; row++) {
+			for (int col = 0; col < w; col++) {
+				uint8_t side = 0;
+				if (row == 0) {
+					side = 1u << 0;
+				} else if (row == h - 1) {
+					side = 1u << 1;
+				}
+				if (col == 0) {
+					side |= 1u << 2;
+				} else if (col == w - 1) {
+					side |= 1u << 3;
+				}
+				if (!(side & edge_mask)) {
+					continue;
+				}
+				rnd = rnd * 1664525u + 1013904223u;
+				if (rnd & 0x80000000u) {
+					// chunky 2x2 orange specks, kept inside the strip
+					int bx = (col + 1 >= w) ? w - 2 : col;
+					int by = (row + 1 >= h) ? h - 2 : row;
+					if (bx < 0) {
+						bx = 0;
+					}
+					if (by < 0) {
+						by = 0;
+					}
+					const int ex = (bx + 2 > w) ? w : bx + 2;
+					const int ey = (by + 2 > h) ? h : by + 2;
+					for (int yy = by; yy < ey; yy++) {
+						for (int xx = bx; xx < ex; xx++) {
+							s_strip[yy * w + xx] = V2_ORANGE;
+						}
+					}
+				}
+			}
+		}
 	}
-	if (y1 > LCD_V_RES) {
-		y1 = LCD_V_RES;
-	}
-	if (y0 >= y1) {
-		return;
-	}
-	esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, LCD_H_RES, y1,
-	                                          &s_fb[y0 * LCD_H_RES]);
+
+	esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, x, y, x + w, y + h, s_strip);
 	if (err == ESP_OK && s_io) {
-		// Recycle the queued color chunks before the caller refills s_fb.
 		(void)esp_lcd_panel_io_tx_param(s_io, 0x00, NULL, 0);
 	}
 }

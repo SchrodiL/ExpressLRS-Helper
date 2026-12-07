@@ -24,8 +24,10 @@ esp_err_t v2_display_init(void);
 bool v2_display_ready(void);
 
 void v2_display_flush(void);
-void v2_display_flush_band(int y0, int y1);
-void v2_display_flush_cols(int x0, int x1);
+
+// Dissolve transitions: paint a strip of the new page (h <= 8). edge_mask
+// (bit 0 top, 1 bottom, 2 left, 3 right) speckles that frontier edge orange.
+void v2_display_flush_strip(int x, int y, int w, int h, uint8_t edge_mask);
 void v2_display_clear(v2_color_t color);
 void v2_display_fill(int x, int y, int w, int h, v2_color_t color);
 void v2_display_rect(int x, int y, int w, int h, v2_color_t color);

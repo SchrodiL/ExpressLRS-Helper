@@ -124,6 +124,14 @@ typedef struct {
     char rf_band[8];
     uint8_t rf_ant;
     uint8_t model_sel;
+    uint8_t model_row;         // 0 = model id, 1 = model match
+    int8_t model_row_from;     // side bars slide between the two rows
+    uint32_t model_row_ms;
+    bool model_edit;           // row was clicked and can be changed
+    uint8_t model_sel_orig;
+    uint8_t mm_orig;
+    int16_t id_model_match;    // "Model Match" select parameter
+    uint8_t mm_opt;            // 0 = off, 1 = on
     bool rx_connected;
     crsf_elrs_status_t elrs;
     uint32_t next_rx_req_ms;
@@ -150,10 +158,11 @@ typedef struct {
     uint32_t bind_flash_until; // BIND button stays inverted until this time
 
     bool slide_active;         // page transition in progress
-    int8_t slide_axis;         // 0 = vertical, 1 = horizontal
-    int8_t slide_dir;          // sign: entry edge of the new page
-    int slide_reveal;          // pixels of the new page already on screen
+    int8_t slide_axis;         // kept for the call sites, dissolve is uniform
+    int8_t slide_dir;
+    int slide_reveal;          // last dissolve stage painted (-1 = none)
     uint32_t slide_start_ms;
+    uint32_t dissolve_seed;    // per-transition pattern seed
 
     int8_t sel_from;           // previous bind_sel, animates the marker
     uint32_t sel_anim_ms;
@@ -189,9 +198,82 @@ static void slide_begin(int axis, int dir)
 {
     s.slide_axis = (int8_t)axis;
     s.slide_dir = (int8_t)dir;
-    s.slide_reveal = 0;
+    s.slide_reveal = -1;
+    s.dissolve_seed = now_ms() * 2654435761u + 0x1234567u;
     s.slide_active = true;
     s.slide_start_ms = now_ms();
+}
+
+// Dissolve pattern: the page peels in from the edge the key points at.
+// Every tile's stage follows its position along that axis plus a random
+// +/-1-stage jitter, so the frontier is ragged rather than a straight band.
+#define DISS_TILE 4
+#define DISS_COLS ((LCD_H_RES + DISS_TILE - 1) / DISS_TILE)
+#define DISS_ROWS ((LCD_V_RES + DISS_TILE - 1) / DISS_TILE)
+
+static uint32_t diss_hash(int tx, int ty)
+{
+    uint32_t h = s.dissolve_seed ^ ((uint32_t)tx * 0x9E3779B1u) ^
+                 ((uint32_t)ty * 0x85EBCA77u);
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    return h;
+}
+
+static int diss_stage(int tx, int ty)
+{
+    int pos;
+    int span;
+    if (s.slide_axis == 1) {
+        // dir +1 = page peels in from the right, -1 from the left
+        pos = (s.slide_dir > 0) ? (DISS_COLS - 1 - tx) : tx;
+        span = DISS_COLS;
+    } else {
+        // dir +1 = peels in from the bottom, -1 from the top
+        pos = (s.slide_dir > 0) ? (DISS_ROWS - 1 - ty) : ty;
+        span = DISS_ROWS;
+    }
+    int stage = pos * V2_UI_DISSOLVE_STEPS / span;
+    stage += (int)(diss_hash(tx, ty) % 3) - 1;   // ragged +/-1 stage
+    if (stage < 0) {
+        stage = 0;
+    }
+    if (stage >= V2_UI_DISSOLVE_STEPS) {
+        stage = V2_UI_DISSOLVE_STEPS - 1;
+    }
+    return stage;
+}
+
+// 0 = untouched, 1 = paint plain, 2 = paint with an orange frontier edge
+static int diss_tile_action(int tx, int ty, int prev, int stage, uint8_t *mask)
+{
+    const int th = diss_stage(tx, ty);
+    *mask = 0;
+    if (th == prev) {
+        return 1;    // age last frame's orange edge into the page
+    }
+    if (th <= prev || th > stage) {
+        return 0;
+    }
+    if (th < stage) {
+        return 1;    // stage was skipped by a slow frame
+    }
+    uint8_t m = 0;
+    if (ty > 0 && diss_stage(tx, ty - 1) > stage) {
+        m |= 1u << 0;
+    }
+    if (ty + 1 < DISS_ROWS && diss_stage(tx, ty + 1) > stage) {
+        m |= 1u << 1;
+    }
+    if (tx > 0 && diss_stage(tx - 1, ty) > stage) {
+        m |= 1u << 2;
+    }
+    if (tx + 1 < DISS_COLS && diss_stage(tx + 1, ty) > stage) {
+        m |= 1u << 3;
+    }
+    *mask = m;
+    return 2;
 }
 
 static void scene_slide(scene_t target, int axis, int dir)
@@ -1356,6 +1438,68 @@ static void draw_device(void)
     box_text(150, 90, 120, "SELECT", 1, V2_BG);
 }
 
+static void model_find_match(void)
+{
+    s.id_model_match = find_select_by_name("MODEL MATCH");
+    s.mm_opt = 0;
+    crsf_param_field_t f;
+    if (s.id_model_match >= 0 &&
+        crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.id_model_match, &f) &&
+        field_type(&f) == PARAM_FIELD_SELECT) {
+        const int c = select_count(f.values);
+        if (c > 0) {
+            s.mm_opt = (uint8_t)((uint32_t)f.value % (uint32_t)c);
+        }
+    }
+}
+
+static void quick_fill_disc(int cx, int cy, int r, v2_color_t c)
+{
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r * r) {
+                v2_display_pixel(cx + dx, cy + dy, c);
+            }
+        }
+    }
+}
+
+static void quick_fill_round(int x, int y, int w, int h, int r, v2_color_t c)
+{
+    v2_display_fill(x + r, y, w - 2 * r, h, c);
+    v2_display_fill(x, y + r, w, h - 2 * r, c);
+    quick_fill_disc(x + r, y + r, r, c);
+    quick_fill_disc(x + w - 1 - r, y + r, r, c);
+    quick_fill_disc(x + r, y + h - 1 - r, r, c);
+    quick_fill_disc(x + w - 1 - r, y + h - 1 - r, r, c);
+}
+
+static void model_write_match(uint8_t v)
+{
+    if (s.id_model_match < 0) {
+        model_find_match();
+    }
+    if (s.id_model_match < 0) {
+        if (!crsf_params_is_loaded(MODULE_ID)) {
+            if (!s.load_requested) {
+                crsf_driver_trigger_param_load();
+                s.load_requested = true;
+            }
+            toast("LOADING PARAMS");
+        } else {
+            toast("NOT AVAILABLE");
+        }
+        return;
+    }
+    if (crsf_driver_write_param(MODULE_ID, (uint8_t)s.id_model_match, &v, 1)) {
+        crsf_params_apply_write(MODULE_ID, (uint8_t)s.id_model_match, &v, 1);
+        s.mm_opt = v;
+        toast(v ? "MATCH ON" : "MATCH OFF");
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
 static void draw_model(void)
 {
     v2_display_clear(V2_BG);
@@ -1364,21 +1508,68 @@ static void draw_model(void)
     v2_display_text_right(236, 2, "0-63", 2, V2_G3);
     v2_display_hline(0, 19, LCD_H_RES, V2_G1);
 
+    const bool id_row = s.model_row == 0;
+    const bool id_edit = id_row && s.model_edit;
+
     char buf[16];
     snprintf(buf, sizeof(buf), "%02u", (unsigned)s.model_sel);
-    v2_display_text_center(33, buf, 7, V2_WHITE);
-
-    if (s.status.connected) {
-        snprintf(buf, sizeof(buf), "CURRENT %02u",
-                 (unsigned)(crsf_driver_get_model_id() % 64));
-    } else {
-        strcpy(buf, "CURRENT --");
+    const int num_scale = 6;
+    const int nw = v2_display_text_width(buf, num_scale);
+    const int fx = (LCD_H_RES - (nw + 16)) / 2;
+    const int fy = 29;
+    const int fh = 7 * num_scale + 12;
+    if (id_row) {
+        // rounded selection frame; filled while being edited
+        quick_fill_round(fx, fy, nw + 16, fh, 6, V2_ORANGE);
+        if (!id_edit) {
+            quick_fill_round(fx + 2, fy + 2, nw + 12, fh - 4, 5, V2_BG);
+        }
     }
-    v2_display_text_center(93, buf, 1, V2_G3);
+    v2_display_text(fx + 8, fy + 6, buf, num_scale, id_edit ? V2_BG : V2_WHITE);
 
-    v2_display_hline(0, 114, LCD_H_RES, V2_G1);
-    v2_display_text(6, 126, "HOLD < BACK", 1, V2_G2);
-    v2_display_text_right(234, 126, "OK SEND", 1, V2_G2);
+    // side bars slide to the selected row in 100 ms
+    const int id_center = fy + fh / 2;
+    const int mm_center = 105;   // vertical centre of the value text
+    int bar_y = ((s.model_row == 0) ? id_center : mm_center) - 2;
+    const uint32_t row_el = now_ms() - s.model_row_ms;
+    if (s.model_row_ms != 0 && (int32_t)(row_el - V2_UI_SEL_MS) < 0) {
+        const int from = ((s.model_row_from == 0) ? id_center : mm_center) - 2;
+        bar_y = from + (bar_y - from) * (int)row_el / V2_UI_SEL_MS;
+    }
+    v2_display_fill(2, bar_y, 12, 4, V2_ORANGE);
+    v2_display_fill(LCD_H_RES - 12, bar_y, 12, 4, V2_ORANGE);
+
+    // model match switch
+    const bool mm_row = s.model_row == 1;
+    const bool mm_edit = mm_row && s.model_edit;
+    const char *lab = "MATCH";
+    const char *val = s.mm_opt ? "ON" : "OFF";
+    const int ls = 2;
+    const int vs = 2;
+    const int lw = v2_display_text_width(lab, ls);
+    const int vw = v2_display_text_width(val, vs);
+    const int bw = vw + 12;
+    const int x0 = (LCD_H_RES - (lw + 8 + bw)) / 2;
+    const int bx = x0 + lw + 8;
+    const int by = 93;
+    const int bh = 7 * vs + 10;
+    if (mm_row) {
+        // rounded selection frame; filled while being edited
+        quick_fill_round(bx, by, bw, bh, 5, V2_ORANGE);
+        if (!mm_edit) {
+            quick_fill_round(bx + 2, by + 2, bw - 4, bh - 4, 4, V2_BG);
+        }
+    }
+    v2_display_text(x0, by + 5, lab, ls, V2_WHITE);
+    v2_display_text(x0 + 1, by + 5, lab, ls, V2_WHITE);
+    const v2_color_t vc = mm_edit ? V2_BG : (s.mm_opt ? V2_ORANGE : V2_WHITE);
+    v2_display_text(bx + 6, by + 5, val, vs, vc);
+    v2_display_text(bx + 7, by + 5, val, vs, vc);
+
+    v2_display_text(6, 127, s.model_edit ? "HOLD < CANCEL" : "HOLD < BACK", 1,
+                    V2_G2);
+    v2_display_text_right(234, 127, s.model_edit ? "OK APPLY" : "OK EDIT", 1,
+                          V2_G2);
 }
 
 // ------------------------------------------------------------- settings page
@@ -1613,27 +1804,6 @@ static void quick_text_bold(int x, int y, int max_x, const char *t, int scale, v
     v2_display_text_clip(x + 1, y, max_x, t, scale, c);
 }
 
-
-static void quick_fill_disc(int cx, int cy, int r, v2_color_t c)
-{
-    for (int dy = -r; dy <= r; dy++) {
-        for (int dx = -r; dx <= r; dx++) {
-            if (dx * dx + dy * dy <= r * r) {
-                v2_display_pixel(cx + dx, cy + dy, c);
-            }
-        }
-    }
-}
-
-static void quick_fill_round(int x, int y, int w, int h, int r, v2_color_t c)
-{
-    v2_display_fill(x + r, y, w - 2 * r, h, c);
-    v2_display_fill(x, y + r, w, h - 2 * r, c);
-    quick_fill_disc(x + r, y + r, r, c);
-    quick_fill_disc(x + w - 1 - r, y + r, r, c);
-    quick_fill_disc(x + r, y + h - 1 - r, r, c);
-    quick_fill_disc(x + w - 1 - r, y + h - 1 - r, r, c);
-}
 
 static void draw_quick(void)
 {
@@ -2845,28 +3015,57 @@ static void handle_key(const v2_key_event_t *ev)
     }
 
     if (s.scene == SC_MODEL) {
-        // LEFT/RIGHT adjust (long LEFT backs out), CENTER sends, long CENTER drops.
-        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
-            if (longp && ev->key == V2_KEY_LEFT) {
-                scene_slide(SC_DEVICE, 0, -1);
+        if (s.model_edit) {
+            // editing: LEFT/RIGHT changes the value, OK applies, long LEFT cancels
+            if (ev->key == V2_KEY_LEFT && longp) {
+                s.model_sel = s.model_sel_orig;
+                s.mm_opt = s.mm_orig;
+                s.model_edit = false;
                 return;
             }
-            if (press || repeat) {
-                const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
-                s.model_sel = (uint8_t)((s.model_sel + d + 64) % 64);
+            if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+                if (s.model_row == 0) {
+                    if (press || repeat) {
+                        const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
+                        s.model_sel = (uint8_t)((s.model_sel + d + 64) % 64);
+                    }
+                } else if (press) {
+                    s.mm_opt ^= 1;
+                }
+            } else if (ev->key == V2_KEY_CENTER && press) {
+                if (s.model_row == 0) {
+                    if (!s.status.connected) {
+                        toast("NO MODULE");
+                    } else {
+                        crsf_driver_send_model_id(s.model_sel);
+                        toast("MODEL SENT");
+                    }
+                } else {
+                    model_write_match(s.mm_opt);
+                }
+                s.model_edit = false;
+            }
+            return;
+        }
+        if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
+            if (press) {
+                const uint8_t prev = s.model_row;
+                s.model_row = (uint8_t)(s.model_row ^ 1);
+                if (prev != s.model_row) {
+                    s.model_row_from = (int8_t)prev;
+                    s.model_row_ms = now_ms();
+                }
             }
         } else if (ev->key == V2_KEY_CENTER) {
             if (longp) {
                 scene_slide(SC_DEVICE, 0, -1);
             } else if (press) {
-                if (!s.status.connected) {
-                    toast("NO MODULE");
-                    return;
-                }
-                crsf_driver_send_model_id(s.model_sel);
-                toast("MODEL SENT");
-                scene_slide(SC_DEVICE, 0, -1);
+                s.model_edit = true;
+                s.model_sel_orig = s.model_sel;
+                s.mm_orig = s.mm_opt;
             }
+        } else if (ev->key == V2_KEY_LEFT && longp) {
+            scene_slide(SC_DEVICE, 0, -1);
         }
         return;
     }
@@ -2962,7 +3161,7 @@ static void handle_key(const v2_key_event_t *ev)
         const bool uid_ok = module_uid_supported();
         const int sel = uid_ok ? s.bind_sel : 1;
         if (ev->key == V2_KEY_UP && press) {
-            scene_slide(SC_DEVICE, 0, 1);
+            scene_slide(SC_DEVICE, 0, -1);
             return;
         }
         if (ev->key == V2_KEY_LEFT && longp) {
@@ -3094,6 +3293,10 @@ static void handle_key(const v2_key_event_t *ev)
             return;
         }
         s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
+        s.model_row = 0;
+        s.model_row_ms = 0;
+        s.model_edit = false;
+        model_find_match();
         scene_slide(SC_MODEL, 0, 1);
     } else if (ev->key == V2_KEY_DOWN && press) {
         if (!s.status.connected) {
@@ -3104,7 +3307,7 @@ static void handle_key(const v2_key_event_t *ev)
         s.uid_req_ms = 0;
         s.sel_from = 0;
         s.sel_anim_ms = 0;
-        scene_slide(SC_BINDING, 0, -1);
+        scene_slide(SC_BINDING, 0, 1);
     } else if (ev->key == V2_KEY_UP && longp) {
         // dev mode: show every settings row and the band/antenna page
         s.dev_mode = !s.dev_mode;
@@ -3239,6 +3442,9 @@ static void poll_crsf(uint32_t now)
         if (!s.quick_edit) {
             quick_find_params();
         }
+        if (!s.model_edit) {
+            model_find_match();
+        }
         if (!s.refresh_quiet) {
             toast("PARAMS READY");
         }
@@ -3254,7 +3460,8 @@ static void poll_crsf(uint32_t now)
         }
     }
 
-    if (s.params_loaded && (s.scene == SC_MENU || s.scene == SC_QUICK)) {
+    if (s.params_loaded &&
+        (s.scene == SC_MENU || s.scene == SC_QUICK || s.scene == SC_MODEL)) {
         const uint32_t rev = crsf_params_get_revision();
         if (rev != s.params_rev) {
             s.params_rev = rev;
@@ -3264,8 +3471,10 @@ static void poll_crsf(uint32_t now)
                 if (s.menu_n > 0) {
                     s.menu_sel = keep < s.menu_n ? keep : s.menu_n - 1;
                 }
-            } else if (!s.quick_edit) {
+            } else if (s.scene == SC_QUICK && !s.quick_edit) {
                 quick_find_params();
+            } else if (s.scene == SC_MODEL && !s.model_edit) {
+                model_find_match();
             }
         }
     }
@@ -3309,7 +3518,9 @@ static void v2_ui_task(void *arg)
             poll_crsf(now);
         }
 
-        if ((int32_t)(now - s.last_draw_ms) >= V2_UI_FRAME_MS) {
+        const uint32_t frame_ms =
+            s.slide_active ? V2_UI_ANIM_FRAME_MS : V2_UI_FRAME_MS;
+        if ((int32_t)(now - s.last_draw_ms) >= (int32_t)frame_ms) {
             s.last_draw_ms = now;
             draw_scene();
             if (s.scene != SC_SPLASH) {
@@ -3320,32 +3531,49 @@ static void v2_ui_task(void *arg)
                     if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
                         s.slide_active = false;
                         v2_display_flush();
-                    } else if (s.slide_axis == 1) {
-                        // paint only the newly revealed strip of the new page
-                        const int reveal =
-                            (int)((el * LCD_H_RES) / V2_UI_SLIDE_MS);
-                        if (reveal > s.slide_reveal) {
-                            if (s.slide_dir > 0) {
-                                // new page enters from the right
-                                v2_display_flush_cols(LCD_H_RES - reveal,
-                                                      LCD_H_RES - s.slide_reveal);
-                            } else {
-                                // new page enters from the left
-                                v2_display_flush_cols(s.slide_reveal, reveal);
-                            }
-                            s.slide_reveal = reveal;
-                        }
                     } else {
-                        const int reveal =
-                            (int)((el * LCD_V_RES) / V2_UI_SLIDE_MS);
-                        if (reveal > s.slide_reveal) {
-                            if (s.slide_dir > 0) {
-                                v2_display_flush_band(LCD_V_RES - reveal,
-                                                      LCD_V_RES - s.slide_reveal);
-                            } else {
-                                v2_display_flush_band(s.slide_reveal, reveal);
+                        int stage = (int)((el * V2_UI_DISSOLVE_STEPS) /
+                                          V2_UI_SLIDE_MS);
+                        if (stage >= V2_UI_DISSOLVE_STEPS) {
+                            stage = V2_UI_DISSOLVE_STEPS - 1;
+                        }
+                        if (stage > s.slide_reveal) {
+                            const int prev = s.slide_reveal;
+                            for (int ty = 0; ty < DISS_ROWS; ty++) {
+                                int tx = 0;
+                                while (tx < DISS_COLS) {
+                                    uint8_t mask = 0;
+                                    const int act = diss_tile_action(
+                                        tx, ty, prev, stage, &mask);
+                                    if (act == 0) {
+                                        tx++;
+                                        continue;
+                                    }
+                                    int run = 1;
+                                    while (tx + run < DISS_COLS) {
+                                        uint8_t m2 = 0;
+                                        if (diss_tile_action(tx + run, ty, prev,
+                                                             stage, &m2) != act ||
+                                            m2 != mask) {
+                                            break;
+                                        }
+                                        run++;
+                                    }
+                                    const int x = tx * DISS_TILE;
+                                    const int y = ty * DISS_TILE;
+                                    int w = run * DISS_TILE;
+                                    if (x + w > LCD_H_RES) {
+                                        w = LCD_H_RES - x;
+                                    }
+                                    const int h = (y + DISS_TILE <= LCD_V_RES)
+                                                      ? DISS_TILE
+                                                      : LCD_V_RES - y;
+                                    v2_display_flush_strip(
+                                        x, y, w, h, act == 2 ? mask : 0);
+                                    tx += run;
+                                }
                             }
-                            s.slide_reveal = reveal;
+                            s.slide_reveal = stage;
                         }
                     }
                 } else {
@@ -3372,6 +3600,7 @@ void v2_ui_start(void)
     memset(&s, 0, sizeof(s));
     s.dev_mode = V2_DEV_MODE;
     s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
+    s.id_model_match = -1;
     s.listen_baud = V2_LISTEN_BAUDRATE;
     s.monitor = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
     ESP_LOGI(TAG, "mode gpio IO%d level=%d -> %s", V2_MODE_GPIO,

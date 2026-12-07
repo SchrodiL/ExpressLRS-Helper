@@ -60,9 +60,11 @@
 #define V2_LISTEN_BAUDRATE   400000
 
 // ---- UI timing ----
-#define V2_UI_TICK_MS        20
+#define V2_UI_TICK_MS        5
 #define V2_UI_FRAME_MS       33
-#define V2_UI_SLIDE_MS       240
+#define V2_UI_ANIM_FRAME_MS  12   // faster redraw while a transition runs
+#define V2_UI_SLIDE_MS       100
+#define V2_UI_DISSOLVE_STEPS 12
 #define V2_UI_SEL_MS         100
 #define V2_UI_SPLASH_MS      1200
 #define V2_UI_HISTORY_LEN    120

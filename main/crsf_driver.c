@@ -800,6 +800,8 @@ static void crsf_reset_link_runtime_state(void)
 	g_status.fw_major = 0;
 	g_status.fw_minor = 0;
 	g_status.fw_revision = 0;
+	memset(g_status.uid, 0, sizeof(g_status.uid));
+	g_status.uid_valid = false;
 	g_status.active_device_id = 0;
 	g_link_stats.valid = false;
 	g_monitor.channels_valid = false;
@@ -1492,15 +1494,20 @@ void crsf_driver_run_tx_step(TickType_t now)
 	}
 
 	// MSP-over-CRSF requests (UID read / bind phrase) also go out at once.
+	// Copy under the lock: another request may overwrite the slot meanwhile.
+	uint8_t msp_buf[32];
+	size_t msp_len = 0;
 	bool send_msp = false;
 	portENTER_CRITICAL(&g_runtime_lock);
 	if (g_runtime.msp_pending) {
 		g_runtime.msp_pending = false;
+		memcpy(msp_buf, g_runtime.msp_frame, g_runtime.msp_len);
+		msp_len = g_runtime.msp_len;
 		send_msp = true;
 	}
 	portEXIT_CRITICAL(&g_runtime_lock);
 	if (send_msp) {
-		(void)crsf_driver_send_frame_blocking(g_runtime.msp_frame, g_runtime.msp_len);
+		(void)crsf_driver_send_frame_blocking(msp_buf, msp_len);
 		return;
 	}
 
