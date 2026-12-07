@@ -4045,7 +4045,7 @@ static void go_home(void)
 
 static void listen_baud_cycle(void)
 {
-    static const uint32_t table[] = {115200, 400000, 921600, 1870000, 3750000, 5250000};
+    static const uint32_t table[] = {115200, 400000, 416000, 921600, 1870000, 3750000, 5250000};
     size_t idx = 0;
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
         if (table[i] == s.listen_baud) {

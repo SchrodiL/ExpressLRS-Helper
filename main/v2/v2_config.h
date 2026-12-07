@@ -57,7 +57,8 @@
 // ---- Bypass / master switch (SW3, first pole) ----
 #define V2_MODE_GPIO         GPIO_NUM_7
 #define V2_MODE_BYPASS_LEVEL 0
-#define V2_LISTEN_BAUDRATE   400000
+// PL18 Ultra drives its bay at 416000 baud; bypass mode taps that stream.
+#define V2_LISTEN_BAUDRATE   416000
 
 // ---- UI timing ----
 #define V2_UI_TICK_MS        5

@@ -16,8 +16,8 @@
 static const char *TAG = "crsf_tx";
 
 // EdgeTX-aligned CRSF baudrate options and frame periods (ms).
-static const uint32_t CRSF_BAUDRATE_TABLE[] = {115200, 400000, 921600, 1870000, 3750000, 5250000};
-static const uint8_t CRSF_PERIOD_TABLE[] = {16, 4, 2, 2, 2, 2};
+static const uint32_t CRSF_BAUDRATE_TABLE[] = {115200, 400000, 416000, 921600, 1870000, 3750000, 5250000};
+static const uint8_t CRSF_PERIOD_TABLE[] = {16, 4, 4, 2, 2, 2, 2};
 
 static uint32_t crsf_get_period_ms_for_baud(uint32_t baudrate)
 {

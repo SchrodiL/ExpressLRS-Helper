@@ -7,6 +7,8 @@
 #define CRSF_UART_NUM      UART_NUM_1
 #define CRSF_GPIO_TXRX     GPIO_NUM_0
 // 3.75 Mbaud is the rate that connected reliably on this hardware (2026-04).
+// 416 kbaud is only used for bypass/listen (PL18 Ultra module bay), see
+// V2_LISTEN_BAUDRATE in v2/v2_config.h.
 #define CRSF_BAUDRATE      3750000
 #define CRSF_MODEL_ID_DEFAULT 0
 #define CRSF_CHANNEL_DEFAULT 992
