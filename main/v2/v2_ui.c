@@ -55,6 +55,7 @@ typedef enum {
     SC_STREDIT,
     SC_BIND,
     SC_WIFI,
+    SC_BLE,
     SC_MON_HOME,
     SC_MON_STATS,
     SC_MON_CHANNELS,
@@ -141,11 +142,11 @@ typedef struct {
     bool quick_edit;
     uint8_t quick_page;        // 0 = RATE/TELE/SWCH, 1 = PWR/DYN/FAN
     uint8_t quick_rows;
-    int8_t quick_id[3];
-    uint8_t quick_opt[3];
-    uint8_t quick_cnt[3];
-    uint8_t quick_row_kind[4];
-    uint8_t quick_row_slot[4];
+    int8_t quick_id[8];        // parameter id per page slot
+    uint8_t quick_opt[8];      // pending/current option index
+    uint8_t quick_cnt[8];      // option count (1 for plain numbers)
+    uint8_t quick_row_kind[8];
+    uint8_t quick_row_slot[8];
     int8_t quick_sel_from;     // previous row, animates the side bars
     uint32_t quick_sel_ms;
     bool dev_mode;             // show every settings row / page
@@ -156,6 +157,10 @@ typedef struct {
     uint8_t key_sel;           // 0..11 on the keypad grid
     uint32_t uid_req_ms;
     uint32_t bind_flash_until; // BIND button stays inverted until this time
+
+    bool lock_armed;           // WiFi / BLE status page holds the UI
+    int8_t lock_cmd_id;        // command parameter behind that page
+    uint32_t lock_grace_until; // ignore "idle" until the start response lands
 
     bool slide_active;         // page transition in progress
     int8_t slide_axis;         // kept for the call sites, dissolve is uniform
@@ -566,6 +571,26 @@ static const char *select_option(const char *values, int idx, char *buf, size_t 
     }
 
     return buf;
+}
+
+// ELRS blanks option names it wants hidden (e.g. MAVLink switch modes); skip
+// those when cycling, exactly like EdgeTX does.
+static int select_step(const char *values, int cur, int dir, int count)
+{
+    if (!values || count <= 0) {
+        return cur;
+    }
+    int idx = cur;
+    for (int k = 0; k < count; k++) {
+        idx = (idx + dir + count) % count;
+        char opt[48];
+        opt[0] = 0;
+        select_option(values, idx, opt, sizeof(opt));
+        if (opt[0]) {
+            return idx;
+        }
+    }
+    return cur;
 }
 
 static void param_value_text(const crsf_param_field_t *f, char *out, size_t n)
@@ -1083,6 +1108,60 @@ static int16_t find_select_by_name(const char *needle)
     return -1;
 }
 
+// Same search restricted to one CRSF field type: "Backpack" is both a folder
+// and a select, "Channel" is the VTX channel but "HT Start Channel" is not.
+static int16_t find_param_by_name_type(const char *needle, uint8_t type)
+{
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        // the module hides rows that do not apply (e.g. DVR rows while the
+        // backpack is switched off)
+        if (f.hidden || field_type(&f) != type) {
+            continue;
+        }
+        if (name_contains(f.name, needle)) {
+            return (int16_t)id;
+        }
+    }
+    return -1;
+}
+
+static bool name_equals_ci(const char *name, const char *needle)
+{
+    while (*name && *needle) {
+        const char a = (char)toupper((unsigned char)*name);
+        const char b = (char)toupper((unsigned char)*needle);
+        if (a != b) {
+            return false;
+        }
+        name++;
+        needle++;
+    }
+    return *name == '\0' && *needle == '\0';
+}
+
+static int16_t find_param_by_name_type_exact(const char *needle, uint8_t type)
+{
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (f.hidden || field_type(&f) != type) {
+            continue;
+        }
+        if (name_equals_ci(f.name, needle)) {
+            return (int16_t)id;
+        }
+    }
+    return -1;
+}
+
 static void refresh_rf_info(void)
 {
     const bool module_ok = s.status.connected;
@@ -1578,12 +1657,85 @@ typedef enum {
     QK_RATE,
     QK_TELE,
     QK_SWCH,
+    QK_LINK,    // Link Mode: Normal / MAVLink (ELRS 4.1+)
     QK_PWR,     // Max Power (dual-band pairs show the 2.4 GHz side)
     QK_BAND,    // RF Band: 2.4G / SubG / Dual
     QK_ANT,     // Antenna Mode: GEMI / ANT1 / ANT2 / SWCH
     QK_DYN,
     QK_FAN,
+    // VTX Administrator folder
+    QK_VTXB,    // Band/Enable
+    QK_CHAN,    // Channel (uint8 1..8)
+    QK_VTXP,    // Pwr Lvl
+    QK_VTXPIT,  // Pitmode
+    // WiFi Connectivity folder
+    QK_WIFION,  // Enable WiFi (command)
+    QK_WIFIRX,  // Enable Rx WiFi (command)
+    QK_WIFIBP,  // Enable Backpack WiFi (command)
+    QK_WIFIVRX, // Enable VRx WiFi (command)
+    QK_BLE,     // BLE Joystick (command, ESP32 modules)
+    // Backpack folder
+    QK_BPEN,    // Backpack Off / On
+    QK_DVR,     // DVR Rec
+    QK_DVRST,   // DVR Srt Dly
+    QK_DVRSP,   // DVR Stp Dly
+    QK_HTEN,    // HT Enable
+    QK_HTST,    // HT Start Channel
+    QK_BPTEL,   // Telemetry: Off / ESPNow / WiFi
+    QK_BVER,    // Version (info)
 } quick_kind_t;
+
+// One page is a list of parameter definitions: name in the CRSF tree, CRSF
+// field type, and the row kind it is drawn as.
+typedef struct {
+    uint8_t kind;
+    const char *name;
+    uint8_t type;
+} quick_param_def_t;
+
+static const quick_param_def_t s_qk_page0[] = {
+    {QK_TELE, "TELEM RATIO", PARAM_FIELD_SELECT},
+    {QK_SWCH, "SWITCH MODE", PARAM_FIELD_SELECT},
+    {QK_LINK, "LINK MODE", PARAM_FIELD_SELECT},
+};
+
+static const quick_param_def_t s_qk_page1[] = {
+    {QK_PWR, "MAX POWER", PARAM_FIELD_SELECT},
+    {QK_DYN, "DYNAMIC", PARAM_FIELD_SELECT},
+    {QK_FAN, "FAN THRESH", PARAM_FIELD_SELECT},
+};
+
+static const quick_param_def_t s_qk_page2[] = {
+    {QK_BAND, "RF BAND", PARAM_FIELD_SELECT},
+    {QK_RATE, "PACKET RATE", PARAM_FIELD_SELECT},
+    {QK_ANT, "ANTENNA MODE", PARAM_FIELD_SELECT},
+};
+
+static const quick_param_def_t s_qk_page3[] = {
+    {QK_VTXB, "BAND/ENABLE", PARAM_FIELD_SELECT},
+    {QK_CHAN, "CHANNEL", PARAM_FIELD_UINT8},
+    {QK_VTXP, "PWR LVL", PARAM_FIELD_SELECT},
+    {QK_VTXPIT, "PITMODE", PARAM_FIELD_SELECT},
+};
+
+static const quick_param_def_t s_qk_page4[] = {
+    {QK_WIFION, "ENABLE WIFI", PARAM_FIELD_COMMAND},
+    {QK_WIFIRX, "ENABLE RX WIFI", PARAM_FIELD_COMMAND},
+    {QK_WIFIBP, "ENABLE BACKPACK WIFI", PARAM_FIELD_COMMAND},
+    {QK_WIFIVRX, "ENABLE VRX WIFI", PARAM_FIELD_COMMAND},
+    {QK_BLE, "BLE JOYSTICK", PARAM_FIELD_COMMAND},
+};
+
+static const quick_param_def_t s_qk_page5[] = {
+    {QK_BPEN, "BACKPACK", PARAM_FIELD_SELECT},
+    {QK_DVR, "DVR REC", PARAM_FIELD_SELECT},
+    {QK_DVRST, "DVR SRT DLY", PARAM_FIELD_SELECT},
+    {QK_DVRSP, "DVR STP DLY", PARAM_FIELD_SELECT},
+    {QK_HTEN, "HT ENABLE", PARAM_FIELD_SELECT},
+    {QK_HTST, "HT START CHANNEL", PARAM_FIELD_SELECT},
+    {QK_BPTEL, "TELEMETRY", PARAM_FIELD_SELECT},
+    {QK_BVER, "VERSION", PARAM_FIELD_INFO},
+};
 
 static const char *quick_label(int row)
 {
@@ -1591,70 +1743,135 @@ static const char *quick_label(int row)
     case QK_RATE: return "RATE";
     case QK_TELE: return "TELE";
     case QK_SWCH: return "SWCH";
+    case QK_LINK: return "LINK";
     case QK_PWR:  return "PWR";
     case QK_BAND: return "BAND";
     case QK_ANT:  return "ANT";
     case QK_DYN:  return "DYN";
     case QK_FAN:  return "FAN";
+    case QK_VTXB: return "BAND";
+    case QK_CHAN: return "CHAN";
+    case QK_VTXP: return "PWR";
+    case QK_VTXPIT: return "PIT";
+    case QK_WIFION: return "WIFI";
+    case QK_WIFIRX: return "RXWIFI";
+    case QK_WIFIBP: return "BPWIFI";
+    case QK_WIFIVRX: return "VRXWIFI";
+    case QK_BLE:  return "BLE";
+    case QK_BPEN: return "BKP";
+    case QK_DVR:  return "DVR";
+    case QK_DVRST: return "DVR SRT";
+    case QK_DVRSP: return "DVR STP";
+    case QK_HTEN: return "HT EN";
+    case QK_HTST: return "HT ST";
+    case QK_BPTEL: return "TLM";
+    case QK_BVER: return "VER";
     default:      return "--";
     }
 }
 
-// Every visible row maps onto one of the three parameters of the page. A
-// dual-band Max Power ("25/100") is shown as two rows that share slot 0.
+static const quick_param_def_t *quick_page_defs(int page, int *count)
+{
+    switch (page) {
+    case 1:
+        *count = (int)(sizeof(s_qk_page1) / sizeof(s_qk_page1[0]));
+        return s_qk_page1;
+    case 2:
+        *count = (int)(sizeof(s_qk_page2) / sizeof(s_qk_page2[0]));
+        return s_qk_page2;
+    case 3:
+        *count = (int)(sizeof(s_qk_page3) / sizeof(s_qk_page3[0]));
+        return s_qk_page3;
+    case 4:
+        *count = (int)(sizeof(s_qk_page4) / sizeof(s_qk_page4[0]));
+        return s_qk_page4;
+    case 5:
+        *count = (int)(sizeof(s_qk_page5) / sizeof(s_qk_page5[0]));
+        return s_qk_page5;
+    default:
+        *count = (int)(sizeof(s_qk_page0) / sizeof(s_qk_page0[0]));
+        return s_qk_page0;
+    }
+}
+
+static int16_t quick_def_id(const quick_param_def_t *def)
+{
+    return def->type == PARAM_FIELD_INFO
+               ? find_param_by_name_type_exact(def->name, def->type)
+               : find_param_by_name_type(def->name, def->type);
+}
+
+// A page is offered only when the module exposes at least one of its
+// parameters (VTX folder, WiFi folder, Backpack folder, BLE Joystick).
+static bool quick_page_available(int page)
+{
+    if (s.dev_mode || !crsf_params_is_loaded(MODULE_ID)) {
+        return true;
+    }
+    int ndefs = 0;
+    const quick_param_def_t *defs = quick_page_defs(page, &ndefs);
+    for (int i = 0; i < ndefs; i++) {
+        if (quick_def_id(&defs[i]) >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Every visible row maps onto one parameter slot of the page.
 static void quick_find_params(void)
 {
-    static const char *page0[2] = {"TELEM RATIO", "SWITCH MODE"};
-    static const char *page1[3] = {"MAX POWER", "DYNAMIC", "FAN THRESH"};
-    static const char *page2[3] = {"RF BAND", "PACKET RATE", "ANTENNA MODE"};
-    const char **names = page0;
-    int nnames = 2;
-    if (s.quick_page == 1) {
-        names = page1;
-        nnames = 3;
-    } else if (s.quick_page == 2) {
-        names = page2;
-        nnames = 3;
-    }
-    for (int i = 0; i < 3; i++) {
-        s.quick_id[i] = i < nnames ? find_select_by_name(names[i]) : -1;
-    }
-    for (int i = 0; i < 3; i++) {
-        s.quick_cnt[i] = 0;
+    int ndefs = 0;
+    const quick_param_def_t *defs = quick_page_defs(s.quick_page, &ndefs);
+    for (int i = 0; i < 8; i++) {
+        s.quick_id[i] = -1;
         s.quick_opt[i] = 0;
+        s.quick_cnt[i] = 0;
+    }
+    for (int i = 0; i < ndefs; i++) {
+        s.quick_id[i] = quick_def_id(&defs[i]);
         crsf_param_field_t f;
-        if (s.quick_id[i] >= 0 &&
-            crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f) &&
-            field_type(&f) == PARAM_FIELD_SELECT) {
+        if (s.quick_id[i] < 0 ||
+            !crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f)) {
+            continue;
+        }
+        const uint8_t type = field_type(&f);
+        if (type == PARAM_FIELD_SELECT) {
             const int c = select_count(f.values);
             if (c > 0) {
                 s.quick_cnt[i] = (uint8_t)c;
                 s.quick_opt[i] = (uint8_t)((uint32_t)f.value % (uint32_t)c);
             }
+        } else if (type == PARAM_FIELD_UINT8) {
+            s.quick_cnt[i] = 1;
+            s.quick_opt[i] = (uint8_t)f.value;
         }
     }
 
+    // rows always present on their page
+    const bool loaded = crsf_params_is_loaded(MODULE_ID);
     int n = 0;
-    if (s.quick_page == 0) {
-        s.quick_row_kind[n] = QK_TELE; s.quick_row_slot[n++] = 0;
-        s.quick_row_kind[n] = QK_SWCH; s.quick_row_slot[n++] = 1;
-    } else if (s.quick_page == 1) {
-        s.quick_row_kind[n] = QK_PWR; s.quick_row_slot[n++] = 0;
-        s.quick_row_kind[n] = QK_DYN; s.quick_row_slot[n++] = 1;
-        // modules without a fan do not expose "Fan Thresh": drop that row, but
-        // only once the parameter list is known, otherwise it pops in late
-        if (s.dev_mode || !crsf_params_is_loaded(MODULE_ID) || s.quick_id[2] >= 0) {
-            s.quick_row_kind[n] = QK_FAN; s.quick_row_slot[n++] = 2;
+    for (int i = 0; i < ndefs; i++) {
+        bool core = false;
+        switch (defs[i].kind) {
+        case QK_TELE:
+        case QK_SWCH:
+        case QK_RATE:
+        case QK_PWR:
+        case QK_DYN:
+            core = true;
+            break;
+        default:
+            break;
         }
-    } else {
-        // RF page: [BAND] RATE [ANT]
-        if (s.dev_mode || s.quick_id[0] >= 0) {
-            s.quick_row_kind[n] = QK_BAND; s.quick_row_slot[n++] = 0;
+        // optional rows drop out when the module does not expose them, but
+        // only once the parameter list is known, otherwise they pop in late
+        if (!core && !s.dev_mode && loaded && s.quick_id[i] < 0) {
+            continue;
         }
-        s.quick_row_kind[n] = QK_RATE; s.quick_row_slot[n++] = 1;
-        if (s.dev_mode || s.quick_id[2] >= 0) {
-            s.quick_row_kind[n] = QK_ANT; s.quick_row_slot[n++] = 2;
-        }
+        s.quick_row_kind[n] = defs[i].kind;
+        s.quick_row_slot[n] = (uint8_t)i;
+        n++;
     }
     s.quick_rows = (uint8_t)n;
     if (s.quick_sel >= (int8_t)s.quick_rows) {
@@ -1680,19 +1897,24 @@ static void quick_goto(int page)
     }
 }
 
-// page order: 2 (band/rate/antenna) -> 1 (power) -> 0 (tele/swch);
-// returns -1 when stepping past either end (back to the device page)
+// page order: 2 (band/rate/antenna) -> 1 (power) -> 0 (tele/swch) ->
+// 3 (VTX) -> 4 (WiFi) -> 5 (Backpack); pages the module does not offer are
+// skipped, -1 means stepping past either end (back to the device page)
 static int quick_page_step(int current, int dir)
 {
-    static const int order[3] = {2, 1, 0};
-    int pos = dir > 0 ? -1 : 3;
-    for (int i = 0; i < 3; i++) {
+    static const int order[6] = {2, 1, 0, 3, 4, 5};
+    int pos = dir > 0 ? -1 : 6;
+    for (int i = 0; i < 6; i++) {
         if (order[i] == current) {
             pos = i;
         }
     }
-    const int next = pos + dir;
-    return (next >= 0 && next < 3) ? order[next] : -1;
+    for (int i = pos + dir; i >= 0 && i < 6; i += dir) {
+        if (quick_page_available(order[i])) {
+            return order[i];
+        }
+    }
+    return -1;
 }
 
 // "Max Power" options arrive as bare milliwatts: 1000/2000 read as 1W/2W
@@ -1755,9 +1977,28 @@ static void quick_row_value(int row, char *out, size_t n)
     const int i = s.quick_row_slot[row];
     const uint8_t kind = s.quick_row_kind[row];
     crsf_param_field_t f;
-    if (i >= 3 || s.quick_id[i] < 0 ||
+    if (i >= 8 || s.quick_id[i] < 0 || !crsf_params_is_loaded(MODULE_ID) ||
         !crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f)) {
         snprintf(out, n, "--");
+        return;
+    }
+    if (field_type(&f) == PARAM_FIELD_UINT8) {
+        // Channel: show the pending number while editing
+        if (s.quick_edit && s.quick_sel == row) {
+            snprintf(out, n, "%u", (unsigned)s.quick_opt[i]);
+        } else {
+            param_value_text(&f, out, n);
+        }
+        return;
+    }
+    if (field_type(&f) == PARAM_FIELD_COMMAND) {
+        // WiFi / BLE run until cancelled: after starting, the row offers STOP
+        const bool stoppable = kind == QK_WIFION || kind == QK_BLE;
+        if (stoppable && (f.command_status == 1 || f.command_status == 2)) {
+            snprintf(out, n, "STOP");
+        } else {
+            snprintf(out, n, "RUN");
+        }
         return;
     }
     if (field_type(&f) == PARAM_FIELD_SELECT && s.quick_cnt[i] > 0) {
@@ -1766,7 +2007,12 @@ static void quick_row_value(int row, char *out, size_t n)
                             ? (int)s.quick_opt[i]
                             : (int)((uint32_t)f.value % s.quick_cnt[i]);
         char opt[44];
+        opt[0] = 0;
         select_option(f.values, idx, opt, sizeof(opt));
+        if (!opt[0]) {
+            snprintf(out, n, "--");
+            return;
+        }
         switch (kind) {
         case QK_RATE: {
             char *full = strstr(opt, " Full");
@@ -1780,6 +2026,9 @@ static void quick_row_value(int row, char *out, size_t n)
         case QK_SWCH:
             snprintf(out, n, "%s", strstr(opt, "Hybrid") ? "HYB" : opt);
             break;
+        case QK_LINK:
+            snprintf(out, n, "%s", strstr(opt, "MAV") ? "MAVL" : "NORM");
+            break;
         case QK_PWR:
             quick_power_text(opt, out, n);
             break;
@@ -1789,12 +2038,21 @@ static void quick_row_value(int row, char *out, size_t n)
         case QK_ANT:
             quick_ant_text(opt, out, n);
             break;
+        case QK_VTXB:
+            snprintf(out, n, "%s", strstr(opt, "Disabled") ? "OFF" : opt);
+            break;
+        case QK_VTXP:
+            snprintf(out, n, "%s", strcmp(opt, "-") == 0 ? "NONE" : opt);
+            break;
         default:
             snprintf(out, n, "%s", opt);
             break;
         }
     } else {
         param_value_text(&f, out, n);
+        if (kind == QK_BVER && out[0] == 0) {
+            snprintf(out, n, "NOT FOUND");
+        }
     }
 }
 
@@ -1805,12 +2063,281 @@ static void quick_text_bold(int x, int y, int max_x, const char *t, int scale, v
 }
 
 
+// Two-word labels ("DVR SRT", "HT ST") look too airy with the font's
+// fixed-width space; draw them with a half-width gap and measure them the
+// same way so the layout still matches the pixels.
+static int quick_word_gap(int scale)
+{
+    return scale == 1 ? 6 : 3 * scale;
+}
+
+static int quick_label_width(const char *t, int scale)
+{
+    const int gap = quick_word_gap(scale);
+    int w = 0;
+    bool first = true;
+    while (t && *t) {
+        const char *e = strchr(t, ' ');
+        size_t len = e ? (size_t)(e - t) : strlen(t);
+        char word[32];
+        if (len >= sizeof(word)) {
+            len = sizeof(word) - 1;
+        }
+        memcpy(word, t, len);
+        word[len] = 0;
+        if (!first) {
+            w += gap;
+        }
+        w += v2_display_text_width(word, scale);
+        first = false;
+        if (!e) {
+            break;
+        }
+        t = e + 1;
+    }
+    return w;
+}
+
+static void quick_draw_label(int x, int y, int max_x, const char *t, int scale,
+                             v2_color_t c)
+{
+    const int gap = quick_word_gap(scale);
+    bool first = true;
+    while (t && *t) {
+        const char *e = strchr(t, ' ');
+        size_t len = e ? (size_t)(e - t) : strlen(t);
+        char word[32];
+        if (len >= sizeof(word)) {
+            len = sizeof(word) - 1;
+        }
+        memcpy(word, t, len);
+        word[len] = 0;
+        if (!first) {
+            x += gap;
+        }
+        if (x >= max_x) {
+            break;
+        }
+        v2_display_text_clip(x, y, max_x, word, scale, c);
+        x += v2_display_text_width(word, scale);
+        first = false;
+        if (!e) {
+            break;
+        }
+        t = e + 1;
+    }
+}
+
+// True while the row's command reports executing (the module pushed an
+// lcsClick / lcsExecuting status). Only WiFi / BLE can be cancelled.
+static bool quick_row_running(int row)
+{
+    const uint8_t kind = s.quick_row_kind[row];
+    if (kind != QK_WIFION && kind != QK_BLE) {
+        return false;
+    }
+    const int i = s.quick_row_slot[row];
+    crsf_param_field_t f;
+    return s.quick_id[i] >= 0 &&
+           crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f) &&
+           (f.command_status == 1 || f.command_status == 2);
+}
+
+// The WiFi / BLE commands are long-running: while their status says
+// executing, the handset stays locked on a dedicated status page.
+static bool mode_cmd_running(int16_t id)
+{
+    crsf_param_field_t f;
+    return id >= 0 &&
+           crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)id, &f) &&
+           (f.command_status == 1 || f.command_status == 2);
+}
+
+static int16_t mode_cmd_id(bool wifi)
+{
+    return find_param_by_name_type(wifi ? "ENABLE WIFI" : "BLE JOYSTICK",
+                                   PARAM_FIELD_COMMAND);
+}
+
+static void enter_mode_page(bool wifi, uint8_t cmd_id)
+{
+    s.lock_cmd_id = (int8_t)cmd_id;
+    s.lock_armed = true;
+    s.lock_grace_until = now_ms() + 1500;
+    scene_slide(wifi ? SC_WIFI : SC_BLE, 1, 1);
+}
+
+// CENTER on the locked page cancels the mode: the module leaves WiFi / BLE
+// and reboots back to setup mode.
+static void stop_mode(void)
+{
+    int16_t id = s.lock_cmd_id;
+    if (id < 0) {
+        id = mode_cmd_id(s.scene == SC_WIFI);
+    }
+    if (id < 0) {
+        toast("NOT AVAILABLE");
+        return;
+    }
+    uint8_t cancel = 5;   // lcsCancel
+    if (crsf_driver_write_param(MODULE_ID, (uint8_t)id, &cancel, 1)) {
+        toast("STOPPED");
+        s.lock_armed = true;
+        // lcsCancel reboots the module ~400 ms later: hold the page across
+        // the drop-out and leave only when it is back in setup mode
+        s.lock_grace_until = now_ms() + 1200;
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
+// Crowded pages (VTX, WiFi, Backpack) scroll as a three-item carousel -
+// previous / selected / next - with the selected option to the right of its
+// label. The left rail has one tick per visible row, so the scale always
+// lines up with the three texts. At most three items are ever on screen.
+static void draw_quick_carousel(int rows)
+{
+    const int sel = s.quick_sel >= 0 && s.quick_sel < rows ? s.quick_sel : 0;
+    const int prev = (sel - 1 + rows) % rows;
+    const int next = (sel + 1) % rows;
+
+    const int x_text = 34;
+    const int y_prev = 14;
+    const int y_sel = 64;
+    const int y_next = 100;
+
+    const char *name = quick_label(sel);
+    char val[44];
+    quick_row_value(sel, val, sizeof(val));
+
+    // value to the right of the label; keep the selected name as large as
+    // possible, then the value, dropping each a step only when the pair
+    // would not fit across
+    static const int name_scales[3] = {4, 3, 2};
+    int nscale = 2;
+    int vscale = 2;
+    int nw = 0;
+    int vw = 0;
+    bool fits = false;
+    for (int i = 0; i < 3 && !fits; i++) {
+        nscale = name_scales[i];
+        nw = quick_label_width(name, nscale);
+        for (vscale = 3; vscale >= 2; vscale--) {
+            vw = v2_display_text_width(val, vscale);
+            if (x_text + nw + 10 + vw + 10 <= 236) {
+                fits = true;
+                break;
+            }
+        }
+    }
+    if (!fits) {
+        nscale = 2;
+        vscale = 2;
+        nw = v2_display_text_width(name, nscale);
+        vw = v2_display_text_width(val, vscale);
+    }
+    const int name_y = y_sel - (7 * nscale) / 2;
+    const int vx = x_text + nw + 10;
+    const int vy = y_sel - (7 * vscale) / 2;
+    const int vh = 7 * vscale + 10;
+
+    // counter sits exactly halfway between the row above and the label
+    const int y_cnt = (name_y + 21) / 2;
+
+    // rail: a tick centred on each grey option, the arrow on the selected one
+    v2_display_fill(16, y_prev + 6, 8, 2, V2_G2);
+    v2_display_fill(16, y_next + 6, 8, 2, V2_G1);
+    tri_left(16, y_sel, V2_RED);
+
+    quick_draw_label(x_text, y_prev, 232, quick_label(prev), 2, V2_G2);
+
+    char cnt[8];
+    char total[8];
+    snprintf(cnt, sizeof(cnt), "%02d", sel + 1);
+    snprintf(total, sizeof(total), "/%02d", rows);
+    v2_display_text(x_text, y_cnt, cnt, 1, V2_RED);
+    v2_display_text(x_text + v2_display_text_width(cnt, 1) + 2, y_cnt, total,
+                    1, V2_G1);
+
+    quick_draw_label(x_text, name_y, 234, name, nscale, V2_WHITE);
+
+    // value frame: outlined while browsing, inverted while editing or while
+    // the command is running (WiFi / BLE active, press again to stop)
+    const bool inverted = s.quick_edit || quick_row_running(sel);
+    quick_fill_round(vx - 5, vy - 5, vw + 10, vh, 5, V2_ORANGE);
+    if (!inverted) {
+        quick_fill_round(vx - 3, vy - 3, vw + 6, vh - 4, 4, V2_BG);
+    }
+    v2_display_text_clip(vx, vy, 238, val, vscale,
+                         inverted ? V2_BG : V2_WHITE);
+
+    quick_draw_label(x_text, y_next, 232, quick_label(next), 2, V2_G1);
+}
+
+static void draw_quick_solo(int row)
+{
+    // with the page down to its toggle, spell the title out in full
+    const char *name = quick_label(row);
+    if (s.quick_row_kind[row] == QK_VTXB) {
+        name = "VTX BAND";
+    } else if (s.quick_row_kind[row] == QK_BPEN) {
+        name = "BACKPACK";
+    }
+    char val[44];
+    quick_row_value(row, val, sizeof(val));
+
+    int nscale = 4;
+    int nw = quick_label_width(name, nscale);
+    if (nw > 210) {
+        nscale = 3;
+        nw = quick_label_width(name, nscale);
+    }
+    int vscale = 3;
+    int vw = v2_display_text_width(val, vscale);
+    if (vw > 210) {
+        vscale = 2;
+        vw = v2_display_text_width(val, vscale);
+    }
+
+    const int lh = 7 * nscale;
+    const int fh = 7 * vscale + 10;
+    const int y_label = (LCD_V_RES - (lh + 16 + fh)) / 2;
+    const int y_frame = y_label + lh + 16;
+    const int lx = (LCD_H_RES - nw) / 2;
+    const int fx = (LCD_H_RES - (vw + 10)) / 2;
+
+    // VTX / Backpack titles carry the orange accent in this view
+    const uint8_t solo_kind = s.quick_row_kind[row];
+    const v2_color_t title_color =
+        (solo_kind == QK_VTXB || solo_kind == QK_BPEN) ? V2_ORANGE : V2_WHITE;
+    quick_draw_label(lx, y_label, LCD_H_RES, name, nscale, title_color);
+
+    const bool inverted = s.quick_edit || quick_row_running(row);
+    quick_fill_round(fx, y_frame, vw + 10, fh, 5, V2_ORANGE);
+    if (!inverted) {
+        quick_fill_round(fx + 2, y_frame + 2, vw + 6, fh - 4, 4, V2_BG);
+    }
+    v2_display_text_clip(fx + 5, y_frame + 5, 238, val, vscale,
+                         inverted ? V2_BG : V2_WHITE);
+}
+
 static void draw_quick(void)
 {
     v2_display_clear(V2_BG);
 
     const int rows = s.quick_rows;
     if (rows <= 0) {
+        return;
+    }
+    // the stacked single-item view is only for the VTX / Backpack toggles;
+    // any other one-row page keeps the regular layout
+    if (rows == 1 && (s.quick_row_kind[0] == QK_VTXB ||
+                      s.quick_row_kind[0] == QK_BPEN)) {
+        draw_quick_solo(0);
+        return;
+    }
+    if (rows > 1 && (s.quick_page >= 3 || rows > 3)) {
+        draw_quick_carousel(rows);
         return;
     }
     const int slot_h = LCD_V_RES / rows;
@@ -1873,6 +2400,52 @@ static void draw_quick(void)
     }
 }
 
+// Command rows have no value: CENTER fires them straight away.
+static bool quick_kind_command(uint8_t kind)
+{
+    switch (kind) {
+    case QK_WIFION:
+    case QK_WIFIRX:
+    case QK_WIFIBP:
+    case QK_WIFIVRX:
+    case QK_BLE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void quick_run_command(int row)
+{
+    const int i = s.quick_row_slot[row];
+    if (s.quick_id[i] < 0) {
+        toast("NOT AVAILABLE");
+        return;
+    }
+    // CRSF commands are step machines: arg 0 (lcsIdle) does nothing, 4 is
+    // lcsConfirmed and executes at once. While WiFi / BLE reports executing
+    // (command_status), the same press sends lcsCancel: the module leaves
+    // WiFi/BLE and reboots back to normal operation.
+    const uint8_t kind = s.quick_row_kind[row];
+    const bool stoppable = kind == QK_WIFION || kind == QK_BLE;
+    uint8_t payload = 4;
+    crsf_param_field_t f;
+    if (stoppable &&
+        crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.quick_id[i], &f) &&
+        (f.command_status == 1 || f.command_status == 2)) {
+        payload = 5;   // lcsCancel
+    }
+    if (crsf_driver_write_param(MODULE_ID, (uint8_t)s.quick_id[i], &payload, 1)) {
+        if (payload == 4 && (kind == QK_WIFION || kind == QK_BLE)) {
+            // long-running modes get their own locked status page
+            enter_mode_page(kind == QK_WIFION, (uint8_t)s.quick_id[i]);
+        }
+        toast(payload == 5 ? "STOPPED" : "SENT");
+    } else {
+        toast("TX QUEUE FULL");
+    }
+}
+
 static void quick_save(void)
 {
     if (s.quick_sel < 0 || s.quick_sel >= (int8_t)s.quick_rows) {
@@ -1880,18 +2453,38 @@ static void quick_save(void)
         return;
     }
     const int i = s.quick_row_slot[s.quick_sel];
-    if (s.quick_id[i] < 0 || s.quick_cnt[i] == 0) {
+    crsf_param_field_t f;
+    const bool have = s.quick_id[i] >= 0 &&
+                      crsf_params_get_field_snapshot(MODULE_ID,
+                                                     (uint8_t)s.quick_id[i], &f);
+    const uint8_t type = have ? field_type(&f) : 0;
+    if (!have ||
+        (type != PARAM_FIELD_SELECT && type != PARAM_FIELD_UINT8) ||
+        (type == PARAM_FIELD_SELECT && s.quick_cnt[i] == 0)) {
         toast("NOT AVAILABLE");
         return;
     }
     const uint8_t payload = s.quick_opt[i];
     if (crsf_driver_write_param(MODULE_ID, (uint8_t)s.quick_id[i], &payload, 1)) {
         crsf_params_apply_write(MODULE_ID, (uint8_t)s.quick_id[i], &payload, 1);
-        toast("SAVED");
+        if (s.quick_page == 3) {
+            // VTX values only reach the VTX after the Send VTx command, so
+            // confirm a change and push it in one go
+            const int16_t send = find_param_by_name_type("SEND VTX",
+                                                         PARAM_FIELD_COMMAND);
+            if (send >= 0) {
+                uint8_t go = 4;   // lcsConfirmed
+                (void)crsf_driver_write_param(MODULE_ID, (uint8_t)send, &go, 1);
+            }
+            toast("SENT");
+        } else {
+            toast("SAVED");
+        }
         schedule_param_refresh();
-        if (s.quick_row_kind[s.quick_sel] == QK_BAND) {
-            // the module re-filters Packet Rate for the new band and drops to
-            // that band's lowest rate: reload promptly so page 0 shows it
+        if (s.quick_row_kind[s.quick_sel] == QK_BAND ||
+            s.quick_row_kind[s.quick_sel] == QK_LINK) {
+            // band re-filters Packet Rate; Link Mode is refused while an RX is
+            // connected: reload promptly so the UI shows the real value
             s.reload_due_ms = now_ms() + 300;
         }
     } else {
@@ -1942,7 +2535,9 @@ static void binding_bind(void)
         toast("NOT AVAILABLE");
         return;
     }
-    const uint8_t start = 0;
+    // lcsClick: the Bind command's handler executes on any value below
+    // lcsCancel, but 0 (lcsIdle) would be ignored
+    const uint8_t start = 1;
     if (crsf_driver_write_param(MODULE_ID, (uint8_t)id, &start, 1)) {
         // invert the BIND button while the module runs its binding sequence
         s.bind_flash_until = now_ms() + 5000;
@@ -2373,6 +2968,7 @@ static void draw_wifi(void)
 {
     v2_display_clear(V2_BG);
 
+    int qw = 74;   // fallback layout width if the encoder fails
     if (!s_qr_done) {
         s_qr_ok = qrcodegen_encodeText(
             "WIFI:T:WPA;S:ExpressLRS TX;P:expresslrs;;",
@@ -2380,34 +2976,62 @@ static void draw_wifi(void)
         s_qr_done = true;
     }
 
+    const int qx = 6;
+    const int qy = 16;
     if (s_qr_ok) {
         const int size = qrcodegen_getSize(s_qr_code);
-        const int total = size + 8;
-        int scale = 92 / total;
+        const int total = size + 4;   // 2-module quiet zone instead of 4
+        int scale = 116 / total;      // as large as the left column allows
         if (scale < 2) {
             scale = 2;
         }
-        const int qx = 6;
-        const int qy = 14;
-        v2_display_fill(qx, qy, total * scale, total * scale, V2_WHITE);
+        qw = total * scale;
+        v2_display_fill(qx, qy, qw, qw, V2_WHITE);
         for (int y = 0; y < size; y++) {
             for (int x = 0; x < size; x++) {
                 if (qrcodegen_getModule(s_qr_code, x, y)) {
-                    v2_display_fill(qx + (x + 4) * scale, qy + (y + 4) * scale,
+                    v2_display_fill(qx + (x + 2) * scale, qy + (y + 2) * scale,
                                     scale, scale, V2_BG);
                 }
             }
         }
     } else {
-        v2_display_text(10, 40, "QR FAILED", 2, V2_RED);
+        v2_display_text(qx + 4, 40, "QR FAILED", 2, V2_RED);
     }
 
-    v2_display_text(84, 18, "SSID", 1, V2_G3);
-    v2_display_text(84, 28, "ExpressLRS TX", 1, V2_WHITE);
-    v2_display_text(84, 48, "PASSWORD", 1, V2_G3);
-    v2_display_text(84, 58, "expresslrs", 1, V2_WHITE);
-    v2_display_text(84, 78, "THEN OPEN", 1, V2_G3);
-    v2_display_text(84, 88, "10.0.0.1", 1, V2_WHITE);
+    const int tx = qx + qw + 6;
+    v2_display_text(tx, 14, "SSID", 1, V2_G3);
+    v2_display_text(tx, 24, "ExpressLRS", 2, V2_WHITE);
+    v2_display_text(tx, 40, "TX", 2, V2_WHITE);
+    v2_display_text(tx, 64, "PASSWORD", 1, V2_G3);
+    v2_display_text(tx, 74, "expresslrs", 2, V2_WHITE);
+    v2_display_text(tx, 96, "THEN OPEN", 1, V2_G3);
+    v2_display_text(tx, 106, "10.0.0.1", 2, V2_WHITE);
+    v2_display_text_right(234, 127, "OK STOP", 1, V2_G2);
+    draw_toast();
+}
+
+// Locked while BLE joystick is running: status + centred stick indicator.
+static void draw_ble_status(void)
+{
+    v2_display_clear(V2_BG);
+
+    v2_display_text(12, 16, "GAMEPAD", 4, V2_WHITE);
+    v2_display_text(12, 60, "bluetooth joystick", 1, V2_G3);
+
+    const int bx = 182;
+    const int by = 10;
+    const int bs = 48;
+    quick_fill_round(bx, by, bs, bs, 8, V2_ORANGE);
+    quick_fill_round(bx + 2, by + 2, bs - 4, bs - 4, 6, V2_PANEL);
+    dotted_hline(bx + 6, by + bs / 2, bs - 12, 2, 3, V2_G3);
+    dotted_vline(bx + bs / 2, by + 6, bs - 12, 2, 3, V2_G3);
+    quick_fill_disc(bx + bs / 2, by + bs / 2, 4, V2_RED);
+
+    v2_display_fill(14, 86, 8, 8, V2_RED);
+    v2_display_text(28, 80, "LIVE", 3, V2_ORANGE);
+
+    v2_display_text_right(234, 127, "OK STOP", 1, V2_G2);
     draw_toast();
 }
 
@@ -2596,6 +3220,7 @@ static void draw_scene(void)
     case SC_STREDIT: draw_stredit(); break;
     case SC_BIND: draw_bind(); break;
     case SC_WIFI: draw_wifi(); break;
+    case SC_BLE: draw_ble_status(); break;
     case SC_MON_HOME: draw_mon_home(); break;
     case SC_MON_STATS: draw_mon_stats(); break;
     case SC_MON_CHANNELS: draw_mon_channels(); break;
@@ -2683,7 +3308,8 @@ static void open_editor(void)
 
 static void send_command(uint8_t field_id)
 {
-    const uint8_t status = 0;
+    // lcsConfirmed: execute instead of sending the idle step
+    const uint8_t status = 4;
     if (crsf_driver_write_param(MODULE_ID, field_id, &status, 1)) {
         toast("COMMAND SENT");
         schedule_param_refresh();
@@ -2755,7 +3381,7 @@ static void save_edit(void)
         break;
     }
     case PARAM_FIELD_COMMAND: {
-        payload[0] = 0;
+        payload[0] = 4;   // lcsConfirmed, not the no-op idle step
         len = 1;
         break;
     }
@@ -3079,10 +3705,25 @@ static void handle_key(const v2_key_event_t *ev)
             }
             if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
                 const int i = s.quick_row_slot[s.quick_sel];
-                if ((press || repeat) && s.quick_cnt[i] > 0) {
-                    const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
-                    s.quick_opt[i] = (uint8_t)((s.quick_opt[i] + d + s.quick_cnt[i]) %
-                                               s.quick_cnt[i]);
+                if ((press || repeat) && s.quick_id[i] >= 0) {
+                    crsf_param_field_t f;
+                    if (crsf_params_get_field_snapshot(
+                            MODULE_ID, (uint8_t)s.quick_id[i], &f)) {
+                        const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
+                        const uint8_t type = field_type(&f);
+                        if (type == PARAM_FIELD_SELECT && s.quick_cnt[i] > 0) {
+                            s.quick_opt[i] = (uint8_t)select_step(
+                                f.values, s.quick_opt[i], d, s.quick_cnt[i]);
+                        } else if (type == PARAM_FIELD_UINT8) {
+                            // wrap around, like the select rows do
+                            const int lo = f.min;
+                            const int hi = f.max;
+                            const int range = hi >= lo ? hi - lo + 1 : 1;
+                            const int v = lo + ((int)s.quick_opt[i] - lo + d +
+                                                range) % range;
+                            s.quick_opt[i] = (uint8_t)v;
+                        }
+                    }
                 }
             } else if (ev->key == V2_KEY_CENTER && press) {
                 quick_save();
@@ -3114,11 +3755,38 @@ static void handle_key(const v2_key_event_t *ev)
                 }
             }
         } else if (ev->key == V2_KEY_CENTER && press) {
-            // refresh counts/values, then edit the selected row; dev mode also
-            // enters rows whose parameter is missing (shows "--", save refuses)
+            // refresh counts/values, then act on the selected row
             quick_find_params();
-            if (s.quick_sel >= 0 && s.quick_sel < (int8_t)s.quick_rows &&
-                (s.dev_mode || s.quick_cnt[s.quick_row_slot[s.quick_sel]] > 0)) {
+            if (s.quick_sel < 0 || s.quick_sel >= (int8_t)s.quick_rows) {
+                return;
+            }
+            const uint8_t kind = s.quick_row_kind[s.quick_sel];
+            const int i = s.quick_row_slot[s.quick_sel];
+            if (quick_kind_command(kind)) {
+                quick_run_command(s.quick_sel);
+                return;
+            }
+            if (kind == QK_BVER) {
+                return;   // Version is information only
+            }
+            crsf_param_field_t f;
+            const bool have = s.quick_id[i] >= 0 &&
+                              crsf_params_get_field_snapshot(
+                                  MODULE_ID, (uint8_t)s.quick_id[i], &f);
+            if (!have) {
+                // dev mode also enters rows whose parameter is missing
+                // (shows "--", save refuses)
+                if (s.dev_mode) {
+                    s.quick_edit = true;
+                }
+                return;
+            }
+            const uint8_t type = field_type(&f);
+            if (type == PARAM_FIELD_SELECT && s.quick_cnt[i] > 0) {
+                s.quick_opt[i] = (uint8_t)((uint32_t)f.value % s.quick_cnt[i]);
+                s.quick_edit = true;
+            } else if (type == PARAM_FIELD_UINT8) {
+                s.quick_opt[i] = (uint8_t)f.value;
                 s.quick_edit = true;
             }
         }
@@ -3221,9 +3889,17 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
-    if (s.scene == SC_BIND || s.scene == SC_WIFI) {
+    if (s.scene == SC_BIND) {
         if (press && (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_CENTER)) {
             go_home();
+        }
+        return;
+    }
+
+    if (s.scene == SC_WIFI || s.scene == SC_BLE) {
+        // locked while the mode runs; only CENTER (stop) does anything
+        if (ev->key == V2_KEY_CENTER && press) {
+            stop_mode();
         }
         return;
     }
@@ -3479,6 +4155,42 @@ static void poll_crsf(uint32_t now)
         }
     }
 
+    // a settings page can turn out empty once the parameter list is known
+    // (e.g. no VTX folder); fall back to the first core page
+    if (s.scene == SC_QUICK && !s.quick_edit && s.quick_rows == 0) {
+        quick_goto(0);
+    }
+
+    // WiFi / BLE modes own the screen while running: lock to their status
+    // page, ignoring navigation, until the module reports idle again.
+    {
+        const bool loaded = crsf_params_is_loaded(MODULE_ID);
+        const int16_t wifi_id = mode_cmd_id(true);
+        const int16_t ble_id = mode_cmd_id(false);
+        const bool wifi_run = mode_cmd_running(wifi_id);
+        const bool ble_run = mode_cmd_running(ble_id);
+        if (s.scene == SC_WIFI || s.scene == SC_BLE) {
+            const bool is_wifi = s.scene == SC_WIFI;
+            const int16_t id = is_wifi ? wifi_id : ble_id;
+            const bool running = is_wifi ? wifi_run : ble_run;
+            if (running) {
+                s.lock_armed = true;
+                s.lock_cmd_id = (int8_t)id;
+            } else if (loaded && s.lock_armed &&
+                       time_due(now, s.lock_grace_until)) {
+                // module is back in setup mode: unlock and return to the
+                // WiFi settings page
+                s.lock_armed = false;
+                quick_goto(4);
+                slide_begin(1, -1);
+            }
+        } else if (wifi_run) {
+            enter_mode_page(true, (uint8_t)wifi_id);
+        } else if (ble_run) {
+            enter_mode_page(false, (uint8_t)ble_id);
+        }
+    }
+
     if (s.status.connected && s.status.device_info_ready && !s.load_requested &&
         !crsf_params_is_loaded(MODULE_ID)) {
         crsf_driver_trigger_param_load();
@@ -3601,6 +4313,7 @@ void v2_ui_start(void)
     s.dev_mode = V2_DEV_MODE;
     s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
     s.id_model_match = -1;
+    s.lock_cmd_id = -1;
     s.listen_baud = V2_LISTEN_BAUDRATE;
     s.monitor = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
     ESP_LOGI(TAG, "mode gpio IO%d level=%d -> %s", V2_MODE_GPIO,
