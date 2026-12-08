@@ -242,6 +242,75 @@ int v2_display_text_width(const char *text, int scale)
 	return n * adv - last;
 }
 
+// Wide-body variant: every glyph pixel is pw x ph screen pixels, so width and
+// height can be stretched independently of each other.
+int v2_display_text_width_stretch(const char *text, int pw)
+{
+	if (!text || pw <= 0) {
+		return 0;
+	}
+	const int n = (int)strlen(text);
+	if (n <= 0) {
+		return 0;
+	}
+	return n * CHAR_ADVANCE * pw - pw;
+}
+
+void v2_display_text_stretch(int x, int y, const char *text, int pw, int ph,
+                             v2_color_t color)
+{
+	if (!text || pw <= 0 || ph <= 0) {
+		return;
+	}
+	for (const char *p = text; *p != 0; p++) {
+		const uint8_t *g = glyph_for_char(*p);
+		for (int col = 0; col < CHAR_W; col++) {
+			const uint8_t bits = g[col];
+			for (int row = 0; row < CHAR_H; row++) {
+				if ((bits & (1U << row)) == 0) {
+					continue;
+				}
+				v2_display_fill(x + col * pw, y + row * ph, pw, ph, color);
+			}
+		}
+		x += CHAR_ADVANCE * pw;
+		if (x >= LCD_H_RES) {
+			break;
+		}
+	}
+}
+
+void v2_display_text_stretch_clip(int x, int y, int max_x, const char *text,
+                                  int pw, int ph, v2_color_t color)
+{
+	if (!text || pw <= 0 || ph <= 0) {
+		return;
+	}
+	char buf[48];
+	size_t n = strlen(text);
+	if (n >= sizeof(buf)) {
+		n = sizeof(buf) - 1;
+	}
+	memcpy(buf, text, n);
+	buf[n] = '\0';
+
+	int max_chars = (max_x - x) / (CHAR_ADVANCE * pw);
+	if (max_chars <= 0) {
+		return;
+	}
+	if ((int)strlen(buf) > max_chars) {
+		if (max_chars > 3) {
+			buf[max_chars - 3] = '.';
+			buf[max_chars - 2] = '.';
+			buf[max_chars - 1] = '.';
+			buf[max_chars] = '\0';
+		} else {
+			buf[max_chars] = '\0';
+		}
+	}
+	v2_display_text_stretch(x, y, buf, pw, ph, color);
+}
+
 void v2_display_text_center(int y, const char *text, int scale, v2_color_t color)
 {
 	const int w = v2_display_text_width(text, scale);

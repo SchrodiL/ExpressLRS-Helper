@@ -156,7 +156,6 @@ typedef struct {
     int8_t quick_val_dir;      // option switch animation direction
     uint32_t quick_val_ms;
     int8_t quick_row_dir;      // UP/DOWN row switch animation direction
-    bool dev_mode;             // show every settings row / page
 
     uint8_t bind_sel;          // 0 = set phrase, 1 = bind
     uint8_t phrase_len;
@@ -1527,7 +1526,9 @@ static void draw_device(void)
     } else {
         strcpy(buf, "--");
     }
-    box_text(150, 90, 26 + (42 - ms * 7) / 2, buf, ms, module_ok ? V2_ORANGE : V2_G3);
+    // centre the number between the MODEL label (ends at 14) and the PRESS
+    // block (starts at 96): rows 15..95, centre 55
+    box_text(150, 90, 34 + (42 - ms * 7) / 2, buf, ms, module_ok ? V2_ORANGE : V2_G3);
     box_text(150, 90, 96, "PRESS", 1, V2_BG);
     box_text(150, 90, 108, "TO", 1, V2_BG);
     box_text(150, 90, 120, "SELECT", 1, V2_BG);
@@ -1774,7 +1775,7 @@ static const char *quick_label(int row)
     case QK_WIFIBP: return "BPWIFI";
     case QK_WIFIVRX: return "VRXWIFI";
     case QK_BLE:  return "BLE";
-    case QK_BPEN: return "BKP";
+    case QK_BPEN: return "BKPAK";
     case QK_DVR:  return "DVR";
     case QK_DVRST: return "DVR SRT";
     case QK_DVRSP: return "DVR STP";
@@ -1821,7 +1822,7 @@ static int16_t quick_def_id(const quick_param_def_t *def)
 // parameters (VTX folder, WiFi folder, Backpack folder, BLE Joystick).
 static bool quick_page_available(int page)
 {
-    if (s.dev_mode || !crsf_params_is_loaded(MODULE_ID)) {
+    if (!crsf_params_is_loaded(MODULE_ID)) {
         return true;
     }
     int ndefs = 0;
@@ -1882,7 +1883,7 @@ static void quick_find_params(void)
         }
         // optional rows drop out when the module does not expose them, but
         // only once the parameter list is known, otherwise they pop in late
-        if (!core && !s.dev_mode && loaded && s.quick_id[i] < 0) {
+        if (!core && loaded && s.quick_id[i] < 0) {
             continue;
         }
         s.quick_row_kind[n] = defs[i].kind;
@@ -2145,6 +2146,38 @@ static void quick_draw_label(int x, int y, int max_x, const char *t, int scale,
     }
 }
 
+// Wide-body variant of the label helpers: each glyph pixel is pw x ph screen
+// pixels, so the grey rows can be stretched while staying the same height.
+static void quick_draw_label_wb(int x, int y, int max_x, const char *t, int pw,
+                                int ph, v2_color_t c)
+{
+    const int gap = 3 * pw;
+    bool first = true;
+    while (t && *t) {
+        const char *e = strchr(t, ' ');
+        size_t len = e ? (size_t)(e - t) : strlen(t);
+        char word[32];
+        if (len >= sizeof(word)) {
+            len = sizeof(word) - 1;
+        }
+        memcpy(word, t, len);
+        word[len] = 0;
+        if (!first) {
+            x += gap;
+        }
+        if (x >= max_x) {
+            break;
+        }
+        v2_display_text_stretch_clip(x, y, max_x, word, pw, ph, c);
+        x += v2_display_text_width_stretch(word, pw);
+        first = false;
+        if (!e) {
+            break;
+        }
+        t = e + 1;
+    }
+}
+
 // True while the row's command reports executing (the module pushed an
 // lcsClick / lcsExecuting status). Only WiFi / BLE can be cancelled.
 static bool quick_row_running(int row)
@@ -2219,9 +2252,9 @@ static void draw_quick_carousel(int rows)
     const int next = rows > 1 ? (sel + 1) % rows : -1;
 
     const int x_text = 34;
-    const int y_prev = 14;
-    const int y_sel = 64;
-    const int y_next = 100;
+    const int y_prev = 11;
+    const int y_sel = 67;   // panel centre, so the middle block sits dead centre
+    const int y_next = 110;
 
     const char *name = quick_label(sel);
     char val[44];
@@ -2273,9 +2306,10 @@ static void draw_quick_carousel(int rows)
     // rail: a tick centred on each grey option, the arrow on the selected one
     tri_left(16, y_sel + rdy, V2_RED);
     if (rows > 1) {
-        v2_display_fill(16, y_prev + 6 + rdy, 8, 2, V2_G2);
-        v2_display_fill(16, y_next + 6 + rdy, 8, 2, V2_G1);
-        quick_draw_label(x_text, y_prev + rdy, 232, quick_label(prev), 2, V2_G2);
+        v2_display_fill(16, y_prev + 6 + rdy, 8, 2, V2_G4);
+        v2_display_fill(16, y_next + 6 + rdy, 8, 2, V2_G4);
+        quick_draw_label_wb(x_text, y_prev + rdy, 232, quick_label(prev), 4, 2,
+                            V2_G4);
     }
 
     // the counter stays, even on a page with a single row (01/01)
@@ -2285,7 +2319,20 @@ static void draw_quick_carousel(int rows)
     snprintf(total, sizeof(total), "/%02u", (unsigned)rows);
     v2_display_text(x_text, y_cnt + rdy, cnt, 1, V2_RED);
     v2_display_text(x_text + v2_display_text_width(cnt, 1) + 2, y_cnt + rdy, total,
-                    1, V2_G1);
+                    1, V2_G4);
+
+    // mirrored hatch block: the 01/0x line flipped across the selected row,
+    // a rectangle of diagonal orange lines
+    const int hatch_w = v2_display_text_width(cnt, 1) + 2 +
+                        v2_display_text_width(total, 1);
+    const int hatch_y = 2 * y_sel - (y_cnt + 6);
+    for (int yy = 0; yy < 7; yy++) {
+        for (int xx = 0; xx < hatch_w; xx++) {
+            if (((xx + yy) % 5) < 2) {
+                v2_display_fill(x_text + xx, hatch_y + yy, 1, 1, V2_ORANGE);
+            }
+        }
+    }
 
     quick_draw_label(x_text, name_y + rdy, 234, name, nscale, V2_WHITE);
 
@@ -2307,73 +2354,49 @@ static void draw_quick_carousel(int rows)
                          inverted ? V2_BG : V2_WHITE);
 
     if (rows > 1) {
-        quick_draw_label(x_text, y_next + rdy, 232, quick_label(next), 2, V2_G1);
+        quick_draw_label_wb(x_text, y_next + rdy, 232, quick_label(next), 4, 2,
+                            V2_G4);
     }
-}
-
-static void draw_quick_solo(int row)
-{
-    // with the page down to its toggle, spell the title out in full
-    const char *name = quick_label(row);
-    if (s.quick_row_kind[row] == QK_VTXB) {
-        name = "VTX BAND";
-    } else if (s.quick_row_kind[row] == QK_BPEN) {
-        name = "BACKPACK";
-    }
-    char val[44];
-    quick_row_value(row, val, sizeof(val));
-
-    int nscale = 4;
-    int nw = quick_label_width(name, nscale);
-    if (nw > 210) {
-        nscale = 3;
-        nw = quick_label_width(name, nscale);
-    }
-    int vscale = 3;
-    int vw = v2_display_text_width(val, vscale);
-    if (vw > 210) {
-        vscale = 2;
-        vw = v2_display_text_width(val, vscale);
-    }
-
-    const int lh = 7 * nscale;
-    const int fh = 7 * vscale + 10;
-    const int y_label = (LCD_V_RES - (lh + 16 + fh)) / 2;
-    const int y_frame = y_label + lh + 16;
-    const int lx = (LCD_H_RES - nw) / 2;
-    const int fx = (LCD_H_RES - (vw + 10)) / 2;
-
-    // VTX / Backpack titles carry the orange accent in this view
-    const uint8_t solo_kind = s.quick_row_kind[row];
-    const v2_color_t title_color =
-        (solo_kind == QK_VTXB || solo_kind == QK_BPEN) ? V2_ORANGE : V2_WHITE;
-    quick_draw_label(lx, y_label, LCD_H_RES, name, nscale, title_color);
-
-    const bool inverted = s.quick_edit || quick_row_running(row);
-    quick_fill_round(fx, y_frame, vw + 10, fh, 5, V2_ORANGE);
-    if (!inverted) {
-        quick_fill_round(fx + 2, y_frame + 2, vw + 6, fh - 4, 4, V2_BG);
-    }
-    v2_display_text_clip(fx + 5, y_frame + 5, 238, val, vscale,
-                         inverted ? V2_BG : V2_WHITE);
 }
 
 static void draw_quick(void)
 {
     v2_display_clear(V2_BG);
+    // orange rule down the left edge: 6 px in, 4 px clear top and bottom,
+    // 1 px wide
+    v2_display_fill(6, 4, 1, LCD_V_RES - 8, V2_ORANGE);
 
     const int rows = s.quick_rows;
     if (rows <= 0) {
         return;
     }
-    // the stacked single-item view is only for the VTX / Backpack toggles;
-    // every other page uses the carousel layout, including single-row pages
-    if (rows == 1 && (s.quick_row_kind[0] == QK_VTXB ||
-                      s.quick_row_kind[0] == QK_BPEN)) {
-        draw_quick_solo(0);
-        return;
-    }
+    // every page uses the carousel layout, single-row pages included
+    // (01/01 counter, no neighbours) - VTX and Backpack are no exception
     draw_quick_carousel(rows);
+
+    // section tag: orange, top-right corner, drawn last so the sliding rows
+    // pass underneath it; pages 1 and 0 tag themselves power and link
+    const char *tag = "RF MODE";
+    if (s.quick_page == 1) {
+        tag = "RF POWER";
+    } else if (s.quick_page == 0) {
+        tag = "RF LINK";
+    } else if (s.quick_page == 3) {
+        tag = "VTX";
+    } else if (s.quick_page == 4) {
+        tag = "WIFI/BLE";
+    } else if (s.quick_page == 5) {
+        tag = "BACKPACK";
+    }
+    // wide-body: 2 x 1 px glyph cells, the 01/05 counter proportions; a
+    // second pass one row down thickens the strokes to 2 x 2 px
+    const int tag_x = 236 - v2_display_text_width_stretch(tag, 2);
+    v2_display_text_stretch(tag_x, 0, tag, 2, 1, V2_ORANGE);
+    v2_display_text_stretch(tag_x, 1, tag, 2, 1, V2_ORANGE);
+    // page tag, bottom-right corner in grey
+    const int page_x = 236 - v2_display_text_width_stretch("<PAGE>", 2);
+    v2_display_text_stretch(page_x, 127, "<PAGE>", 2, 1, V2_G4);
+    v2_display_text_stretch(page_x, 128, "<PAGE>", 2, 1, V2_G4);
 }
 
 
@@ -4585,11 +4608,6 @@ static void handle_key(const v2_key_event_t *ev)
                               crsf_params_get_field_snapshot(
                                   MODULE_ID, (uint8_t)s.quick_id[i], &f);
             if (!have) {
-                // dev mode also enters rows whose parameter is missing
-                // (shows "--", save refuses)
-                if (s.dev_mode) {
-                    s.quick_edit = true;
-                }
                 return;
             }
             const uint8_t type = field_type(&f);
@@ -4734,11 +4752,7 @@ static void handle_key(const v2_key_event_t *ev)
             profiles_refresh_meta();
             scene_slide(SC_PROFILE_SLOT, 1, 1);
         } else if (ev->key == V2_KEY_DOWN) {
-            if (longp) {
-                // dev mode moved here: the device page UP now opens profiles
-                s.dev_mode = !s.dev_mode;
-                toast(s.dev_mode ? "DEV ON" : "DEV OFF");
-            } else if (press) {
+            if (press) {
                 scene_slide(SC_DEVICE, 0, 1);
             }
         }
@@ -5214,7 +5228,6 @@ void v2_ui_start(void)
     ESP_ERROR_CHECK(gpio_config(&mode_cfg));
 
     memset(&s, 0, sizeof(s));
-    s.dev_mode = V2_DEV_MODE;
     s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
     s.id_model_match = -1;
     s.lock_cmd_id = -1;

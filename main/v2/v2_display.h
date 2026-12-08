@@ -15,6 +15,7 @@ typedef uint16_t v2_color_t;
 #define V2_G1      V2_C565(26, 26, 32)
 #define V2_G2      V2_C565(60, 60, 70)
 #define V2_G3      V2_C565(128, 128, 140)
+#define V2_G4      V2_C565(76, 76, 88)
 #define V2_WHITE   V2_C565(238, 238, 242)
 #define V2_ORANGE  V2_C565(255, 96, 28)
 #define V2_RED     V2_C565(255, 36, 48)
@@ -40,5 +41,10 @@ void v2_display_text(int x, int y, const char *text, int scale, v2_color_t color
 void v2_display_text_center(int y, const char *text, int scale, v2_color_t color);
 void v2_display_text_right(int x_right, int y, const char *text, int scale, v2_color_t color);
 int v2_display_text_width(const char *text, int scale);
+int v2_display_text_width_stretch(const char *text, int pw);
+void v2_display_text_stretch(int x, int y, const char *text, int pw, int ph,
+                             v2_color_t color);
+void v2_display_text_stretch_clip(int x, int y, int max_x, const char *text,
+                                  int pw, int ph, v2_color_t color);
 void v2_display_text_clip(int x, int y, int max_x, const char *text, int scale,
                           v2_color_t color);

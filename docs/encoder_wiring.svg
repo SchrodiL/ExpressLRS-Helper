@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="940" viewBox="0 0 1200 940">
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei","Noto Sans CJK SC","PingFang SC",sans-serif; }
+      .lbl { font-size: 14px; fill: #33475b; }
+      .small { font-size: 11.5px; fill: #5b6b7b; }
+      .sig { stroke: #2471a3; stroke-width: 2; fill: none; stroke-linecap: round; }
+      .rail3v3 { stroke: #c0392b; stroke-width: 2.5; fill: none; stroke-linecap: round; }
+      .railgnd { stroke: #2c3e50; stroke-width: 2.5; fill: none; stroke-linecap: round; }
+      .box { fill: #f7f9fc; stroke: #34495e; stroke-width: 1.6; }
+      .box2 { fill: #eef3f8; stroke: #34495e; stroke-width: 1.6; }
+      .res { fill: #ffffff; stroke: #333333; stroke-width: 1.8; }
+      .dot { fill: #2471a3; }
+      .note { fill: #fbfcfd; stroke: #e1e6ea; stroke-width: 1.2; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="940" fill="#ffffff"/>
+  <text x="40" y="54" font-size="26" font-weight="bold" fill="#1f2d3d">ESP32-C3 + SIQ-02FVS3 拨轮接线</text>
+
+  <!-- 3V3 stub for the existing key pull-up -->
+  <line class="rail3v3" x1="640" y1="110" x2="780" y2="110"/>
+  <text x="632" y="116" font-size="17" font-weight="bold" fill="#c0392b" text-anchor="end">3V3</text>
+  <line class="railgnd" x1="140" y1="690" x2="1120" y2="690"/>
+  <text x="132" y="696" font-size="17" font-weight="bold" fill="#2c3e50" text-anchor="end">GND</text>
+
+  <!-- encoder -->
+  <rect class="box" x="140" y="190" width="190" height="370" rx="10"/>
+  <text x="235" y="222" font-size="16" font-weight="bold" fill="#1f2d3d" text-anchor="middle">SIQ-02FVS3</text>
+  <circle cx="200" cy="286" r="26" fill="#ffffff" stroke="#34495e" stroke-width="1.6"/>
+  <line x1="200" y1="286" x2="218" y2="272" stroke="#34495e" stroke-width="1.6"/>
+  <text class="small" x="272" y="291" text-anchor="middle">A/B 正交相</text>
+  <circle cx="192" cy="470" r="3" fill="#34495e"/>
+  <circle cx="222" cy="470" r="3" fill="#34495e"/>
+  <line x1="192" y1="470" x2="216" y2="456" stroke="#34495e" stroke-width="1.6"/>
+  <text class="small" x="252" y="475">按压 S–C</text>
+
+  <!-- pin labels -->
+  <text x="344" y="252" font-size="14" font-weight="bold" fill="#2471a3">A</text>
+  <text x="344" y="312" font-size="14" font-weight="bold" fill="#2471a3">B</text>
+  <text x="344" y="422" font-size="14" font-weight="bold" fill="#2471a3">C</text>
+  <text x="344" y="492" font-size="14" font-weight="bold" fill="#2471a3">S</text>
+
+  <!-- A line, direct (the 100R sits on the common C return) -->
+  <path class="sig" d="M330 260 H850"/>
+
+  <!-- B line, direct -->
+  <path class="sig" d="M330 320 H850"/>
+
+  <!-- C to GND, hop over S -->
+  <path class="sig" d="M330 430 H370 V492"/>
+  <path class="sig" d="M370 492 A8 8 0 0 1 370 508"/>
+  <path class="sig" d="M370 508 V590"/>
+  <rect class="res" x="362" y="590" width="16" height="60"/>
+  <text x="386" y="626" font-size="12" fill="#333333">100Ω</text>
+  <path class="sig" d="M370 650 V690"/>
+  <circle class="dot" cx="370" cy="690" r="4"/>
+
+  <!-- S to ADC node -->
+  <path class="sig" d="M330 500 H700"/>
+  <path class="sig" d="M700 500 H850"/>
+  <circle class="dot" cx="700" cy="500" r="4.5"/>
+
+  <!-- R3 pull-up on ADC node (existing), hops over A and B -->
+  <path class="rail3v3" d="M700 110 V130"/>
+  <rect class="res" x="692" y="130" width="16" height="70"/>
+  <path class="rail3v3" d="M700 200 V252"/>
+  <path class="rail3v3" d="M700 252 A8 8 0 0 1 700 268"/>
+  <path class="rail3v3" d="M700 268 V312"/>
+  <path class="rail3v3" d="M700 312 A8 8 0 0 1 700 328"/>
+  <path class="rail3v3" d="M700 328 V500"/>
+  <circle class="dot" cx="700" cy="110" r="4"/>
+  <text x="716" y="172" font-size="12" fill="#333333">R3 10k（现有）</text>
+
+  <!-- 5-way key ladder -->
+  <path class="sig" d="M700 500 V600"/>
+  <rect x="610" y="600" width="180" height="70" rx="8" fill="#ffffff" stroke="#95a5a6" stroke-width="1.4" stroke-dasharray="5 4"/>
+  <text class="small" x="700" y="628" text-anchor="middle">五向键电阻网络</text>
+  <text class="small" x="700" y="648" text-anchor="middle">1k / 2.2k / 4.7k / 10k / 20k</text>
+  <path class="sig" d="M700 670 V690"/>
+  <circle class="dot" cx="700" cy="690" r="4"/>
+
+  <!-- MCU -->
+  <rect class="box2" x="850" y="190" width="250" height="450" rx="10"/>
+  <text x="975" y="222" font-size="16" font-weight="bold" fill="#1f2d3d" text-anchor="middle">ESP32-C3</text>
+  <text x="862" y="252" font-size="13" font-weight="bold" fill="#33475b">GPIO21 · UART0 TX</text>
+  <text x="862" y="312" font-size="13" font-weight="bold" fill="#33475b">GPIO20 · UART0 RX</text>
+  <text x="862" y="492" font-size="13" font-weight="bold" fill="#33475b">IO2 · ADC1_CH2</text>
+  <text x="975" y="596" font-size="11" fill="#5b6b7b" text-anchor="middle">A/B 使用内部上拉（约 45k）</text>
+
+  <!-- notes -->
+  <rect class="note" x="140" y="716" width="980" height="184" rx="8"/>
+  <text x="160" y="744" font-size="15" font-weight="bold" fill="#1f2d3d">接线要点</text>
+  <text x="160" y="772" font-size="12.5" fill="#4a5a6a">① GPIO20/21 原为 UART0 控制台：先把控制台改到 USB-JTAG，应用启动后配置为输入并开启内部上拉。</text>
+  <text x="160" y="796" font-size="12.5" fill="#4a5a6a">② 启动阶段只有 TX0（GPIO21）被驱动为高；100Ω 串在 C→GND 公共路径上，A/B 两路的对地电流都被限制。</text>
+  <text x="160" y="820" font-size="12.5" fill="#4a5a6a">③ A/B 对调只影响旋转方向，软件里交换即可。</text>
+  <text x="160" y="844" font-size="12.5" fill="#4a5a6a">④ S 直连 IO2 的 ADC 节点：按下读数 ≈0，在 v2_key.c 的 s_cal 里加一条 {0, 按键}。</text>
+  <text x="160" y="868" font-size="12.5" fill="#4a5a6a">⑤ C 是编码器与按压开关的公共端，必须接 GND；S 与五向键共用节点，同时按下读 0。</text>
+  <text x="160" y="892" font-size="12.5" fill="#4a5a6a">⑥ 面板连线较长或干扰大时，再给 A/B 各补 10k 外部上拉 + 10nF 到地（内部上拉约 45k，短线足够）。</text>
+</svg>
