@@ -130,11 +130,10 @@ typedef struct {
     uint8_t rf_ant;
     uint8_t model_sel;
     uint8_t model_row;         // 0 = model id, 1 = model match
-    int8_t model_row_from;     // side bars slide between the two rows
+    int8_t model_row_from;     // previous row, animates the carousel
     uint32_t model_row_ms;
+    uint32_t model_val_ms;     // last value change, forces full redraws
     bool model_edit;           // row was clicked and can be changed
-    uint8_t model_sel_orig;
-    uint8_t mm_orig;
     int16_t id_model_match;    // "Model Match" select parameter
     uint8_t mm_opt;            // 0 = off, 1 = on
     bool rx_connected;
@@ -156,6 +155,12 @@ typedef struct {
     int8_t quick_val_dir;      // option switch animation direction
     uint32_t quick_val_ms;
     int8_t quick_row_dir;      // UP/DOWN row switch animation direction
+    int16_t hatch_x;           // hatch rect, for the edit-flow strip flush
+    int16_t hatch_y;
+    int16_t hatch_w;
+    bool hatch_flush_on;       // panel is being updated strip-wise
+    bool ant_flush_on;         // antenna icon is being updated strip-wise
+    uint32_t last_full_ms;     // last full-frame flush
 
     uint8_t bind_sel;          // 0 = set phrase, 1 = bind
     uint8_t phrase_len;
@@ -177,9 +182,22 @@ typedef struct {
     int8_t lock_cmd_id;        // command parameter behind that page
     uint32_t lock_grace_until; // ignore "idle" until the start response lands
 
+    uint32_t pad_rng;          // gamepad stick wander, LCG state
+    int8_t pad_x0;             // glide start, offset from the cross centre
+    int8_t pad_y0;
+    int8_t pad_x1;             // glide target
+    int8_t pad_y1;
+    uint32_t pad_t0;           // glide start time
+    uint16_t pad_dur;          // glide duration, ms
+    uint32_t pad_next_ms;      // next wander target no earlier than this
+    uint32_t pad_last_ms;      // last strip push of the gamepad icon
+    int32_t live_phase;        // LAST hatch phase painted on the LIVE banner
+    bool pad_flush_on;         // gamepad icon is being updated strip-wise
+
     bool slide_active;         // page transition in progress
     int8_t slide_axis;         // kept for the call sites, dissolve is uniform
     int8_t slide_dir;
+    bool slide_ripple;         // radial reveal instead of an edge peel
     int slide_reveal;          // last dissolve stage painted (-1 = none)
     uint32_t slide_start_ms;
     uint32_t dissolve_seed;    // per-transition pattern seed
@@ -218,6 +236,7 @@ static void slide_begin(int axis, int dir)
 {
     s.slide_axis = (int8_t)axis;
     s.slide_dir = (int8_t)dir;
+    s.slide_ripple = false;
     s.slide_reveal = -1;
     s.dissolve_seed = now_ms() * 2654435761u + 0x1234567u;
     s.slide_active = true;
@@ -230,6 +249,35 @@ static void slide_begin(int axis, int dir)
 #define DISS_TILE 4
 #define DISS_COLS ((LCD_H_RES + DISS_TILE - 1) / DISS_TILE)
 #define DISS_ROWS ((LCD_V_RES + DISS_TILE - 1) / DISS_TILE)
+
+// The model page ripples out from the centre of the device page's white
+// model box (x 150..239, full height) on entry, and contracts back into it
+// on exit, instead of peeling in from an edge. The per-tile stage is fixed,
+// so it is baked once when the transition starts - a sqrtf per tile per
+// frame would be far too slow on the C3.
+#define RIPPLE_CX 195
+#define RIPPLE_CY 67
+#define RIPPLE_MAX 205   // farthest tile centre from that point, in px
+
+static uint8_t s_rip_stage[DISS_ROWS][DISS_COLS];
+
+static void ripple_table_build(void)
+{
+    for (int ty = 0; ty < DISS_ROWS; ty++) {
+        for (int tx = 0; tx < DISS_COLS; tx++) {
+            const int cx = tx * DISS_TILE + DISS_TILE / 2;
+            const int cy = ty * DISS_TILE + DISS_TILE / 2;
+            const int dx = cx - RIPPLE_CX;
+            const int dy = cy - RIPPLE_CY;
+            const int dist = (int)(sqrtf((float)(dx * dx + dy * dy)) + 0.5f);
+            int stage = dist * V2_UI_DISSOLVE_STEPS / RIPPLE_MAX;
+            if (stage >= V2_UI_DISSOLVE_STEPS) {
+                stage = V2_UI_DISSOLVE_STEPS - 1;
+            }
+            s_rip_stage[ty][tx] = (uint8_t)stage;
+        }
+    }
+}
 
 static uint32_t diss_hash(int tx, int ty)
 {
@@ -245,6 +293,23 @@ static int diss_stage(int tx, int ty)
 {
     int pos;
     int span;
+    if (s.slide_ripple) {
+        // ripple: stage follows the distance from the model box centre -
+        // rings expand outwards on the way in, and contract inwards on the
+        // way out (the farthest tiles go first)
+        int stage = s_rip_stage[ty][tx];
+        if (s.slide_dir < 0) {
+            stage = V2_UI_DISSOLVE_STEPS - 1 - stage;
+        }
+        stage += (int)(diss_hash(tx, ty) % 3) - 1;   // ragged +/-1 stage
+        if (stage < 0) {
+            stage = 0;
+        }
+        if (stage >= V2_UI_DISSOLVE_STEPS) {
+            stage = V2_UI_DISSOLVE_STEPS - 1;
+        }
+        return stage;
+    }
     if (s.slide_axis == 1) {
         // dir +1 = page peels in from the right, -1 from the left
         pos = (s.slide_dir > 0) ? (DISS_COLS - 1 - tx) : tx;
@@ -301,6 +366,16 @@ static void scene_slide(scene_t target, int axis, int dir)
     s.scene = target;
     s.scene_ms = now_ms();
     slide_begin(axis, dir);
+}
+
+// The model settings page ripples in from the centre of the device page's
+// white model box and contracts back into it on the way out; the frontier
+// keeps the usual orange peel either way.
+static void scene_ripple(scene_t target, int dir)
+{
+    scene_slide(target, 0, dir);
+    s.slide_ripple = true;
+    ripple_table_build();
 }
 
 static void schedule_param_refresh(void)
@@ -1241,6 +1316,8 @@ static void refresh_rf_info(void)
 // ---- antenna icons (pixel art, all strokes >= 2 px) ----
 #define ICON_W 32
 #define ICON_H 32
+#define ANT_ICON_X 100
+#define ANT_ICON_Y 72
 
 static void icon_set(uint8_t g[ICON_H][ICON_W], int x, int y, uint8_t v)
 {
@@ -1269,20 +1346,22 @@ static void icon_ball(uint8_t g[ICON_H][ICON_W], int cx, int cy, uint8_t v)
     }
 }
 
-static void icon_arcs(uint8_t g[ICON_H][ICON_W], int cx, int cy, int a0, int a1, uint8_t v)
+static void icon_arcs(uint8_t g[ICON_H][ICON_W], int cx, int cy, int a0, int a1,
+                      uint8_t v, int hi)
 {
     static const int radii[3] = {5, 9, 13};
     for (int i = 0; i < 3; i++) {
+        const uint8_t c = (i == hi) ? 2 : v;
         for (int a = a0; a <= a1; a += 5) {
             const float rad = (float)a * 3.14159265f / 180.0f;
             const int x = (int)roundf((float)cx + (float)radii[i] * cosf(rad));
             const int y = (int)roundf((float)cy - (float)radii[i] * sinf(rad));
-            icon_block(g, x, y, v);
+            icon_block(g, x, y, c);
         }
     }
 }
 
-static void icon_single(uint8_t g[ICON_H][ICON_W])
+static void icon_single(uint8_t g[ICON_H][ICON_W], int hi)
 {
     memset(g, 0, ICON_H * ICON_W);
     for (int x = 4; x < 12; x++) {
@@ -1294,12 +1373,12 @@ static void icon_single(uint8_t g[ICON_H][ICON_W])
         icon_set(g, 8, y, 1);
     }
     icon_ball(g, 8, 14, 1);
-    icon_arcs(g, 8, 14, 20, 80, 1);
+    icon_arcs(g, 8, 14, 20, 80, 1, hi);
 }
 
-static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode)
+static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode, int hi)
 {
-    icon_single(g);
+    icon_single(g, hi);
     if (mode == 0) {
         return;
     }
@@ -1307,7 +1386,7 @@ static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode)
     if (mode == 1) {
         // antenna diversity: mirrored ball + left-hand signal
         icon_ball(g, 7, 14, 1);
-        icon_arcs(g, 6, 14, 100, 160, 1);
+        icon_arcs(g, 6, 14, 100, 160, 1, hi);
         return;
     }
 
@@ -1317,7 +1396,7 @@ static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode)
     for (int y = 0; y < ICON_H; y++) {
         for (int x = 0; x < ICON_W; x++) {
             if (m[y][x]) {
-                icon_set(g, 11 - x, y, 1);
+                icon_set(g, 11 - x, y, m[y][x]);
             }
         }
     }
@@ -1358,10 +1437,12 @@ static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode)
     }
 }
 
-static void draw_antenna_icon(int ox, int oy, uint8_t mode)
+static void draw_antenna_icon(int ox, int oy, uint8_t mode, int hi)
 {
     static uint8_t g[ICON_H][ICON_W];
-    icon_build(g, mode);
+    icon_build(g, mode, hi);
+    // the icon is redrawn on its own while it animates, so clear the rect
+    v2_display_fill(ox, oy, ICON_W, ICON_H, V2_BG);
     for (int y = 0; y < ICON_H; y++) {
         for (int x = 0; x < ICON_W; x++) {
             if (g[y][x]) {
@@ -1503,7 +1584,8 @@ static void draw_device(void)
     v2_display_text(6, label_y + 13, s.rf_band, 3, V2_WHITE);   // centred on the icon
     v2_display_text(100, label_y, "ANT", 1, V2_G3);
     if (module_ok) {
-        draw_antenna_icon(100, 72, s.rf_ant);
+        draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
+                          (int)((now_ms() / V2_UI_ANT_STEP_MS) % 3));
     } else {
         v2_display_fill(100, 86, 32, 2, V2_WHITE);   // "--" placeholder
     }
@@ -1594,78 +1676,6 @@ static void model_write_match(uint8_t v)
     } else {
         toast("TX QUEUE FULL");
     }
-}
-
-static void draw_model(void)
-{
-    v2_display_clear(V2_BG);
-    v2_display_fill(5, 6, 7, 7, V2_ORANGE);
-    v2_display_text(16, 2, "MODEL ID", 2, V2_WHITE);
-    v2_display_text_right(236, 2, "0-63", 2, V2_G3);
-    v2_display_hline(0, 19, LCD_H_RES, V2_G1);
-
-    const bool id_row = s.model_row == 0;
-    const bool id_edit = id_row && s.model_edit;
-
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%02u", (unsigned)s.model_sel);
-    const int num_scale = 6;
-    const int nw = v2_display_text_width(buf, num_scale);
-    const int fx = (LCD_H_RES - (nw + 16)) / 2;
-    const int fy = 29;
-    const int fh = 7 * num_scale + 12;
-    if (id_row) {
-        // rounded selection frame; filled while being edited
-        quick_fill_round(fx, fy, nw + 16, fh, 6, V2_ORANGE);
-        if (!id_edit) {
-            quick_fill_round(fx + 2, fy + 2, nw + 12, fh - 4, 5, V2_BG);
-        }
-    }
-    v2_display_text(fx + 8, fy + 6, buf, num_scale, id_edit ? V2_BG : V2_WHITE);
-
-    // side bars slide to the selected row in 100 ms
-    const int id_center = fy + fh / 2;
-    const int mm_center = 105;   // vertical centre of the value text
-    int bar_y = ((s.model_row == 0) ? id_center : mm_center) - 2;
-    const uint32_t row_el = now_ms() - s.model_row_ms;
-    if (s.model_row_ms != 0 && (int32_t)(row_el - V2_UI_SEL_MS) < 0) {
-        const int from = ((s.model_row_from == 0) ? id_center : mm_center) - 2;
-        bar_y = from + (bar_y - from) * (int)row_el / V2_UI_SEL_MS;
-    }
-    v2_display_fill(2, bar_y, 12, 4, V2_ORANGE);
-    v2_display_fill(LCD_H_RES - 12, bar_y, 12, 4, V2_ORANGE);
-
-    // model match switch
-    const bool mm_row = s.model_row == 1;
-    const bool mm_edit = mm_row && s.model_edit;
-    const char *lab = "MATCH";
-    const char *val = s.mm_opt ? "ON" : "OFF";
-    const int ls = 2;
-    const int vs = 2;
-    const int lw = v2_display_text_width(lab, ls);
-    const int vw = v2_display_text_width(val, vs);
-    const int bw = vw + 12;
-    const int x0 = (LCD_H_RES - (lw + 8 + bw)) / 2;
-    const int bx = x0 + lw + 8;
-    const int by = 93;
-    const int bh = 7 * vs + 10;
-    if (mm_row) {
-        // rounded selection frame; filled while being edited
-        quick_fill_round(bx, by, bw, bh, 5, V2_ORANGE);
-        if (!mm_edit) {
-            quick_fill_round(bx + 2, by + 2, bw - 4, bh - 4, 4, V2_BG);
-        }
-    }
-    v2_display_text(x0, by + 5, lab, ls, V2_WHITE);
-    v2_display_text(x0 + 1, by + 5, lab, ls, V2_WHITE);
-    const v2_color_t vc = mm_edit ? V2_BG : (s.mm_opt ? V2_ORANGE : V2_WHITE);
-    v2_display_text(bx + 6, by + 5, val, vs, vc);
-    v2_display_text(bx + 7, by + 5, val, vs, vc);
-
-    v2_display_text(6, 127, s.model_edit ? "HOLD < CANCEL" : "HOLD < BACK", 1,
-                    V2_G2);
-    v2_display_text_right(234, 127, s.model_edit ? "OK APPLY" : "OK EDIT", 1,
-                          V2_G2);
 }
 
 // ------------------------------------------------------------- settings page
@@ -2074,12 +2084,6 @@ static void quick_row_value(int row, char *out, size_t n)
     }
 }
 
-static void quick_text_bold(int x, int y, int max_x, const char *t, int scale, v2_color_t c)
-{
-    v2_display_text_clip(x, y, max_x, t, scale, c);
-    v2_display_text_clip(x + 1, y, max_x, t, scale, c);
-}
-
 
 // Two-word labels ("DVR SRT", "HT ST") look too airy with the font's
 // fixed-width space; draw them with a half-width gap and measure them the
@@ -2143,6 +2147,26 @@ static void quick_draw_label(int x, int y, int max_x, const char *t, int scale,
             break;
         }
         t = e + 1;
+    }
+}
+
+// Diagonal hatch rectangle under the selected row. The stripes are lit
+// where (x + y - phase) mod 5 is 0 or 1, so the pattern flows right as the
+// phase grows. Repainting the rect on its own (s.hatch_x/y/w) lets the UI
+// loop refresh just this band while a value is being edited.
+static void quick_draw_hatch(int x, int y, int w, int h, int phase)
+{
+    v2_display_fill(x, y, w, h, V2_BG);
+    for (int yy = 0; yy < h; yy++) {
+        for (int xx = 0; xx < w; xx++) {
+            int v = (xx + yy - phase) % 5;
+            if (v < 0) {
+                v += 5;
+            }
+            if (v < 2) {
+                v2_display_fill(x + xx, y + yy, 1, 1, V2_ORANGE);
+            }
+        }
     }
 }
 
@@ -2322,17 +2346,18 @@ static void draw_quick_carousel(int rows)
                     1, V2_G4);
 
     // mirrored hatch block: the 01/0x line flipped across the selected row,
-    // a rectangle of diagonal orange lines
+    // a rectangle of diagonal orange lines; it slides with the same rdy as
+    // the rows during an UP/DOWN switch. While the row is being edited the
+    // stripes flow left to right (time based, so the speed is frame-rate
+    // independent).
     const int hatch_w = v2_display_text_width(cnt, 1) + 2 +
                         v2_display_text_width(total, 1);
-    const int hatch_y = 2 * y_sel - (y_cnt + 6);
-    for (int yy = 0; yy < 7; yy++) {
-        for (int xx = 0; xx < hatch_w; xx++) {
-            if (((xx + yy) % 5) < 2) {
-                v2_display_fill(x_text + xx, hatch_y + yy, 1, 1, V2_ORANGE);
-            }
-        }
-    }
+    const int hatch_y = 2 * y_sel - (y_cnt + 6) + rdy;
+    const int phase = s.quick_edit ? (int)(now_ms() / V2_UI_HATCH_STEP_MS) : 0;
+    s.hatch_x = (int16_t)x_text;
+    s.hatch_y = (int16_t)hatch_y;
+    s.hatch_w = (int16_t)hatch_w;
+    quick_draw_hatch(x_text, hatch_y, hatch_w, 7, phase);
 
     quick_draw_label(x_text, name_y + rdy, 234, name, nscale, V2_WHITE);
 
@@ -2368,6 +2393,8 @@ static void draw_quick(void)
 
     const int rows = s.quick_rows;
     if (rows <= 0) {
+        s.hatch_w = 0;
+        draw_toast();
         return;
     }
     // every page uses the carousel layout, single-row pages included
@@ -2397,8 +2424,142 @@ static void draw_quick(void)
     const int page_x = 236 - v2_display_text_width_stretch("<PAGE>", 2);
     v2_display_text_stretch(page_x, 127, "<PAGE>", 2, 1, V2_G4);
     v2_display_text_stretch(page_x, 128, "<PAGE>", 2, 1, V2_G4);
+    draw_toast();
 }
 
+
+// The model page keeps the settings-page idiom: carousel column, counter,
+// hatched block and corner tags. Its two rows are the model ID and the
+// match switch, labelled ID and MATCH.
+static const char *model_label(int row)
+{
+    return row == 0 ? "ID" : "MATCH";
+}
+
+static void model_row_value(int row, char *out, size_t len)
+{
+    if (row == 0) {
+        snprintf(out, len, "%02u", (unsigned)s.model_sel);
+    } else {
+        snprintf(out, len, "%s", s.mm_opt ? "ON" : "OFF");
+    }
+}
+
+static void draw_model(void)
+{
+    v2_display_clear(V2_BG);
+    // orange rule down the left edge, as on the settings pages
+    v2_display_fill(6, 4, 1, LCD_V_RES - 8, V2_ORANGE);
+
+    const int rows = 2;
+    const int sel = s.model_row == 0 ? 0 : 1;
+    // only two rows: the unselected one sits on its own side of the list -
+    // MATCH below a selected ID, ID above a selected MATCH, never both
+    const int prev = sel - 1;
+    const int next = sel + 1;
+
+    const int x_text = 34;
+    const int y_prev = 11;
+    const int y_sel = 67;   // panel centre
+    const int y_next = 110;
+
+    const char *name = model_label(sel);
+    char val[8];
+    model_row_value(sel, val, sizeof(val));
+
+    // label as large as possible, then the value, dropping each a step only
+    // when the pair would not fit across
+    static const int name_scales[3] = {4, 3, 2};
+    int nscale = 2;
+    int vscale = 2;
+    int nw = 0;
+    int vw = 0;
+    bool fits = false;
+    for (int i = 0; i < 3 && !fits; i++) {
+        nscale = name_scales[i];
+        nw = quick_label_width(name, nscale);
+        for (vscale = 3; vscale >= 2; vscale--) {
+            vw = v2_display_text_width(val, vscale);
+            if (x_text + nw + 10 + vw + 10 <= 236) {
+                fits = true;
+                break;
+            }
+        }
+    }
+    if (!fits) {
+        nscale = 2;
+        vscale = 2;
+        nw = v2_display_text_width(name, nscale);
+        vw = v2_display_text_width(val, vscale);
+    }
+    const int name_y = y_sel - (7 * nscale) / 2;
+    const int vx = x_text + nw + 10;
+    const int vy = y_sel - (7 * vscale) / 2;
+    const int vh = 7 * vscale + 10;
+
+    // counter sits exactly halfway between the row above and the label
+    const int y_cnt = (name_y + 21) / 2;
+
+    // UP/DOWN switch: the whole column slides one step in the key's direction
+    int rdy = 0;
+    const int row_el = (int)(now_ms() - s.model_row_ms);
+    if (s.model_row_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+        s.model_row_from != (int8_t)s.model_row) {
+        const int span = 40;
+        const int d = (s.model_row > s.model_row_from) ? 1 : -1;
+        rdy = d * (span - (span * row_el) / V2_UI_VAL_MS);
+    }
+
+    tri_left(16, y_sel + rdy, V2_RED);
+    if (prev >= 0) {
+        v2_display_fill(16, y_prev + 6 + rdy, 8, 2, V2_G4);
+        quick_draw_label_wb(x_text, y_prev + rdy, 232, model_label(prev), 4, 2,
+                            V2_G4);
+    }
+
+    char cnt[16];
+    char total[16];
+    snprintf(cnt, sizeof(cnt), "%02u", (unsigned)(sel + 1));
+    snprintf(total, sizeof(total), "/%02u", (unsigned)rows);
+    v2_display_text(x_text, y_cnt + rdy, cnt, 1, V2_RED);
+    v2_display_text(x_text + v2_display_text_width(cnt, 1) + 2, y_cnt + rdy,
+                    total, 1, V2_G4);
+
+    // mirrored hatch block; the stripes flow while the row is being edited
+    const int hatch_w = v2_display_text_width(cnt, 1) + 2 +
+                        v2_display_text_width(total, 1);
+    const int hatch_y = 2 * y_sel - (y_cnt + 6) + rdy;
+    const int phase = s.model_edit ? (int)(now_ms() / V2_UI_HATCH_STEP_MS) : 0;
+    s.hatch_x = (int16_t)x_text;
+    s.hatch_y = (int16_t)hatch_y;
+    s.hatch_w = (int16_t)hatch_w;
+    quick_draw_hatch(x_text, hatch_y, hatch_w, 7, phase);
+
+    quick_draw_label(x_text, name_y + rdy, 234, name, nscale, V2_WHITE);
+
+    // value frame: outlined while browsing, inverted while being edited
+    const bool inverted = s.model_edit;
+    quick_fill_round(vx - 5, vy - 5 + rdy, vw + 10, vh, 5, V2_ORANGE);
+    if (!inverted) {
+        quick_fill_round(vx - 3, vy - 3 + rdy, vw + 6, vh - 4, 4, V2_BG);
+    }
+    v2_display_text_clip(vx, vy + rdy, 238, val, vscale,
+                         inverted ? V2_BG : V2_WHITE);
+
+    if (next < rows) {
+        v2_display_fill(16, y_next + 6 + rdy, 8, 2, V2_G4);
+        quick_draw_label_wb(x_text, y_next + rdy, 232, model_label(next), 4, 2,
+                            V2_G4);
+    }
+
+    // corner tags, drawn last so the sliding rows pass underneath
+    const int tag_x = 236 - v2_display_text_width_stretch("MODEL", 2);
+    v2_display_text_stretch(tag_x, 0, "MODEL", 2, 1, V2_ORANGE);
+    v2_display_text_stretch(tag_x, 1, "MODEL", 2, 1, V2_ORANGE);
+    const int back_x = 236 - v2_display_text_width_stretch("<BACK>", 2);
+    v2_display_text_stretch(back_x, 127, "<BACK>", 2, 1, V2_G4);
+    v2_display_text_stretch(back_x, 128, "<BACK>", 2, 1, V2_G4);
+}
 
 // Command rows have no value: CENTER fires them straight away.
 static bool quick_kind_command(uint8_t kind)
@@ -2587,19 +2748,20 @@ static void draw_binding(void)
 
     if (uid_ok) {
         // grey borders first, then the orange selection ring on top; the ring
-        // slides between the two boxes when the selection changes
+        // slides between the two boxes when the selection changes. BIND sits
+        // on the left, SET BINDING PHRASE on the right.
         bind_box(6, box_y, 110, box_h, false, false);
         bind_box(124, box_y, 110, box_h, false, false);
-        const int ring_to = (sel == 0) ? 6 : 124;
+        const int ring_to = (sel == 0) ? 124 : 6;
         int ring_x = ring_to;
         const uint32_t el = now_ms() - s.sel_anim_ms;
         if (s.sel_anim_ms != 0 && (int32_t)(el - V2_UI_SEL_MS) < 0) {
-            const int ring_from = (s.sel_from == 0) ? 6 : 124;
+            const int ring_from = (s.sel_from == 0) ? 124 : 6;
             ring_x = ring_from + (ring_to - ring_from) * (int)el / V2_UI_SEL_MS;
         }
         bind_box(ring_x, box_y, 110, box_h, true, false);
         if (flashing) {
-            bind_box(124, box_y, 110, box_h, false, true);
+            bind_box(6, box_y, 110, box_h, false, true);
         }
 
         const v2_color_t pc = sel == 0 ? V2_WHITE : V2_G3;
@@ -2608,10 +2770,10 @@ static void draw_binding(void)
         const int step = lh + gap;
         const int lines_h = 3 * lh + 2 * gap;
         const int ty = box_y + (box_h - lines_h) / 2;
-        bind_word_line(6, ty, 110, "SET", 2, pc);
-        bind_word_line(6, ty + step, 110, "BINDING", 2, pc);
-        bind_word_line(6, ty + 2 * step, 110, "PHRASE", 2, pc);
-        bind_word_line(124, box_y + (box_h - 7 * 3) / 2, 110, "BIND", 3,
+        bind_word_line(124, ty, 110, "SET", 2, pc);
+        bind_word_line(124, ty + step, 110, "BINDING", 2, pc);
+        bind_word_line(124, ty + 2 * step, 110, "PHRASE", 2, pc);
+        bind_word_line(6, box_y + (box_h - 7 * 3) / 2, 110, "BIND", 3,
                        flashing ? V2_BG : (sel == 1 ? V2_WHITE : V2_G3));
     } else {
         bind_box(65, box_y, 110, box_h, true, flashing);
@@ -2999,39 +3161,201 @@ static void draw_wifi(void)
         v2_display_text(qx + 4, 40, "QR FAILED", 2, V2_RED);
     }
 
+    // right column: three label/value groups on one spacing grid - 3 px
+    // between the lines of a group, 7 px between groups
     const int tx = qx + qw + 6;
-    v2_display_text(tx, 14, "SSID", 1, V2_G3);
-    v2_display_text(tx, 24, "ExpressLRS", 2, V2_WHITE);
-    v2_display_text(tx, 40, "TX", 2, V2_WHITE);
-    v2_display_text(tx, 64, "PASSWORD", 1, V2_G3);
-    v2_display_text(tx, 74, "expresslrs", 2, V2_WHITE);
-    v2_display_text(tx, 96, "THEN OPEN", 1, V2_G3);
-    v2_display_text(tx, 106, "10.0.0.1", 2, V2_WHITE);
-    v2_display_text_right(234, 127, "OK STOP", 1, V2_G2);
+    const int gap = 3;
+    const int grp = 7;
+    int ty = 14;
+    v2_display_text(tx, ty, "SSID", 1, V2_G3);
+    ty += 7 + gap;
+    v2_display_text(tx, ty, "ExpressLRS", 2, V2_WHITE);
+    ty += 14 + gap;
+    v2_display_text(tx, ty, "TX", 2, V2_WHITE);
+    ty += 14 + grp;
+    v2_display_text(tx, ty, "PASSWORD", 1, V2_G3);
+    ty += 7 + gap;
+    v2_display_text(tx, ty, "expresslrs", 2, V2_WHITE);
+    ty += 14 + grp;
+    v2_display_text(tx, ty, "THEN OPEN", 1, V2_G3);
+    ty += 7 + gap;
+    v2_display_text(tx, ty, "10.0.0.1", 2, V2_WHITE);
+    v2_display_text(6, 127, "OK STOP", 1, V2_G2);
     draw_toast();
 }
 
 // Locked while BLE joystick is running: status + centred stick indicator.
+// Gamepad icon: bottom-right corner, as large as the centred title leaves
+// room for. The stick dot wanders between random targets; a grey tether ties
+// it to the cross centre. While it glides, the UI loop repaints this square.
+#define GAME_ICON_X 154
+#define GAME_ICON_Y 49
+#define GAME_ICON_BS 80
+#define PAD_REACH 26     // stick travel from the cross centre, px
+
+// LIVE banner: the word flanked by two flowing hatch blocks
+#define LIVE_TX 43
+#define LIVE_TY 96
+#define LIVE_BLK_X 6    // flush with the OK STOP text
+#define LIVE_BLK_Y 96
+#define LIVE_BLK_W 33   // 4 px clear of the word on each side
+#define LIVE_BLK_H 21   // same height as the LIVE glyphs
+#define LIVE_BLK2_X 116 // right edge 148: 5 px clear of the icon frame
+
+static void live_hatch(int phase)
+{
+    quick_draw_hatch(LIVE_BLK_X, LIVE_BLK_Y, LIVE_BLK_W, LIVE_BLK_H, phase);
+    quick_draw_hatch(LIVE_BLK2_X, LIVE_BLK_Y, LIVE_BLK_W, LIVE_BLK_H, phase);
+}
+
+static void live_hatch_flush(void)
+{
+    for (int by = LIVE_BLK_Y; by < LIVE_BLK_Y + LIVE_BLK_H; by += 8) {
+        const int h = (by + 8 <= LIVE_BLK_Y + LIVE_BLK_H)
+                          ? 8
+                          : LIVE_BLK_Y + LIVE_BLK_H - by;
+        v2_display_flush_strip(LIVE_BLK_X, by, LIVE_BLK_W, h, 0);
+        v2_display_flush_strip(LIVE_BLK2_X, by, LIVE_BLK_W, h, 0);
+    }
+}
+
+static uint32_t pad_rand(void)
+{
+    s.pad_rng = s.pad_rng * 1664525u + 1013904223u;
+    return s.pad_rng >> 16;
+}
+
+// Glide progress: smoothstep from the start offset to the target, so the
+// dot eases out of one target and settles into the next instead of running
+// at a constant speed.
+static void pad_pos(uint32_t now, int *dx, int *dy)
+{
+    const uint32_t el = now - s.pad_t0;
+    if (s.pad_dur == 0 || el >= s.pad_dur) {
+        *dx = s.pad_x1;
+        *dy = s.pad_y1;
+        return;
+    }
+    const int t = (int)el;
+    const int d = (int)s.pad_dur;
+    const int num = t * t * (3 * d - 2 * t);   // 3t^2 - 2t^3, scaled by d^3
+    const int den = d * d * d;
+    const int f = (int)((int64_t)num * 1024 / den);   // 0..1024
+    *dx = s.pad_x0 + ((int)s.pad_x1 - s.pad_x0) * f / 1024;
+    *dy = s.pad_y0 + ((int)s.pad_y1 - s.pad_y0) * f / 1024;
+}
+
+// Pick the next wander target once the current glide and rest are over. Both
+// the full draw and the strip refresh call this; the time checks keep it
+// idempotent within a frame.
+static void pad_tick(uint32_t now)
+{
+    const uint32_t el = now - s.pad_t0;
+    if (s.pad_dur != 0 && el < s.pad_dur) {
+        return;
+    }
+    if ((int32_t)(now - s.pad_next_ms) < 0) {
+        return;
+    }
+    if (s.pad_rng == 0) {
+        s.pad_rng = now | 1u;
+    }
+    s.pad_x0 = s.pad_x1;
+    s.pad_y0 = s.pad_y1;
+    int nx = 0;
+    int ny = 0;
+    for (int i = 0; i < 8; i++) {
+        const int tx = (int)(pad_rand() % (2 * PAD_REACH + 1)) - PAD_REACH;
+        const int ty = (int)(pad_rand() % (2 * PAD_REACH + 1)) - PAD_REACH;
+        if (tx * tx + ty * ty <= PAD_REACH * PAD_REACH) {
+            nx = tx;
+            ny = ty;
+            break;
+        }
+    }
+    s.pad_x1 = (int8_t)nx;
+    s.pad_y1 = (int8_t)ny;
+    s.pad_t0 = now;
+    s.pad_dur = (uint16_t)(220 + pad_rand() % 260);   // 220..479 ms glide
+    s.pad_next_ms = now + s.pad_dur + pad_rand() % 120;
+}
+
+static void pad_line(int x0, int y0, int x1, int y1, v2_color_t c)
+{
+    const int dx = abs(x1 - x0);
+    const int dy = -abs(y1 - y0);
+    const int sx = x0 < x1 ? 1 : -1;
+    const int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    while (1) {
+        v2_display_fill(x0, y0, 2, 2, c);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        const int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+static void draw_gamepad_icon(uint32_t now)
+{
+    const int bx = GAME_ICON_X;
+    const int by = GAME_ICON_Y;
+    const int bs = GAME_ICON_BS;
+    // the stick flow repaints only this square, so clear it first
+    v2_display_fill(bx, by, bs, bs, V2_BG);
+    quick_fill_round(bx, by, bs, bs, 12, V2_ORANGE);
+    quick_fill_round(bx + 2, by + 2, bs - 4, bs - 4, 10, V2_PANEL);
+    const int cx = bx + bs / 2;
+    const int cy = by + bs / 2;
+    dotted_hline(bx + 8, cy, bs - 16, 2, 3, V2_G3);
+    dotted_hline(bx + 8, cy + 1, bs - 16, 2, 3, V2_G3);
+    dotted_vline(cx, by + 8, bs - 16, 2, 3, V2_G3);
+    dotted_vline(cx + 1, by + 8, bs - 16, 2, 3, V2_G3);
+
+    pad_tick(now);
+    int dx;
+    int dy;
+    pad_pos(now, &dx, &dy);
+    // grey tether from the cross centre out to the stick dot
+    pad_line(cx, cy, cx + dx, cy + dy, V2_G3);
+    quick_fill_disc(cx + dx, cy + dy, 6, V2_ORANGE);
+}
+
 static void draw_ble_status(void)
 {
     v2_display_clear(V2_BG);
 
-    v2_display_text(12, 16, "GAMEPAD", 4, V2_WHITE);
-    v2_display_text(12, 60, "bluetooth joystick", 1, V2_G3);
+    // title with a short orange dash either side, the group centred
+    const int title_w = v2_display_text_width("GAMEPAD", 4);
+    const int dash_w = 14;
+    const int dash_gap = 8;
+    const int gx = (LCD_H_RES - (title_w + 2 * (dash_w + dash_gap))) / 2;
+    v2_display_fill(gx, 28, dash_w, 4, V2_ORANGE);
+    v2_display_text(gx + dash_w + dash_gap, 16, "GAMEPAD", 4, V2_WHITE);
+    v2_display_fill(gx + dash_w + dash_gap + title_w + dash_gap, 28, dash_w, 4,
+                    V2_ORANGE);
 
-    const int bx = 182;
-    const int by = 10;
-    const int bs = 48;
-    quick_fill_round(bx, by, bs, bs, 8, V2_ORANGE);
-    quick_fill_round(bx + 2, by + 2, bs - 4, bs - 4, 6, V2_PANEL);
-    dotted_hline(bx + 6, by + bs / 2, bs - 12, 2, 3, V2_G3);
-    dotted_vline(bx + bs / 2, by + 6, bs - 12, 2, 3, V2_G3);
-    quick_fill_disc(bx + bs / 2, by + bs / 2, 4, V2_RED);
+    // subtitle on two lines in the normal font, flush left
+    v2_display_text(24, 51, "BLUETOOTH", 2, V2_G3);
+    v2_display_text(30, 75, "JOYSTICK", 2, V2_G3);
 
-    v2_display_fill(14, 86, 8, 8, V2_RED);
-    v2_display_text(28, 80, "LIVE", 3, V2_ORANGE);
+    draw_gamepad_icon(now_ms());
 
-    v2_display_text_right(234, 127, "OK STOP", 1, V2_G2);
+    // LIVE flanked by flowing hatch blocks
+    const int live_phase = (int)(now_ms() / V2_UI_HATCH_STEP_MS);
+    live_hatch(live_phase);
+    s.live_phase = live_phase;
+    v2_display_text(LIVE_TX, LIVE_TY, "LIVE", 3, V2_ORANGE);
+
+    v2_display_text(6, 127, "OK STOP", 1, V2_G2);
     draw_toast();
 }
 
@@ -4470,21 +4794,17 @@ static void handle_key(const v2_key_event_t *ev)
 
     if (s.scene == SC_MODEL) {
         if (s.model_edit) {
-            // editing: LEFT/RIGHT changes the value, OK applies, long LEFT cancels
-            if (ev->key == V2_KEY_LEFT && longp) {
-                s.model_sel = s.model_sel_orig;
-                s.mm_opt = s.mm_orig;
-                s.model_edit = false;
-                return;
-            }
-            if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            // editing: LEFT/RIGHT changes the value, OK applies; no
+            // long-press return while a row is selected
+            if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) &&
+                (press || repeat)) {
                 if (s.model_row == 0) {
-                    if (press || repeat) {
-                        const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
-                        s.model_sel = (uint8_t)((s.model_sel + d + 64) % 64);
-                    }
+                    const int d = (ev->key == V2_KEY_RIGHT) ? 1 : -1;
+                    s.model_sel = (uint8_t)((s.model_sel + d + 64) % 64);
+                    s.model_val_ms = now_ms();
                 } else if (press) {
                     s.mm_opt ^= 1;
+                    s.model_val_ms = now_ms();
                 }
             } else if (ev->key == V2_KEY_CENTER && press) {
                 if (s.model_row == 0) {
@@ -4501,8 +4821,9 @@ static void handle_key(const v2_key_event_t *ev)
             }
             return;
         }
+        // browsing: UP/DOWN switch rows, a short LEFT or RIGHT goes back
         if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
-            if (press) {
+            if (press || repeat) {
                 const uint8_t prev = s.model_row;
                 s.model_row = (uint8_t)(s.model_row ^ 1);
                 if (prev != s.model_row) {
@@ -4510,16 +4831,11 @@ static void handle_key(const v2_key_event_t *ev)
                     s.model_row_ms = now_ms();
                 }
             }
-        } else if (ev->key == V2_KEY_CENTER) {
-            if (longp) {
-                scene_slide(SC_DEVICE, 0, -1);
-            } else if (press) {
-                s.model_edit = true;
-                s.model_sel_orig = s.model_sel;
-                s.mm_orig = s.mm_opt;
-            }
-        } else if (ev->key == V2_KEY_LEFT && longp) {
-            scene_slide(SC_DEVICE, 0, -1);
+        } else if (ev->key == V2_KEY_CENTER && press) {
+            s.model_edit = true;
+        } else if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) &&
+                   press) {
+            scene_ripple(SC_DEVICE, -1);
         }
         return;
     }
@@ -4870,15 +5186,15 @@ static void handle_key(const v2_key_event_t *ev)
         s.model_row_ms = 0;
         s.model_edit = false;
         model_find_match();
-        scene_slide(SC_MODEL, 0, 1);
+        scene_ripple(SC_MODEL, 1);
     } else if (ev->key == V2_KEY_DOWN && press) {
         if (!s.status.connected) {
             toast("NO MODULE");
             return;
         }
-        s.bind_sel = 0;
+        s.bind_sel = 1;   // BIND is preselected on entry
         s.uid_req_ms = 0;
-        s.sel_from = 0;
+        s.sel_from = 1;
         s.sel_anim_ms = 0;
         scene_slide(SC_BINDING, 0, 1);
     } else if (ev->key == V2_KEY_UP && press) {
@@ -5130,85 +5446,156 @@ static void v2_ui_task(void *arg)
         }
 
         const bool val_anim =
-            s.scene == SC_QUICK && s.quick_val_ms != 0 &&
-            (int32_t)(now - s.quick_val_ms) < V2_UI_VAL_MS;
+            (s.scene == SC_QUICK && s.quick_val_ms != 0 &&
+             (int32_t)(now - s.quick_val_ms) < V2_UI_VAL_MS) ||
+            (s.scene == SC_MODEL && s.model_val_ms != 0 &&
+             (int32_t)(now - s.model_val_ms) < V2_UI_VAL_MS);
         const bool row_anim =
-            s.scene == SC_QUICK && s.quick_sel_ms != 0 &&
-            (int32_t)(now - s.quick_sel_ms) < V2_UI_VAL_MS &&
-            s.quick_sel_from != s.quick_sel;
+            (s.scene == SC_QUICK && s.quick_sel_ms != 0 &&
+             (int32_t)(now - s.quick_sel_ms) < V2_UI_VAL_MS &&
+             s.quick_sel_from != s.quick_sel) ||
+            (s.scene == SC_MODEL && s.model_row_ms != 0 &&
+             (int32_t)(now - s.model_row_ms) < V2_UI_VAL_MS &&
+             s.model_row_from != (int8_t)s.model_row);
         const bool prof_anim =
             (s.scene == SC_PROFILE && s.profile_sel_ms != 0 &&
              (int32_t)(now - s.profile_sel_ms) < V2_UI_VAL_MS) ||
             (s.scene == SC_PROFILE_SLOT && s.profile_btn_ms != 0 &&
              (int32_t)(now - s.profile_btn_ms) < PROFILE_BTN_ANIM_MS);
+        // editing a value animates the hatch stripes, and the device page
+        // sweeps the antenna arcs: keep redrawing at the loop's full rate
+        // and push only the animated band afterwards
+        const bool hatch_edit = (s.scene == SC_QUICK && s.quick_edit) ||
+                                (s.scene == SC_MODEL && s.model_edit);
+        // while a toast is up the pages take the full-draw path, so the
+        // bottom bar (painted last there) always stays on top
+        const bool toast_up =
+            s.toast[0] != '\0' && !time_due(now, s.toast_until);
+        const bool hatch_flow = hatch_edit && s.hatch_w > 0 && !toast_up &&
+                                !s.slide_active && !val_anim && !row_anim;
+        const bool ant_flow =
+            s.scene == SC_DEVICE && s.status.connected && !s.slide_active;
+        // the gamepad stick dot glides between random targets
+        const bool pad_flow =
+            s.scene == SC_BLE && !s.slide_active && !toast_up &&
+            s.pad_dur != 0 && (uint32_t)(now - s.pad_t0) < s.pad_dur;
+        // page transitions and the flows run at the fastest gate; the
+        // one-shot row / value animations keep their 12 ms pacing
         const uint32_t frame_ms =
-            (s.slide_active || val_anim || row_anim || prof_anim)
+            (val_anim || row_anim || prof_anim)
                 ? V2_UI_ANIM_FRAME_MS
-                : V2_UI_FRAME_MS;
+                : ((s.slide_active || hatch_flow || ant_flow || pad_flow)
+                       ? V2_UI_FLOW_FRAME_MS
+                       : V2_UI_FRAME_MS);
+        // a flow-only frame skips draw_scene, so re-sync the whole panel
+        // every V2_UI_FLOW_SYNC_MS to pick up anything else that changed
+        const bool flow_sync =
+            (int32_t)(now - s.last_full_ms) >= V2_UI_FLOW_SYNC_MS;
         if ((int32_t)(now - s.last_draw_ms) >= (int32_t)frame_ms) {
             s.last_draw_ms = now;
-            draw_scene();
-            if (s.scene != SC_SPLASH) {
-                if (s.slide_active) {
-                    // reveal the new page as a band; the rest of the panel
-                    // still shows the previous page (no second framebuffer).
-                    // Use a fresh tick: the key that started this transition
-                    // was handled after `now` was sampled, so subtracting
-                    // slide_start_ms from it underflows and ends the
-                    // transition on its first frame.
-                    const uint32_t draw_now = now_ms();
-                    const uint32_t el = draw_now - s.slide_start_ms;
-                    if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
-                        s.slide_active = false;
-                        v2_display_flush();
-                    } else {
-                        int stage = (int)((el * V2_UI_DISSOLVE_STEPS) /
-                                          V2_UI_SLIDE_MS);
-                        if (stage >= V2_UI_DISSOLVE_STEPS) {
-                            stage = V2_UI_DISSOLVE_STEPS - 1;
-                        }
-                        if (stage > s.slide_reveal) {
-                            const int prev = s.slide_reveal;
-                            for (int ty = 0; ty < DISS_ROWS; ty++) {
-                                int tx = 0;
-                                while (tx < DISS_COLS) {
-                                    uint8_t mask = 0;
-                                    const int act = diss_tile_action(
-                                        tx, ty, prev, stage, &mask);
-                                    if (act == 0) {
-                                        tx++;
-                                        continue;
-                                    }
-                                    int run = 1;
-                                    while (tx + run < DISS_COLS) {
-                                        uint8_t m2 = 0;
-                                        if (diss_tile_action(tx + run, ty, prev,
-                                                             stage, &m2) != act ||
-                                            m2 != mask) {
-                                            break;
-                                        }
-                                        run++;
-                                    }
-                                    const int x = tx * DISS_TILE;
-                                    const int y = ty * DISS_TILE;
-                                    int w = run * DISS_TILE;
-                                    if (x + w > LCD_H_RES) {
-                                        w = LCD_H_RES - x;
-                                    }
-                                    const int h = (y + DISS_TILE <= LCD_V_RES)
-                                                      ? DISS_TILE
-                                                      : LCD_V_RES - y;
-                                    v2_display_flush_strip(
-                                        x, y, w, h, act == 2 ? mask : 0);
-                                    tx += run;
-                                }
-                            }
-                            s.slide_reveal = stage;
-                        }
-                    }
-                } else {
-                    v2_display_flush();
+            if (hatch_flow && s.hatch_flush_on && !flow_sync &&
+                s.scene != SC_SPLASH) {
+                // flow-only frame: repaint the hatch rect and flush just that
+                // band (a full-frame flush would take ~13 ms over SPI)
+                quick_draw_hatch(s.hatch_x, s.hatch_y, s.hatch_w, 7,
+                                 (int)(now / V2_UI_HATCH_STEP_MS));
+                v2_display_flush_strip(s.hatch_x, s.hatch_y, s.hatch_w, 7, 0);
+            } else if (ant_flow && s.ant_flush_on && !flow_sync &&
+                       s.scene != SC_SPLASH) {
+                // arc sweep frame: repaint the icon rect and push its four
+                // 8-row strips
+                draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
+                                  (int)((now / V2_UI_ANT_STEP_MS) % 3));
+                for (int ay = ANT_ICON_Y; ay < ANT_ICON_Y + ICON_H; ay += 8) {
+                    v2_display_flush_strip(ANT_ICON_X, ay, ICON_W, 8, 0);
                 }
+            } else if (pad_flow && s.pad_flush_on && !flow_sync &&
+                       s.scene != SC_SPLASH) {
+                // stick glide frame: the icon is large, so push it on every
+                // V2_UI_PAD_FLOW_MS tick; the LIVE hatch follows its phase
+                if ((uint32_t)(now - s.pad_last_ms) >= V2_UI_PAD_FLOW_MS) {
+                    s.pad_last_ms = now;
+                    draw_gamepad_icon(now);
+                    for (int ay = GAME_ICON_Y;
+                         ay < GAME_ICON_Y + GAME_ICON_BS; ay += 8) {
+                        v2_display_flush_strip(GAME_ICON_X, ay, GAME_ICON_BS, 8,
+                                               0);
+                    }
+                }
+                const int phase = (int)(now / V2_UI_HATCH_STEP_MS);
+                if (phase != s.live_phase) {
+                    live_hatch(phase);
+                    live_hatch_flush();
+                    s.live_phase = phase;
+                }
+            } else {
+                draw_scene();
+                if (s.scene != SC_SPLASH) {
+                    if (s.slide_active) {
+                        // reveal the new page as a band; the rest of the panel
+                        // still shows the previous page (no second framebuffer).
+                        // Use a fresh tick: the key that started this transition
+                        // was handled after `now` was sampled, so subtracting
+                        // slide_start_ms from it underflows and ends the
+                        // transition on its first frame.
+                        const uint32_t draw_now = now_ms();
+                        const uint32_t el = draw_now - s.slide_start_ms;
+                        if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
+                            s.slide_active = false;
+                            v2_display_flush();
+                        } else {
+                            int stage = (int)((el * V2_UI_DISSOLVE_STEPS) /
+                                              V2_UI_SLIDE_MS);
+                            if (stage >= V2_UI_DISSOLVE_STEPS) {
+                                stage = V2_UI_DISSOLVE_STEPS - 1;
+                            }
+                            if (stage > s.slide_reveal) {
+                                const int prev = s.slide_reveal;
+                                for (int ty = 0; ty < DISS_ROWS; ty++) {
+                                    int tx = 0;
+                                    while (tx < DISS_COLS) {
+                                        uint8_t mask = 0;
+                                        const int act = diss_tile_action(
+                                            tx, ty, prev, stage, &mask);
+                                        if (act == 0) {
+                                            tx++;
+                                            continue;
+                                        }
+                                        int run = 1;
+                                        while (tx + run < DISS_COLS) {
+                                            uint8_t m2 = 0;
+                                            if (diss_tile_action(tx + run, ty, prev,
+                                                                 stage, &m2) != act ||
+                                                m2 != mask) {
+                                                break;
+                                            }
+                                            run++;
+                                        }
+                                        const int x = tx * DISS_TILE;
+                                        const int y = ty * DISS_TILE;
+                                        int w = run * DISS_TILE;
+                                        if (x + w > LCD_H_RES) {
+                                            w = LCD_H_RES - x;
+                                        }
+                                        const int h = (y + DISS_TILE <= LCD_V_RES)
+                                                          ? DISS_TILE
+                                                          : LCD_V_RES - y;
+                                        v2_display_flush_strip(
+                                            x, y, w, h, act == 2 ? mask : 0);
+                                        tx += run;
+                                    }
+                                }
+                                s.slide_reveal = stage;
+                            }
+                        }
+                    } else {
+                        v2_display_flush();
+                    }
+                }
+                s.hatch_flush_on = hatch_flow;
+                s.ant_flush_on = ant_flow;
+                s.pad_flush_on = pad_flow;
+                s.last_full_ms = now;
             }
         }
 

@@ -64,8 +64,13 @@
 #define V2_UI_TICK_MS        5
 #define V2_UI_FRAME_MS       33
 #define V2_UI_ANIM_FRAME_MS  12   // faster redraw while a transition runs
-#define V2_UI_SLIDE_MS       100
-#define V2_UI_DISSOLVE_STEPS 12
+#define V2_UI_FLOW_FRAME_MS  5    // hatch flow: redraw on every loop tick
+#define V2_UI_FLOW_SYNC_MS   500  // full-frame resync while the flow runs
+#define V2_UI_HATCH_STEP_MS  32   // one stripe pixel per 32 ms (31 px/s)
+#define V2_UI_ANT_STEP_MS    350  // antenna: one arc lit per 350 ms
+#define V2_UI_PAD_FLOW_MS    10   // gamepad stick icon push interval
+#define V2_UI_SLIDE_MS       200
+#define V2_UI_DISSOLVE_STEPS 20
 #define V2_UI_SEL_MS         100
 #define V2_UI_VAL_MS         120   // option chip slide-in
 #define V2_UI_SPLASH_MS      1200
