@@ -1,0 +1,42 @@
+<!doctype html><html><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>ELRS Helper Update</title>
+<style>
+@font-face{font-family:'ROG Fonts Web';src:url('/rog.otf') format('opentype');font-display:swap}
+body{margin:0;background:#141414;color:#eee;font:16px system-ui,Arial}
+main{max-width:430px;margin:0 auto;padding:28px 20px}
+svg.fit{display:block;width:100%;height:auto;font-family:'ROG Fonts Web','ROG FONTS',sans-serif}
+.brand{margin:0 0 10px}
+.sub{margin:0 0 8px}
+button{background:#d35400;border:0;color:#fff;padding:10px 16px;border-radius:6px;font-size:16px}
+input{display:block;margin:14px 0}
+progress{width:100%;height:18px}
+p{margin:0 0 10px;min-height:1.4em}
+#s{color:#c8c8c8}
+</style></head>
+<body><main>
+<svg class='fit brand' viewBox='0 0 1000 82' role='img' aria-label='ELRS HELPER'>
+<text x='0' y='80' font-size='110' textLength='1000' lengthAdjust='spacing' fill='#ff6a00'>ELRS HELPER</text>
+</svg>
+<svg class='fit sub' viewBox='0 0 1000 60' role='img' aria-label='Firmware update'>
+<text x='0' y='58' font-size='80' textLength='1000' lengthAdjust='spacing' fill='#ffffff'>FIRMWARE UPDATE</text>
+</svg>
+<p>Choose the .bin file for ELRS Helper and upload it. The device restarts when the update is complete.</p>
+<input id='f' type='file' accept='.bin'>
+<button id='b' onclick='up()'>Upload &amp; update</button>
+<progress id='p' max='100' value='0'></progress><p id='s'></p>
+</main>
+<script>
+function up(){
+var f=document.getElementById('f').files[0];
+var b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s');
+if(!f){s.textContent='Select a file first';return}
+var x=new XMLHttpRequest();x.open('POST','/update');b.disabled=true;
+x.upload.onprogress=function(e){if(e.lengthComputable){
+p.value=e.loaded/e.total*100;
+s.textContent='Uploading '+Math.round(e.loaded/e.total*100)+'%'}};
+x.onload=function(){s.textContent=x.responseText||('HTTP '+x.status);
+b.disabled=false};
+x.onerror=function(){s.textContent='Connection lost (device may reboot)'};
+x.send(f)}
+</script></body></html>

@@ -80,3 +80,9 @@
 
 // 1 = dump the whole CRSF parameter tree on every load (debug).
 #define V2_UI_DUMP_PARAMS    0
+
+// Helper OTA hotspot: open after this long without an RF module and
+// without any key input; the QR page is locked while an upload runs.
+#define V2_OTA_IDLE_MS       60000
+#define V2_OTA_PROGRESS_MS   250   // full redraw while an upload is running
+#define V2_OTA_RESTART_MS    1200  // show "UPDATE OK" before the reboot

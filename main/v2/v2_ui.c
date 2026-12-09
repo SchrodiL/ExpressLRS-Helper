@@ -14,11 +14,13 @@
 #include "freertos/queue.h"
 
 #include "esp_log.h"
+#include "esp_system.h"
 #include "nvs.h"
 
 #include "crsf_driver.h"
 #include "crsf_params.h"
 #include "halfduplex_uart.h"
+#include "ota_wifi.h"
 
 #include "qrcodegen.h"
 #include "v2_config.h"
@@ -57,6 +59,7 @@ typedef enum {
     SC_BIND,
     SC_WIFI,
     SC_BLE,
+    SC_OTA_WIFI,
     SC_PROFILE,
     SC_PROFILE_SLOT,
     SC_PROFILE_CONFIRM,
@@ -76,6 +79,10 @@ typedef struct {
     uint32_t last_poll_ms;
     uint32_t last_hist_ms;
     uint32_t last_fps_ms;
+    uint32_t last_input_ms;    // last key event, drives the OTA idle timer
+    bool prev_connected;       // module link edge detection
+    scene_t ota_return_scene;  // page restored when the hotspot closes
+    uint32_t ota_restart_ms;   // 0 = none; deadline to reboot after OTA
 
     crsf_status_t status;
     crsf_link_stats_t link;
@@ -3123,24 +3130,30 @@ static void draw_bind(void)
 
 static uint8_t s_qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
 static uint8_t s_qr_code[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
-static bool s_qr_done;
+static const char *s_qr_src;
 static bool s_qr_ok;
 
-static void draw_wifi(void)
+// Encode once per payload; the module WiFi page and the OTA page use
+// different texts, so the cache is keyed on the literal pointer.
+static bool qr_prepare(const char *text)
 {
-    v2_display_clear(V2_BG);
-
-    int qw = 74;   // fallback layout width if the encoder fails
-    if (!s_qr_done) {
-        s_qr_ok = qrcodegen_encodeText(
-            "WIFI:T:WPA;S:ExpressLRS TX;P:expresslrs;;",
-            s_qr_temp, s_qr_code, qrcodegen_Ecc_LOW, 1, 6, qrcodegen_Mask_AUTO, true);
-        s_qr_done = true;
+    if (s_qr_src != text) {
+        s_qr_ok = qrcodegen_encodeText(text, s_qr_temp, s_qr_code,
+                                       qrcodegen_Ecc_LOW, 1, 6,
+                                       qrcodegen_Mask_AUTO, true);
+        s_qr_src = text;
     }
+    return s_qr_ok;
+}
 
+// Draw the QR block in the left column and return its width, so the text
+// column can be placed after it.
+static int draw_qr_block(const char *text)
+{
     const int qx = 6;
     const int qy = 16;
-    if (s_qr_ok) {
+    int qw = 74;   // fallback layout width if the encoder fails
+    if (qr_prepare(text)) {
         const int size = qrcodegen_getSize(s_qr_code);
         const int total = size + 4;   // 2-module quiet zone instead of 4
         int scale = 116 / total;      // as large as the left column allows
@@ -3160,6 +3173,15 @@ static void draw_wifi(void)
     } else {
         v2_display_text(qx + 4, 40, "QR FAILED", 2, V2_RED);
     }
+    return qw;
+}
+
+static void draw_wifi(void)
+{
+    v2_display_clear(V2_BG);
+
+    const int qx = 6;
+    const int qw = draw_qr_block("WIFI:T:WPA;S:ExpressLRS TX;P:expresslrs;;");
 
     // right column: three label/value groups on one spacing grid - 3 px
     // between the lines of a group, 7 px between groups
@@ -3179,8 +3201,54 @@ static void draw_wifi(void)
     ty += 14 + grp;
     v2_display_text(tx, ty, "THEN OPEN", 1, V2_G3);
     ty += 7 + gap;
-    v2_display_text(tx, ty, "10.0.0.1", 2, V2_WHITE);
+    v2_display_text(tx, ty, OTA_WIFI_ADDR, 2, V2_WHITE);
     v2_display_text(6, 127, "OK STOP", 1, V2_G2);
+    draw_toast();
+}
+
+// Idle helper (no RF module): offer the helper's own firmware update
+// hotspot. Same layout as the module WiFi page; the bottom line reports
+// upload progress and the page is locked while an upload runs.
+static void draw_ota_wifi(void)
+{
+    v2_display_clear(V2_BG);
+
+    const int qx = 6;
+    const int qw = draw_qr_block("WIFI:T:WPA;S:" OTA_WIFI_SSID
+                                 ";P:" OTA_WIFI_PASSWORD ";;");
+
+    const int tx = qx + qw + 6;
+    const int gap = 3;
+    const int grp = 7;
+    int ty = 14;
+    v2_display_text(tx, ty, "SSID", 1, V2_G3);
+    ty += 7 + gap;
+    v2_display_text(tx, ty, "ELRS", 2, V2_WHITE);
+    ty += 14 + gap;
+    v2_display_text(tx, ty, "HELPER", 2, V2_WHITE);
+    ty += 14 + grp;
+    v2_display_text(tx, ty, "PASSWORD", 1, V2_G3);
+    ty += 7 + gap;
+    v2_display_text(tx, ty, OTA_WIFI_PASSWORD, 2, V2_WHITE);
+    ty += 14 + grp;
+    v2_display_text(tx, ty, "THEN OPEN", 1, V2_G3);
+    ty += 7 + gap;
+    v2_display_text(tx, ty, OTA_WIFI_ADDR, 2, V2_WHITE);
+
+    if (ota_wifi_done()) {
+        v2_display_text(6, 127, "UPDATE OK", 1, V2_ORANGE);
+    } else if (ota_wifi_busy()) {
+        char line[24];
+        const int pct = ota_wifi_percent();
+        if (pct >= 0) {
+            snprintf(line, sizeof(line), "UPDATING %d%%", pct);
+        } else {
+            snprintf(line, sizeof(line), "UPDATING");
+        }
+        v2_display_text(6, 127, line, 1, V2_ORANGE);
+    } else {
+        v2_display_text(6, 127, "OK CLOSE", 1, V2_G2);
+    }
     draw_toast();
 }
 
@@ -4370,6 +4438,7 @@ static void draw_scene(void)
     case SC_BIND: draw_bind(); break;
     case SC_WIFI: draw_wifi(); break;
     case SC_BLE: draw_ble_status(); break;
+    case SC_OTA_WIFI: draw_ota_wifi(); break;
     case SC_PROFILE: draw_profile(); break;
     case SC_PROFILE_SLOT: draw_profile_slot(); break;
     case SC_PROFILE_CONFIRM: draw_profile_confirm(); break;
@@ -4779,11 +4848,56 @@ static void menu_enter(void)
     open_editor();
 }
 
+// Open the helper's update hotspot and lock the screen on its QR page. The
+// caller has already checked that no RF module is attached and the UI was
+// idle; a failed start waits for the next idle window.
+static void ota_scene_enter(uint32_t now)
+{
+    s.ota_return_scene = s.scene;
+    if (s.ota_return_scene == SC_SPLASH || s.ota_return_scene == SC_OTA_WIFI) {
+        s.ota_return_scene = SC_DEVICE;
+    }
+    if (!ota_wifi_start()) {
+        toast("WIFI FAILED");
+        s.last_input_ms = now;
+        return;
+    }
+    s.ota_restart_ms = 0;
+    scene_slide(SC_OTA_WIFI, 1, 1);
+    s.last_input_ms = now;
+}
+
+static void ota_scene_leave(void)
+{
+    ota_wifi_stop();
+    s.ota_restart_ms = 0;
+    scene_t back = s.ota_return_scene;
+    if (back == SC_OTA_WIFI || back == SC_SPLASH) {
+        back = SC_DEVICE;
+    }
+    scene_slide(back, 1, -1);
+    s.last_input_ms = now_ms();
+}
+
 static void handle_key(const v2_key_event_t *ev)
 {
     const bool press = ev->evt == V2_KEY_EVT_PRESS;
     const bool repeat = ev->evt == V2_KEY_EVT_REPEAT;
     const bool longp = ev->evt == V2_KEY_EVT_LONG;
+
+    s.last_input_ms = now_ms();
+
+    if (s.scene == SC_OTA_WIFI) {
+        // An upload owns the page: keys do nothing until it finishes. When
+        // idle, CENTER closes the hotspot early.
+        if (ota_wifi_busy() || s.ota_restart_ms != 0) {
+            return;
+        }
+        if (ev->key == V2_KEY_CENTER && press) {
+            ota_scene_leave();
+        }
+        return;
+    }
 
     if (s.scene == SC_SPLASH) {
         if (press) {
@@ -5247,6 +5361,13 @@ static void poll_crsf(uint32_t now)
     crsf_driver_get_link_stats_snapshot(&s.link);
     crsf_driver_get_monitor_snapshot(&s.mon);
 
+    // The OTA idle window starts when the module goes away, not when the
+    // last key was pressed long before that.
+    if (s.prev_connected && !s.status.connected) {
+        s.last_input_ms = now;
+    }
+    s.prev_connected = s.status.connected;
+
     if ((int32_t)(now - s.last_fps_ms) >= 1000) {
         const uint32_t d = now - s.last_fps_ms;
         s.radio_fps = (uint32_t)((s.mon.radio_frames - s.prev_radio_frames) * 1000ULL / d);
@@ -5423,6 +5544,7 @@ static void v2_ui_task(void *arg)
     s.last_poll_ms = now;
     s.last_hist_ms = now;
     s.last_fps_ms = now;
+    s.last_input_ms = now;
 
     while (1) {
         now = now_ms();
@@ -5443,6 +5565,33 @@ static void v2_ui_task(void *arg)
         if ((int32_t)(now - s.last_poll_ms) >= 100) {
             s.last_poll_ms = now;
             poll_crsf(now);
+        }
+
+        // Helper OTA hotspot: open after a minute with no module and no key
+        // input. A module connection closes it, unless an upload is running;
+        // an upload locks the page until it completes and the device reboots.
+        if (s.scene != SC_OTA_WIFI && ota_wifi_running()) {
+            ota_wifi_stop();
+        }
+        if (s.scene == SC_OTA_WIFI) {
+            if (ota_wifi_take_failed()) {
+                toast("UPDATE FAILED");
+            }
+            if (ota_wifi_done()) {
+                if (s.ota_restart_ms == 0) {
+                    s.ota_restart_ms = now + V2_OTA_RESTART_MS;
+                }
+                if (time_due(now, s.ota_restart_ms)) {
+                    esp_restart();
+                }
+            } else if (s.status.connected && !ota_wifi_busy()) {
+                ota_scene_leave();
+                toast("MODULE CONNECTED");
+            }
+        } else if (!s.monitor && !s.status.connected && !s.slide_active &&
+                   s.scene != SC_SPLASH &&
+                   (uint32_t)(now - s.last_input_ms) >= V2_OTA_IDLE_MS) {
+            ota_scene_enter(now);
         }
 
         const bool val_anim =
@@ -5481,12 +5630,13 @@ static void v2_ui_task(void *arg)
             s.pad_dur != 0 && (uint32_t)(now - s.pad_t0) < s.pad_dur;
         // page transitions and the flows run at the fastest gate; the
         // one-shot row / value animations keep their 12 ms pacing
+        const bool ota_busy = s.scene == SC_OTA_WIFI && ota_wifi_busy();
         const uint32_t frame_ms =
             (val_anim || row_anim || prof_anim)
                 ? V2_UI_ANIM_FRAME_MS
                 : ((s.slide_active || hatch_flow || ant_flow || pad_flow)
                        ? V2_UI_FLOW_FRAME_MS
-                       : V2_UI_FRAME_MS);
+                       : (ota_busy ? V2_OTA_PROGRESS_MS : V2_UI_FRAME_MS));
         // a flow-only frame skips draw_scene, so re-sync the whole panel
         // every V2_UI_FLOW_SYNC_MS to pick up anything else that changed
         const bool flow_sync =

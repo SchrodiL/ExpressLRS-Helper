@@ -5,6 +5,7 @@
 
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "esp_task_wdt.h"
 #include "nvs_flash.h"
@@ -97,6 +98,12 @@ void board_app_main(void)
 	                                         crsf_driver_get_current_period_ms() * 1000));
 
 	v2_ui_start();
+
+	// A freshly flashed OTA image boots in PENDING_VERIFY when rollback is
+	// enabled; confirm it once the display and the tasks came up.
+	if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+		ESP_LOGI(TAG, "OTA image marked valid");
+	}
 
 	ESP_LOGI(TAG, "tasks started: crsf(prio5) + ui(prio2)");
 }
