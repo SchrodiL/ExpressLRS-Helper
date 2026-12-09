@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CRSF2（PL18 Ultra）↔ ELRS 高频头 兼容性问题汇总</title>
+<style>
+  @page { size: A4; margin: 15mm 13mm 16mm 13mm; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Microsoft YaHei", "Segoe UI", "PingFang SC", sans-serif;
+    font-size: 10pt; line-height: 1.6; color: #1c1c1e; margin: 0;
+  }
+  h1 { font-size: 20pt; margin: 0 0 2mm; letter-spacing: 0.5px; }
+  .subtitle { color: #6b6b70; font-size: 10.5pt; margin: 0 0 4mm; }
+  .rule { height: 3px; background: linear-gradient(90deg, #c2410c, #e7b38f 60%, #eee 100%); margin: 0 0 5mm; }
+  h2 { font-size: 13.5pt; margin: 7mm 0 2.5mm; padding-bottom: 1.5mm; border-bottom: 1.5px solid #d9d2c8; color: #a33b0b; }
+  h3 { font-size: 11.5pt; margin: 5mm 0 2mm; }
+  p { margin: 0 0 2.2mm; }
+  ul, ol { margin: 0 0 2.5mm; padding-left: 5.5mm; }
+  li { margin: 0 0 1.2mm; }
+  .box { background: #faf7f3; border: 1px solid #e6ddd2; border-radius: 4px; padding: 3mm 4mm; margin: 0 0 4mm; }
+  .box .label { font-weight: 700; color: #a33b0b; }
+  table { border-collapse: collapse; width: 100%; margin: 1.5mm 0 3.5mm; font-size: 9.2pt; }
+  th, td { border: 1px solid #c9c4bc; padding: 1.6mm 2.2mm; vertical-align: top; text-align: left; }
+  th { background: #f0ece6; font-weight: 700; }
+  td.k { width: 24%; font-weight: 600; background: #faf9f7; }
+  code, .ref { font-family: Consolas, "Cascadia Mono", monospace; font-size: 8.8pt; background: #f2f2f4; padding: 0 1px; border-radius: 2px; word-break: break-all; }
+  .ref { color: #52525b; }
+  pre { background: #f5f5f6; border: 1px solid #e2e2e4; border-radius: 4px; padding: 3mm 4mm; font-family: Consolas, "Cascadia Mono", monospace; font-size: 8.8pt; line-height: 1.5; white-space: pre-wrap; margin: 1.5mm 0 3.5mm; }
+  .tag { display: inline-block; background: #c2410c; color: #fff; border-radius: 3px; padding: 0.4mm 2mm; font-size: 9pt; font-weight: 700; margin-right: 1.5mm; }
+  .note { color: #6b6b70; font-size: 9pt; }
+  h2, h3 { page-break-after: avoid; }
+  table, pre { page-break-inside: avoid; }
+</style>
+</head>
+<body>
+
+<h1>CRSF2（PL18 Ultra）↔ ELRS 高频头 兼容性问题汇总</h1>
+<p class="subtitle">复查与反馈稿 · 2026-12-09</p>
+<div class="rule"></div>
+
+<div class="box">
+  <p><span class="label">复查依据：</span>《PL18 Ultra CRSF2 链路协议》（仓库 <span class="ref">CRSF2.md</span>）；ExpressLRS 4.1.0 源码；EdgeTX 2.12.0 源码；ESP-IDF v6.0 头文件（<span class="ref">esp_hal_uart/include/hal/uart_types.h</span>）。</p>
+  <p>以下问题按“阻断顺序”排列：先列已经完全一致、不属于问题的项目，再列问题本身。</p>
+</div>
+
+<h2>一、先确认：完全一致、不是问题的部分</h2>
+
+<table>
+  <tr><th style="width:15%">项目</th><th style="width:34%">PL18 CRSF2</th><th style="width:38%">ELRS 4.1.0</th><th style="width:13%">结论</th></tr>
+  <tr><td>帧结构</td><td><code>[地址][长度 L][类型][数据][CRC]</code>，L = 数据 + 2</td><td>同（<code>CRSF_FRAME_SIZE = payload + 2</code>）</td><td>一致</td></tr>
+  <tr><td>CRC</td><td>CRC-8，多项式 0xD5，覆盖类型到数据</td><td>同</td><td>一致</td></tr>
+  <tr><td>0x16 通道帧</td><td>26 字节，11-bit 低位在前，992 为中立位</td><td><code>crsf_build_rc_frame</code> 逐字节一致</td><td>一致</td></tr>
+  <tr><td>0x14 链路统计</td><td>10 字节：上行 RSSI1/RSSI2/LQ/SNR、天线/RF/功率、下行 RSSI/LQ/SNR</td><td><code>crsfLinkStatistics_t</code>（<span class="ref">ExpressLRS-4.1.0/src/include/crsf_protocol.h:394</span>）同</td><td>一致</td></tr>
+  <tr><td>0x08 电池</td><td>8 字节大端：电压 0.1 V、电流 0.1 A、容量 mAh、百分比</td><td><code>crsf_sensor_battery_t</code>（<span class="ref">crsf_protocol.h:274-280</span>）同</td><td>一致</td></tr>
+  <tr><td>极性</td><td>收发均不反相</td><td>ELRS 自动尝试两种极性（<span class="ref">CRSFHandset.cpp:448-460</span> 的 <code>UARTinverted</code> 反转）</td><td>能对齐，不是障碍</td></tr>
+  <tr><td>通道帧首字节</td><td>0xEE</td><td>ELRS 接收端接受 0xEE 或 0xC8（<span class="ref">CRSFHandset.cpp:222</span>）</td><td>下行兼容</td></tr>
+</table>
+
+<p>也就是说：<b>下行通道方向在帧层面没有障碍，问题全部集中在“收 0x16”的串口层和“回传”的帧头/时序上。</b></p>
+
+<h2>二、问题清单（按阻断顺序）</h2>
+
+<h3><span class="tag">P1</span>停止位 0.5 —— 根因，阻断一切</h3>
+<table>
+  <tr><td class="k">PL18 要求</td><td>0.5 停止位（<span class="ref">CRSF2.md:17</span>）</td></tr>
+  <tr><td class="k">ELRS 实际</td><td>写死 <code>SERIAL_8N1</code>（<span class="ref">ExpressLRS-4.1.0/src/lib/Handset/CRSFHandset.cpp:64</span>）</td></tr>
+  <tr><td class="k">硬件限制</td><td>ESP32 UART 只有 1 / 1.5 / 2 停止位（<span class="ref">esp_hal_uart/include/hal/uart_types.h:67-72</span>），ESP8266/8285 同系</td></tr>
+  <tr><td class="k">机理</td><td>8N1 接收端在第 9.5 位采停止位，而 0.5 停止位的下一字节起始位正好从第 9.5 位开始 → 每字节 frame error → 字节错位/丢失 → CRC 全错 → <code>controllerConnected</code> 永不置位，模块“看不到遥控”</td></tr>
+  <tr><td class="k">TBS 为何能</td><td>STM32 USART 的 <code>CR2.STOP</code> 原生支持 0.5</td></tr>
+  <tr><td class="k">置信度</td><td>高（枚举与 ELRS 配置均已核对）</td></tr>
+</table>
+
+<h3><span class="tag">P2</span>回传帧首字节：0xC8 vs 0xEA —— 独立问题，阻断遥测</h3>
+<table>
+  <tr><td class="k">PL18 要求</td><td>回传帧地址 <b>0xEA</b>（<span class="ref">CRSF2.md:31</span>，示例帧 <code>EA 0C 14 …</code>、<code>EA 0A 08 …</code>，<span class="ref">CRSF2.md:69-70</span>）</td></tr>
+  <tr><td class="k">ELRS 实际</td><td>所有回传帧首字节固定 <b>0xC8</b>：<code>#define CRSF_SYNC_BYTE 0xC8</code>（<span class="ref">crsf_protocol.h:31</span>）；链路统计与电池等帧统一由 <code>SetHeaderAndCrc</code> 写首字节（<span class="ref">CRSFRouter.cpp:103</span>，<code>makeLinkStatisticsPacket</code> 在 :118）；转发帧（<span class="ref">CRSFHandset.cpp:125</span>，注释明说“串口 CRSF 一律 0xC8”）</td></tr>
+  <tr><td class="k">为什么在 EdgeTX 上没暴露</td><td>EdgeTX 同时接受 0xEA 和 0xC8（<span class="ref">edgetx-2.12.0/radio/src/pulses/crossfire.cpp:237</span>）</td></tr>
+  <tr><td class="k">规范层面</td><td>TBS CRSF 规范本身说 sync byte 可以是 0xC8 / 0x00 / 设备地址三选一（<span class="ref">crsf.md:162-165</span>），所以 ELRS 不算违规；问题是 PL18 文档只定义 0xEA</td></tr>
+  <tr><td class="k">后果</td><td>若 PL18 严格按文档校验首字节，0x14 / 0x08 及所有参数/设备信息扩展帧全部被丢弃；通道不受影响（那是 0xEE，方向相反）</td></tr>
+  <tr><td class="k">置信度</td><td>中——文档明确 0xEA，但没说明 PL18 是否像 EdgeTX 那样宽容，这是目前最大的未知项</td></tr>
+</table>
+
+<h3><span class="tag">P3</span>半双工放线时机 —— 独立问题，直接毁掉回传帧头</h3>
+<table>
+  <tr><td class="k">PL18 规则</td><td>从开始发送计时，第 4 个 200 µs 节拍（<b>800 µs</b>）才释放 TX（<span class="ref">CRSF2.md:21-23</span>）</td></tr>
+  <tr><td class="k">ELRS 实际</td><td>收完整帧、CRC 通过后立刻 <code>handleOutput()</code> → <code>duplex_set_TX()</code>（<span class="ref">CRSFHandset.cpp:331</span>），无任何等待</td></tr>
+  <tr><td class="k">时间账</td><td>26 字节 × 9.5 bit ÷ 416000 ≈ <b>594 µs</b> 帧结束，ELRS 随即驱动线路；与 PL18 对撞 <b>≈206 µs ≈ 9 字节</b></td></tr>
+  <tr><td class="k">后果</td><td>0x14 帧总共 14 字节，首字节 + 长度 + 类型 + 部分数据正好撞在冲突区里 → CRC 必错；ELRS 默认每 240 ms 发一次链路统计（<span class="ref">ExpressLRS-4.1.0/src/lib/OPTIONS/options.cpp:182</span>），每次重演</td></tr>
+  <tr><td class="k">附加事实</td><td>ELRS 的 <code>duplex_set_TX()</code> 是 GPIO 推挽输出 + 矩阵路由（<span class="ref">CRSFHandset.cpp:386-400</span>），不是开漏，双方同时驱动是实打实的对驱</td></tr>
+  <tr><td class="k">置信度</td><td>中高——ELRS 侧时序确定，800 µs 来自 PL18 文档</td></tr>
+</table>
+
+<h3><span class="tag">P4</span>波特率 416000 不在 ELRS 的检测表 —— 放大器</h3>
+<ul>
+  <li><code>TxToHandsetBauds = {400000, 115200, 5250000, 3750000, 1870000, 921600, 2250000}</code>（<span class="ref">CRSFHandset.cpp:42</span>），<b>没有 416000，也没有 420000</b>。</li>
+  <li>自动波特率测量后取最近值并 <code>Port.updateBaudRate()</code>（<span class="ref">CRSFHandset.cpp:577</span>），416k 会落到 <b>400000</b>，偏差 4%。</li>
+  <li>单独不致命（每字节重新同步，4% 在容差内），但它把 P1 的停止位采样余量和 P3 的对撞窗口一起压紧。</li>
+</ul>
+
+<h3><span class="tag">P5</span>ELRS 固件/平台整体没有 CRSF2</h3>
+<ul>
+  <li>无 0.5 停止位配置路径、无 0xEA 回传寻址、无 800 µs 延迟；串口时序按 10 bit/字节写死。</li>
+  <li>ELRS 支持的平台只有 ESP32 / ESP32-S3 / ESP32-C3 / ESP8266（<span class="ref">ExpressLRS-4.1.0/src/targets/</span>），<b>没有 STM32 目标</b>——所以“换个能配 0.5 停止位的 MCU”在 ELRS 硬件体系里不存在现成选项。</li>
+  <li>CRSF2 是 TBS/PL18 系的私有串口层变体；公开 CRSF 规范、EdgeTX、ELRS 都走 8N1，ELRS 没有实现动机（串口不是链路瓶颈）。</li>
+</ul>
+
+<h2>三、文档层面的问题（不是 ELRS，但影响判断）</h2>
+
+<table>
+  <tr><th style="width:9%">编号</th><th style="width:22%">位置</th><th>问题</th></tr>
+  <tr><td>D1</td><td><span class="ref">CRSF2.md:119</span></td><td>建议改用 <code>UART_STOP_BITS_0_5</code>——ESP-IDF v6.0 没有这个枚举，这条路不存在</td></tr>
+  <tr><td>D2</td><td><span class="ref">CRSF2.md:118</span></td><td>“停止位 0.5 一般不影响接收”——恰恰相反，这是 ELRS 收不到 0x16 的根因</td></tr>
+  <tr><td>D3</td><td><span class="ref">CRSF2.md:73-76</span>、<span class="ref">168-173</span></td><td>两个 0x14 示例帧按文档自己的 CRC 规则都算不过（应为 0x19 / 0x5B，帧内是 0x3B / 0x88）；待机值文档写 0xFF、示例是 0x1F。示例不是真实抓包，只能当字段说明用</td></tr>
+  <tr><td>D4</td><td>—</td><td>文档没有说明 PL18 是否容忍 0xC8 首字节——这直接决定 P2 是“致命”还是“无害”，是目前唯一需要实测确认的关键点</td></tr>
+</table>
+
+<h2>四、失败链与现象对应</h2>
+
+<pre>P1 停止位 0.5
+  └→ 0x16 每字节 frame error → CRC 全错 → 模块认不到遥控（"完全用不了"）
+       └→（假设 P1 被 RMT/波特率偏移绕过）
+            ├→ P2 回传首字节 0xC8 ≠ 0xEA → PL18 若严格则遥测被丢
+            ├→ P3 594 µs 抢线 vs 800 µs 放线 → 回传帧头被对撞毁掉
+            └→ P4 400k vs 416k → 放大上面两条
+                  └→ 现象："能遥控、没遥测"</pre>
+
+<table>
+  <tr><th style="width:44%">观察到的现象</th><th>对应问题</th></tr>
+  <tr><td>模块完全认不到遥控、无任何数据</td><td>P1</td></tr>
+  <tr><td>停止位解决后，控制正常但遥测全无</td><td>P2 和/或 P3（二选一或叠加）</td></tr>
+  <tr><td>EdgeTX 上一切正常</td><td>ELRS 按 EdgeTX 的宽容约定实现，0xC8 在 EdgeTX 白名单里</td></tr>
+  <tr><td>TBS 模块正常</td><td>STM32 原生 0.5 停止位 + TBS 按 0xEA/800 µs 实现</td></tr>
+</table>
+
+<p class="note">— 文档结束 —</p>
+
+</body>
+</html>
