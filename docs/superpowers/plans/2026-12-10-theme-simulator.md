@@ -15,7 +15,7 @@
 - Target: `esp32c3`, 4 MB flash, 160 MHz, **no PSRAM**, **no FPU** — no floating point in per-pixel paths.
 - Build: `idf.py build` must pass from a clean checkout. Project path must stay ASCII-only (ccache/kconfgen crash on non-ASCII paths).
 - Build env on this machine: `$env:IDF_TOOLS_PATH="C:\esp\espressif"; $env:IDF_PATH="C:\esp\esp-idf"; $env:PYTHONIOENCODING="utf-8"; $env:PYTHONUTF8="1"; & C:\esp\esp-idf\export.ps1`
-- Existing RAM budget: framebuffer `s_fb` is 64.8 KB (`240*135*2`). New peak RAM must stay under **+20 KB**.
+- Existing RAM budget: framebuffer `s_fb` is 64.8 KB (`240*135*2`). **Static DRAM is already 293,276 / 321,296 bytes (28,020 free, measured in Task 5)** — do not add large static buffers. The 32.4 KB background/animation index buffer must be heap-allocated on first use and shared between background and animation.
 - Assets partition: offset `0x360000`, size `0xA0000`, type `data`, subtype `0x40`.
 - Asset container: magic `0x41524C45` ("ELRA"), version `1`, little-endian, entries 4-byte aligned.
 - Quantization default 8bpp; 4bpp selectable. Scaling default `cover`.
@@ -1054,7 +1054,7 @@ Expose the helper as `uint16_t v2_anim_frame_for(uint16_t fps_x10, uint32_t elap
 
 - [ ] **Step 2: Add the decode cache**
 
-Keep one `static uint8_t s_anim_indices[LCD_H_RES * LCD_V_RES];` and a `static int s_last_frame = -1;`. Decode only when the computed frame differs from `s_last_frame`.
+**Do not add another static buffer** — static DRAM has only ~28 KB free (measured). Reuse the heap-allocated index buffer that Task 5 created for backgrounds (`s_bg_indices` / its accessor) and the `s_last_frame` counter. Keep the invariant: one decoded frame buffer per device, shared by background and animation. Decode only when the computed frame differs from `s_last_frame`.
 
 - [ ] **Step 3: Paint from `paint_background()`**
 
