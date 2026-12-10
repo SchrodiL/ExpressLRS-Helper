@@ -73,6 +73,10 @@ static bool install_atlas(const uint8_t *atlas, size_t len)
     if (h.glyph_h != V2_FONT_BUILTIN_H) {
         return false;
     }
+    /* baseline is reserved space that must carry the same 7 px cell value. */
+    if (h.baseline != V2_FONT_BUILTIN_H) {
+        return false;
+    }
     if (h.bpp != 1u && h.bpp != 2u && h.bpp != 4u) {
         return false;
     }

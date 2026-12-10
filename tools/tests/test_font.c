@@ -227,6 +227,11 @@ void test_font(void)
     TEST_ASSERT(v2_font_active() == false);
 
     build_ab_atlas();
+    g_blob[2] = 0;  /* baseline must be exactly 7 */
+    v2_font_test_set_atlas(g_blob, sizeof(g_blob));
+    TEST_ASSERT(v2_font_set_active(0) == false);
+
+    build_ab_atlas();
     g_blob[0] = 0;  /* version must be exactly 1 */
     v2_font_test_set_atlas(g_blob, sizeof(g_blob));
     TEST_ASSERT(v2_font_set_active(0) == false);
