@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "nvs.h"
@@ -23,8 +24,10 @@
 #include "ota_wifi.h"
 
 #include "qrcodegen.h"
+#include "v2_assets.h"
 #include "v2_config.h"
 #include "v2_display.h"
+#include "v2_image.h"
 #include "v2_key.h"
 
 static const char *TAG = "ui";
@@ -217,6 +220,14 @@ typedef struct {
 } ui_state_t;
 
 static ui_state_t s;
+
+// One decoded 240x135 frame of palette indices, allocated from the heap the
+// first time a scene maps a background. A static array would overflow
+// dram0_0_seg by ~4.5 KB; the runtime heap has ~100 KB from _heap_start, so
+// the plan's 32.4 KB budget fits here without touching the static image.
+static uint8_t *s_bg_indices;
+static int8_t s_bg_entry = -1;
+static bool s_bg_active;
 
 static void draw_stredit(void);
 
@@ -930,11 +941,84 @@ static void draw_graph(int x, int y, int w, int h, const uint8_t *hist,
     }
 }
 
+// ---------------------------------------------------------------- background
+
+// Task 8 replaces these with v2_theme_scene_bg()/v2_theme_scene_dim().
+static uint8_t scene_bg_placeholder(const scene_t scene)
+{
+    (void)scene;
+    return 0xFF;
+}
+
+static uint8_t scene_dim_placeholder(const scene_t scene)
+{
+    (void)scene;
+    return 0;
+}
+
+/*
+ * Paint the scene backdrop before the page draws its own content. The decoded
+ * frame lives on the heap: a 32.4 KB array in .bss overflows dram0_0_seg by
+ * about 4.5 KB, while the runtime heap has ~100 KB from _heap_start. Lazy
+ * allocation means a device with no background mapped never pays for it. A
+ * missing or undecodable image leaves s_bg_active false so the page clears
+ * itself as before.
+ */
+static void paint_background(void)
+{
+    v2_display_clear(V2_BG);
+    s_bg_active = false;
+
+    const uint8_t index = scene_bg_placeholder(s.scene);
+    if (index == 0xFF || !v2_assets_ready()) {
+        return;
+    }
+
+    const v2_asset_entry_t *e = v2_assets_find(V2_ASSET_IMAGE, index);
+    if (e == NULL) {
+        return;
+    }
+
+    if (s_bg_indices == NULL) {
+        s_bg_indices = heap_caps_malloc(LCD_H_RES * LCD_V_RES,
+                                        MALLOC_CAP_8BIT);
+        if (s_bg_indices == NULL) {
+            return;
+        }
+        s_bg_entry = -1;
+    }
+
+    if (s_bg_entry != (int8_t)index) {
+        if (!v2_image_decode(e, s_bg_indices, LCD_H_RES * LCD_V_RES)) {
+            s_bg_entry = -1;
+            return;
+        }
+        s_bg_entry = (int8_t)index;
+    }
+
+    const uint16_t *palette = v2_image_palette(e);
+    if (palette == NULL) {
+        return;
+    }
+
+    v2_image_blit_dim(s_bg_indices, e->width, e->height, palette, 0, 0,
+                      scene_dim_placeholder(s.scene));
+    s_bg_active = true;
+}
+
+// Page draw functions clear the framebuffer unless the background already did.
+static void clear_page(void)
+{
+    if (!s_bg_active) {
+        v2_display_clear(V2_BG);
+    }
+}
+
 // ---------------------------------------------------------------- scenes
 
 static void draw_dash(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     const bool fresh = link_fresh();
     const bool have_module = s.status.connected || fresh;
     crsf_param_field_t f;
@@ -1046,7 +1130,7 @@ static void draw_link_column(int x0, int x1, const char *label, bool fresh,
 
 static void draw_link(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     const bool fresh = link_fresh();
 
     v2_display_fill(5, 6, 7, 7, fresh ? V2_RED : V2_ORANGE);
@@ -1076,7 +1160,7 @@ static void draw_link(void)
 
 static void draw_scope(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     const bool fresh = link_fresh();
 
     v2_display_fill(5, 6, 7, 7, fresh ? V2_RED : V2_ORANGE);
@@ -1105,7 +1189,7 @@ static void draw_scope(void)
 
 static void draw_hops(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     v2_display_fill(5, 6, 7, 7, V2_RED);
     v2_display_text(16, 2, "HOPS", 2, V2_WHITE);
     draw_ant_icon(224, 5);
@@ -1539,7 +1623,7 @@ static int wrap_name(const char *name, int max_chars, char out[][24], int max_li
 
 static void draw_device(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     const bool module_ok = s.status.connected;
 
     // No header bar: the name block owns the top of the screen.
@@ -2393,7 +2477,7 @@ static void draw_quick_carousel(int rows)
 
 static void draw_quick(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     // orange rule down the left edge: 6 px in, 4 px clear top and bottom,
     // 1 px wide
     v2_display_fill(6, 4, 1, LCD_V_RES - 8, V2_ORANGE);
@@ -2454,7 +2538,7 @@ static void model_row_value(int row, char *out, size_t len)
 
 static void draw_model(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     // orange rule down the left edge, as on the settings pages
     v2_display_fill(6, 4, 1, LCD_V_RES - 8, V2_ORANGE);
 
@@ -2731,7 +2815,7 @@ static void bind_word_line(int x, int y, int w, const char *t, int scale, v2_col
 
 static void draw_binding(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     const bool uid_ok = module_uid_supported();
     const int sel = uid_ok ? s.bind_sel : 1;
 
@@ -2799,7 +2883,7 @@ static const char *keypad_label(int i)
 
 static void draw_keypad(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
 
     // six phrase slots on the top strip
     const int adv = 18;
@@ -2870,7 +2954,7 @@ static void keypad_press(void)
 
 static void draw_menu(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     draw_corner_brackets();
     dotted_vline(4, 8, 118, 2, 4, V2_G1);
 
@@ -2964,7 +3048,7 @@ static void format_edit_value(char *out, size_t n)
 
 static void draw_value(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     v2_display_text_clip(6, 2, 196, s.edit_field.name, 2, V2_WHITE);
 
     char cnt_cur[12];
@@ -3105,7 +3189,7 @@ static void draw_value(void)
 
 static void draw_bind(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     v2_display_fill(8, 16, 6, 6, V2_RED);
     v2_display_text(8, 26, "BINDING", 3, V2_WHITE);
 
@@ -3178,7 +3262,7 @@ static int draw_qr_block(const char *text)
 
 static void draw_wifi(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
 
     const int qx = 6;
     const int qw = draw_qr_block("WIFI:T:WPA;S:ExpressLRS TX;P:expresslrs;;");
@@ -3211,7 +3295,7 @@ static void draw_wifi(void)
 // upload progress and the page is locked while an upload runs.
 static void draw_ota_wifi(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
 
     const int qx = 6;
     const int qw = draw_qr_block("WIFI:T:WPA;S:" OTA_WIFI_SSID
@@ -3399,7 +3483,7 @@ static void draw_gamepad_icon(uint32_t now)
 
 static void draw_ble_status(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
 
     // title with a short orange dash either side, the group centred
     const int title_w = v2_display_text_width("GAMEPAD", 4);
@@ -4117,7 +4201,7 @@ static void profile_label(int x, int y, const char *text, v2_color_t color)
 
 static void draw_profile(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
 
     // three rounded cards with a 3 px gap; "PROFILE" is condensed to fit
     const int w = 78;
@@ -4161,7 +4245,7 @@ static void draw_profile(void)
 
 static void draw_profile_slot(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
 
     const bool valid = s_prof_valid[s.profile_slot] != 0;
     if (valid) {
@@ -4214,7 +4298,7 @@ static void draw_profile_slot(void)
 
 static void draw_profile_confirm(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
 
     if (s_apply_active) {
         v2_display_text_center(30, "APPLYING", 3, V2_ORANGE);
@@ -4256,7 +4340,7 @@ static void draw_profile_confirm(void)
 
 static void draw_mon_home(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     const bool fresh = monitor_fresh();
     const bool rf = link_fresh();
 
@@ -4311,7 +4395,7 @@ static void draw_mon_home(void)
 
 static void draw_mon_stats(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     draw_topbar("STATS", V2_ORANGE, "", V2_G3);
 
     char baud[10];
@@ -4346,7 +4430,7 @@ static void draw_mon_stats(void)
 
 static void draw_mon_channels(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     draw_topbar("CHANNELS", V2_ORANGE, "", V2_G3);
 
     if (!rc_fresh()) {
@@ -4372,7 +4456,7 @@ static void draw_mon_channels(void)
 
 static void draw_mon_raw(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     draw_topbar("SNIFFER", V2_ORANGE, "", V2_G3);
 
     if (!s.mon.total_frames) {
@@ -4421,6 +4505,8 @@ static void draw_splash(void)
 
 static void draw_scene(void)
 {
+    paint_background();
+
     switch (s.scene) {
     case SC_SPLASH: draw_splash(); break;
     case SC_DASH: draw_dash(); break;
@@ -4702,7 +4788,7 @@ static void save_string(void)
 
 static void draw_stredit(void)
 {
-    v2_display_clear(V2_BG);
+    clear_page();
     v2_display_text_clip(6, 2, 190, s.edit_field.name, 2, V2_WHITE);
     v2_display_text_right(236, 2, "STRING", 1, V2_G3);
     v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
