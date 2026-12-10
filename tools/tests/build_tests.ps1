@@ -18,6 +18,7 @@ $candidates = @(
     "$root\tools\tests\test_image.c",
     "$root\tools\tests\test_font.c",
     "$root\tools\tests\test_theme.c",
+    "$root\tools\tests\host_stubs.c",
     "$root\tools\tests\test_main.c"
 )
 
