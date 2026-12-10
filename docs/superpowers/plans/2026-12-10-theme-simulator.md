@@ -530,7 +530,9 @@ git commit -m "feat(v2): add assets data partition at 0x360000"
   - `const uint16_t *v2_image_palette(const v2_asset_entry_t *e)` — pointer to the palette inside the entry payload (256 or 16 entries)
   - `bool v2_image_decode_frame(const v2_asset_entry_t *e, uint16_t frame, uint8_t *dst, size_t dst_len)` — same as decode but for an arbitrary frame index, clamped
 
-**Palette layout in payload:** first `palette_count * 2` bytes are RGB565 little-endian, then the index data (raw or RLE).
+**Palette layout in payload:** first `palette_count * 2` bytes are RGB565 little-endian, then the index data (raw or RLE). `palette_count` comes from **`e->flags`**: `0` means nominal (256 for PAL8/PAL8_RLE, 16 for PAL4/PAL4_RLE); non-zero is the actual count and must not exceed nominal. `flags > nominal` or `palette_count*2 > e->length` is a hard reject — **never infer the count from payload length** (breaks under RLE/multi-frame and hides truncation).
+
+**Frame framing:** every RLE frame, **including frame 0**, has a 4-byte little-endian length prefix. There is no unprefixed-frame special case.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1157,6 +1159,11 @@ These sizes were corrected during Task 2: the earlier draft said 32/32 and a CRC
 - [ ] **Step 4: Implement `palette.js`**
 
 Median cut on the RGB histogram, then nearest-colour lookup in RGB565 space. Dithering is Floyd–Steinberg in 8-bit RGB before the nearest lookup. `rleEncode` emits `[count<=255][value]` pairs and must be decodable by `v2_image.c`'s RLE path.
+
+**Two packer rules that must match the firmware exactly**, both settled during Task 4 review:
+
+1. Write the actual palette size into the entry's `flags` field. Do not rely on the reader inferring it, and do not write `0` unless the palette really is the nominal 256 (PAL8) or 16 (PAL4).
+2. Every animation frame's RLE stream — **including frame 0** — is prefixed with a 4-byte little-endian length. There is no unprefixed first frame.
 
 - [ ] **Step 5: Run tests, expect pass**
 
