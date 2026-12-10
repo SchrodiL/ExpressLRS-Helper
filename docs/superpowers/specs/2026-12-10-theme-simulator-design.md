@@ -83,9 +83,9 @@ typedef struct {
     uint16_t version;
     uint16_t entry_count;
     uint32_t total_len;      // 含头部
-    uint32_t crc32;          // 覆盖 entry_count 之后到 total_len
+    uint32_t crc32;          // 覆盖除本字段外的整个文件（[0..12) + [16..total_len)）
     uint32_t reserved[3];
-} v2_asset_header_t;
+} v2_asset_header_t;         // 28 字节，crc32 位于偏移 12
 
 typedef struct {
     uint8_t  type;       // 见下
@@ -99,7 +99,7 @@ typedef struct {
     uint16_t fps_x10;     // 动画帧率 ×10
     char     name[16];
     uint32_t reserved;
-} v2_asset_entry_t;      // 32 字节
+} v2_asset_entry_t;      // 40 字节，字段偏移固定（name=20, reserved=36）
 
 typedef enum {
     V2_ASSET_THEME = 0,   // 主题配置（菜单顺序、配色、页面→背景映射）

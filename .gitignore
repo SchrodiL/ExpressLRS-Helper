@@ -90,3 +90,7 @@ TBS agent/
 elrs.lua
 .devcontainer/
 preview/
+
+# Superpowers SDD scratch workspace (ledger, briefs, review packages)
+.superpowers/
+

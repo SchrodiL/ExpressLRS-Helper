@@ -363,7 +363,7 @@ void v2_assets_test_set_blob(const uint8_t *blob, size_t len);
 
 - [ ] **Step 4: Implement `v2_assets.c`**
 
-Key points the implementer must get right: `__attribute__((weak))` is not needed — instead compile-time switch on `#ifdef ESP_PLATFORM` for the partition path and use the test blob otherwise. CRC32 is standard IEEE 802.3 (poly `0xEDB88320`, reflected), computed over bytes `[entry_count_offset .. total_len)`, i.e. skipping `magic`, `version`, `entry_count`? **No** — compute over the whole buffer after the 16-byte header field set, and skip the `crc32` field itself. Simplest correct rule to implement: CRC covers `blob[0 .. 16)` plus `blob[20 .. total_len)`.
+Key points the implementer must get right: `__attribute__((weak))` is not needed — instead compile-time switch on `#ifdef ESP_PLATFORM` for the partition path and use the test blob otherwise. CRC32 is standard IEEE 802.3 (poly `0xEDB88320`, reflected, init `0xFFFFFFFF`, final complement). The `crc32` field sits at offset 12, so the rule is: CRC covers `blob[0..12)` plus `blob[16..total_len)`. Known-answer vector: CRC32 of ASCII `123456789` is `0xCBF43926` — assert this in the test so a wrong polynomial is caught immediately.
 
 ```c
 #include "v2_assets.h"
@@ -1150,7 +1150,9 @@ Expected: FAIL — cannot find `../js/format.js`.
 
 - [ ] **Step 3: Implement `format.js`**
 
-Header layout must byte-match `v2_asset_header_t` and `v2_asset_entry_t` in `v2_assets.h`: 32-byte header (`magic u32`, `version u16`, `entry_count u16`, `total_len u32`, `crc32 u32`, `reserved u32[3]`), then 32-byte entries (`type u8`, `format u8`, `flags u16`, `offset u32`, `length u32`, `width u16`, `height u16`, `frame_count u16`, `fps_x10 u16`, `name char[16]`, `reserved u32`), then 4-byte-aligned payloads. CRC must match the C rule: over `bytes[0..16)` plus `bytes[20..total_len)`.
+Header layout must byte-match `v2_asset_header_t` and `v2_asset_entry_t` in `v2_assets.h`: **28-byte header** (`magic u32` @0, `version u16` @4, `entry_count u16` @6, `total_len u32` @8, `crc32 u32` @12, `reserved u32[3]` @16), then **40-byte entries** (`type u8` @0, `format u8` @1, `flags u16` @2, `offset u32` @4, `length u32` @8, `width u16` @12, `height u16` @14, `frame_count u16` @16, `fps_x10 u16` @18, `name char[16]` @20, `reserved u32` @36), then 4-byte-aligned payloads. CRC covers `bytes[0..12)` plus `bytes[16..total_len)` — i.e. everything except the 4-byte `crc32` field. Known-answer vector: CRC32 of ASCII `123456789` is `0xCBF43926`.
+
+These sizes were corrected during Task 2: the earlier draft said 32/32 and a CRC range of `[0..16)`+`[20..)`, which does not match the declared field lists. `sizeof` was verified with host gcc: header 28, entry 40, `crc32` at offset 12.
 
 - [ ] **Step 4: Implement `palette.js`**
 
