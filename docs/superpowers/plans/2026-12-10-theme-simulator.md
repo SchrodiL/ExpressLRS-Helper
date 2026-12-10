@@ -703,7 +703,7 @@ git commit -m "feat(v2): paint theme background behind UI pages"
   - `bool v2_font_set_active(uint16_t font_index)` — selects a mapped font; false falls back to built-in
   - `bool v2_font_active(void)`
   - `int v2_font_advance(char c, int scale)` — advance in pixels for `c` at `scale`
-  - `int v2_font_text_width(const char *text, int scale)` — mirrors today's `n*adv - last_pixel_w` rule
+  - `int v2_font_text_width(const char *text, int scale)` — returns `Σadv − adv_last + width_last*pixel_w(scale)`. For the built-in 5x7 this equals the old `n*adv - last_pixel_w` exactly.
   - `void v2_font_draw(int x, int y, const char *text, int scale, v2_color_t color)` — renders through the framebuffer
 
 - [ ] **Step 1: Write the failing test**
@@ -721,13 +721,13 @@ void test_font(void)
     v2_font_set_active(0);
     TEST_ASSERT(v2_font_active() == false);
     TEST_ASSERT(v2_font_advance('A', 2) == 12);          /* CHAR_ADVANCE * scale */
-    TEST_ASSERT(v2_font_text_width("AB", 2) == 24 - 2);  /* n*adv - last_pixel_w */
+    TEST_ASSERT(v2_font_text_width("AB", 2) == 24 - 2);  /* built-in: Σadv - adv + w*pw */
 
     /* proportional font: 'A' advance 9, 'B' advance 7 */
     memset(g_blob, 0, sizeof(g_blob));
     v2_font_hdr_t h;
     memset(&h, 0, sizeof(h));
-    h.glyph_h = 12;
+    h.glyph_h = 7;   /* atlases must be 7 px tall; bigger type uses scale */
     h.baseline = 10;
     h.first_char = 'A';
     h.glyph_count = 2;
@@ -747,7 +747,8 @@ void test_font(void)
     TEST_ASSERT(v2_font_active() == true);
     TEST_ASSERT(v2_font_advance('A', 2) == 18);
     TEST_ASSERT(v2_font_advance('B', 2) == 14);
-    TEST_ASSERT(v2_font_text_width("AB", 2) == 18 + 14 - 2);
+    /* Σadv - adv_last + width_last*pw = (9+7) - 7 + 5*2 = 19 */
+    TEST_ASSERT(v2_font_text_width("AB", 2) == 19);
 
     /* glyph outside the atlas -> built-in fallback for that char only */
     TEST_ASSERT(v2_font_advance('Z', 2) == 12);
@@ -801,12 +802,13 @@ void v2_font_test_set_atlas(const uint8_t *atlas, size_t len);
 
 Rules:
 
-- When no atlas is active, every function must reproduce today's numbers exactly: advance `6 * scale` (and `12` at scale 1), width `n*adv - last_pixel_w` where `last_pixel_w` is `2` at scale 1 and `scale` otherwise.
+- When no atlas is active, every function must reproduce today's numbers exactly: advance `6 * scale` (and `12` at scale 1), width `Σadv - adv_last + width_last*pixel_w`, which reduces to today's `n*adv - pixel_w` for the built-in 5x7.
 - With an atlas, advance is `glyph->advance * scale`; at scale 1 apply the same 2× horizontal stretch as the built-in path.
 - A character outside `[first_char, first_char+glyph_count)` returns the **built-in** advance (Review Focus #4).
-- `v2_font_draw` must handle `bpp` 1/2/4, drawing column-major like the existing `s_font_*` tables (bit `row` of byte `col`).
-- Scale-1 rendering stretches each glyph pixel 2 px wide, 1 px tall — identical to `v2_display_text`.
+- `v2_font_draw` must handle `bpp` 1/2/4, **MSB-first column-major**: for column `c`, row `r` is the `bpp`-wide field starting at bit `r*bpp` counted from the most significant bit of the column's first byte. This is the **opposite** of the built-in 5x7 tables, which are LSB-first (bit `row`). Say so explicitly in `v2_font.h`.
+- **`glyph_h` must be 7.** Reject any atlas with another height and fall back to built-in; the UI's whole layout is 7 px cells times an integer scale. `baseline` is reserved and must be 7.
 - **Review Focus #3:** a proportional font can be wider than the monospace one it replaces. `v2_display_text_right` and `draw_value_right` already step the scale down (3→2→1); after the last step they must clip at the field's right edge instead of drawing past `x = 239`. Add that clip inside `v2_font_draw` when `x` would exceed the width.
+- `_Static_assert(sizeof(v2_font_hdr_t) == 12)` and `_Static_assert(sizeof(v2_glyph_t) == 8)` — the glyph struct has trailing pad after `bearing_y`; an external builder writing 7-byte records would misalign every glyph.
 
 - [ ] **Step 5: Wire into `v2_display.c`**
 
@@ -1333,7 +1335,7 @@ Model holding the page order, quick row order, per-scene background and dim, col
 - Images: `createImageBitmap`, draw to an offscreen 240×135 canvas with the chosen fit mode, read `ImageData`.
 - GIF: parse frames via `ImageDecoder` when available, else a bundled minimal GIF parser; cap at 64 frames.
 - Video: `<video>` + seek + `drawImage` per frame at the chosen fps.
-- TTF: `opentype.js` load, bake glyphs for ASCII 32–126 at the chosen px size, emit `v2_font_hdr_t` + glyph records + 1/2/4bpp bitmap.
+- TTF: `opentype.js` load, bake glyphs for ASCII 32–126 into a **7 px cell** (`glyph_h = 7`, `baseline = 7`) — the editor must not offer other heights, because the firmware rejects them. Emit `v2_font_hdr_t` + 8-byte glyph records + 1/2/4bpp bitmap, **MSB-first column-major** (opposite of the built-in 5x7). Compute each `advance` from the font's proportional metrics and clamp it to 1..255; reject zero.
 
 - [ ] **Step 5: Wire live preview**
 
@@ -1417,3 +1419,4 @@ Expected: PASS. Record the binary size.
 git add tools/simulator/README.md V2_UI.md HARDWARE.md
 git commit -m "docs: theme editor, assets partition and build caveats"
 ```
+

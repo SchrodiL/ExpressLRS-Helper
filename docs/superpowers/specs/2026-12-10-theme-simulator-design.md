@@ -173,8 +173,20 @@ typedef struct {
     int8_t   bearing_x;
     int8_t   bearing_y;
     uint8_t  reserved;
-} v2_glyph_t;                // 8 字节
+    uint8_t  pad_;           // 结构体尾部填充，sizeof == 8
+} v2_glyph_t;                // 8 字节（不是 7）
+
+// 头部 sizeof == 12：version@0, glyph_h@1, baseline@2, first_char@3,
+// glyph_count@4, bpp@6, reserved@7, bitmap_offset@8
+// 字形 sizeof == 8：bitmap_off@0, width@2, advance@3, bearing_x@4,
+// bearing_y@5, reserved@6, pad@7
 ```
+
+**字形行序**：按列存，**MSB 优先**——第 `c` 列的第 `r` 行占从该列首字节最高位起第 `r*bpp` 位开始的 `bpp` 位字段。**这与内置 5×7 表相反**（内置是 LSB 优先，第 `r` 位）。这个差异必须在头文件里写明，否则 TTF 烘焙器会产出上下镜像的字。
+
+**`glyph_h` 必须为 7**：界面所有文字都以 7px 字身整数倍缩放排版。允许 12px 字身会在 scale 1 下直接改变所有布局，并与同字符串内回退到内置字形（7px）的文字基线错位。想要更大字号请用 `scale` 参数（2–6），不要提高字身高度。`baseline` 保留，必须填 7。
+
+**宽度公式**：`text_width = Σadvance − advance_last + width_last × pixel_w(scale)`。对内置 5×7 这与旧公式 `n*advance − pixel_w` 数值完全相同（因为 advance_last − width_last×pixel_w 恰好等于 pixel_w）；对比例字体才不会出现右侧空隙或溢出。
 
 95 个字形 × 8B = 760B 索引，12px 4bpp 位图约 4KB。**一套字体 < 5KB**，可以内置 3–4 套，再加玩家自定义。
 
