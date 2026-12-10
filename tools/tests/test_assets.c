@@ -52,6 +52,38 @@ static void seal_crc(uint8_t *b, uint32_t total)
     memcpy(b + crc_off, &c, 4);
 }
 
+/*
+ * Golden 100-byte container. The crc32 field is the literal 0x7681B6EF,
+ * computed independently with Python zlib.crc32 over bytes [0..12) + [16..100),
+ * so this fixture does not reuse the loader's CRC range logic at all.
+ */
+static void build_golden(uint8_t *b)
+{
+    static const uint8_t hdr[28] = {
+        0x45, 0x4C, 0x52, 0x41,             /* magic "ELRA" */
+        0x01, 0x00,                         /* version 1 */
+        0x01, 0x00,                         /* entry_count 1 */
+        0x64, 0x00, 0x00, 0x00,             /* total_len 100 */
+        0xEF, 0xB6, 0x81, 0x76,             /* crc32 0x7681B6EF (golden) */
+        0x00, 0x00, 0x00, 0x00,             /* reserved[0] */
+        0x00, 0x00, 0x00, 0x00,             /* reserved[1] */
+        0x00, 0x00, 0x00, 0x00,             /* reserved[2] */
+    };
+    static const uint8_t ent[40] = {
+        0x02, 0x01, 0x00, 0x00,             /* type IMAGE, format PAL8, flags 0 */
+        0x44, 0x00, 0x00, 0x00,             /* offset 68 */
+        0x20, 0x00, 0x00, 0x00,             /* length 32 */
+        0x04, 0x00, 0x08, 0x00,             /* width 4, height 8 */
+        0x01, 0x00, 0x00, 0x00,             /* frame_count 1, fps_x10 0 */
+        'g', 'o', 'l', 'd', 'e', 'n', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  /* name */
+        0x00, 0x00, 0x00, 0x00,             /* reserved */
+    };
+    memset(b, 0, 100);
+    memcpy(b, hdr, sizeof(hdr));
+    memcpy(b + 28, ent, sizeof(ent));
+    memset(b + 68, 0xAB, 32);
+}
+
 void test_assets(void)
 {
     /* missing blob -> not ready, find returns NULL, no crash */
@@ -104,6 +136,26 @@ void test_assets(void)
     const v2_asset_entry_t *oob = v2_assets_find(V2_ASSET_IMAGE, 0);
     TEST_ASSERT(oob != NULL);
     TEST_ASSERT(v2_assets_data(oob) == NULL);
+
+    /* CRC32 known answer: pins the algorithm the browser packer must match. */
+    TEST_ASSERT(v2_assets_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u);
+
+    /* Golden fixture: crc32 is the independent literal from build_golden(). */
+    build_golden(g_blob);
+    v2_assets_test_set_blob(g_blob, 100);
+    TEST_ASSERT(v2_assets_init() == true);
+    const v2_asset_entry_t *golden = v2_assets_find(V2_ASSET_IMAGE, 0);
+    TEST_ASSERT(golden != NULL);
+    TEST_ASSERT(golden != NULL && golden->width == 4 && golden->height == 8);
+    const uint8_t *golden_data = golden != NULL ? v2_assets_data(golden) : NULL;
+    TEST_ASSERT(golden_data != NULL);
+    TEST_ASSERT(golden_data != NULL && golden_data[0] == 0xAB);
+
+    /* Flip one payload byte: stored CRC no longer matches -> must be rejected. */
+    build_golden(g_blob);
+    g_blob[68] ^= 0x01;
+    v2_assets_test_set_blob(g_blob, 100);
+    TEST_ASSERT(v2_assets_init() == false);
 
     v2_assets_test_set_blob(NULL, 0);
 }

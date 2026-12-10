@@ -55,6 +55,12 @@ static uint32_t crc32_update(uint32_t c, const uint8_t *p, size_t n)
     return c;
 }
 
+/* Public: standard CRC32 over one span, exposed for the browser-contract test. */
+uint32_t v2_assets_crc32(const uint8_t *data, size_t len)
+{
+    return ~crc32_update(0xFFFFFFFFu, data, len);
+}
+
 void v2_assets_test_set_blob(const uint8_t *blob, size_t len)
 {
     s_blob = blob;

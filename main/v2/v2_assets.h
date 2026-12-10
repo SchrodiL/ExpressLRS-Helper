@@ -78,3 +78,9 @@ uint32_t v2_assets_capacity_bytes(void);
 
 /* Test seam: supply a blob instead of a real partition. Pass NULL to clear. */
 void v2_assets_test_set_blob(const uint8_t *blob, size_t len);
+
+/* Standard IEEE 802.3 CRC32 (reflected, polynomial 0xEDB88320, initial value
+ * 0xFFFFFFFF, final complement) over a contiguous span. Exposed so the host
+ * tests can pin the exact algorithm the browser packer (Task 10) must
+ * reproduce; production code uses it internally for container validation. */
+uint32_t v2_assets_crc32(const uint8_t *data, size_t len);
