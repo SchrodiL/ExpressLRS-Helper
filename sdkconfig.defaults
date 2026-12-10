@@ -11,6 +11,11 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 
+# The CRSF tick timer is created with dispatch_method = ESP_TIMER_ISR so it can
+# still wake the CRSF task while the flash cache is disabled during an NVS or
+# partition write. That enum value only exists when this option is enabled.
+CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD=y
+
 # OTA: custom table with ota_0/ota_1 (no factory) + rollback
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
