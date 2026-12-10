@@ -961,7 +961,7 @@ git commit -m "feat(v2): theme config with page order and colour overrides"
 
 ---
 
-### Task 8: Wire theme into the UI (order, colours, background)
+### Task 8: Wire theme into the UI (page order, quick row order, background)
 
 **Files:**
 - Modify: `main/v2/v2_ui.c`
@@ -976,24 +976,21 @@ git commit -m "feat(v2): theme config with page order and colour overrides"
 
 In `v2_main.c`, after `v2_assets_init()`, add `v2_theme_init();`.
 
-- [ ] **Step 2: Replace the hard-coded page cycle**
+- [ ] **Step 2: Apply page order to the QUICK carousel - NOT to the dead master pages**
 
-Find the master-mode page stepping in `handle_key` (the UP/DOWN handler that cycles `SC_DASH → SC_LINK → SC_SCOPE → SC_HOPS → SC_DEVICE`). Replace the fixed array with `v2_theme_page_count()` / `v2_theme_page_at(i)` lookups, mapping the stored index to the scene enum through a small table.
+**Correction to the earlier draft:** `SC_DASH`, `SC_LINK`, `SC_SCOPE` and `SC_HOPS` are drawn but **unreachable**. `handle_key` from `SC_DEVICE` maps LEFT/RIGHT to the quick carousel, CENTER to MODEL, DOWN to BINDING, UP to PROFILE - there is no path to those four scenes, and `V2_UI.md`'s "UP/DOWN flips pages" is stale.
+
+Do **not** invent a page carousel. Instead: `v2_theme_page_count()` / `v2_theme_page_at(i)` order the **quick carousel pages** (currently 2: RATE/TELE/SWCH and PWR/DYN/FAN) inside `quick_page_step()` / `quick_goto()`. Entries in `page_order` that name a quick page index select which page appears first.
+
+Add a comment at the `scene_t` definition in `v2_ui.c` noting that the four master pages are unreachable and that theme page order therefore drives the quick carousel.
 
 - [ ] **Step 3: Replace the hard-coded quick row order**
 
 `quick_page_defs()` and the row stepping in `draw_quick`/`quick_save` read `v2_theme_quick_row_at(i)`.
 
-- [ ] **Step 4: Route colours through the theme**
+- [ ] **Step 4: Colours stay out of scope for v1**
 
-Add local aliases at the top of `v2_ui.c`:
-
-```c
-#define C_BG    v2_theme_color_bg()
-#define C_PANEL v2_theme_color_panel()
-```
-
-and replace `V2_BG`/`V2_PANEL` uses. **Leave `V2_ORANGE`/`V2_RED`/`V2_WHITE`/`V2_G3` alone** for the first pass — they are used in ~200 places and changing them all is a separate, riskier task. Only `V2_BG` and `V2_PANEL` move in this task.
+Do **not** route `V2_BG`/`V2_PANEL`/`V2_ORANGE`/`V2_RED`/`V2_WHITE`/`V2_G3` through the theme in this task. They appear in ~200 places and changing them is a separate, riskier change with no user-facing requirement behind it. The theme config still stores colour fields (harmless; the editor's colour pickers can write them for a later version), but the firmware UI keeps using the `V2_*` constants.
 
 - [ ] **Step 5: Background from theme**
 
@@ -1419,6 +1416,7 @@ Expected: PASS. Record the binary size.
 git add tools/simulator/README.md V2_UI.md HARDWARE.md
 git commit -m "docs: theme editor, assets partition and build caveats"
 ```
+
 
 
 
