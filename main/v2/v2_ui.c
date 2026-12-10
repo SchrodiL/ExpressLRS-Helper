@@ -226,7 +226,8 @@ static ui_state_t s;
 // dram0_0_seg by ~4.5 KB; the runtime heap has ~100 KB from _heap_start, so
 // the plan's 32.4 KB budget fits here without touching the static image.
 static uint8_t *s_bg_indices;
-static int8_t s_bg_entry = -1;
+static int16_t s_bg_entry = -1;   // entry index currently decoded, -1 = none
+static int16_t s_bg_bad = -1;     // entry index that already failed, -1 = none
 static bool s_bg_active;
 
 static void draw_stredit(void);
@@ -962,7 +963,8 @@ static uint8_t scene_dim_placeholder(const scene_t scene)
  * about 4.5 KB, while the runtime heap has ~100 KB from _heap_start. Lazy
  * allocation means a device with no background mapped never pays for it. A
  * missing or undecodable image leaves s_bg_active false so the page clears
- * itself as before.
+ * itself as before; a failed entry is latched in s_bg_bad, so a corrupt asset
+ * costs one decode attempt rather than one per frame.
  */
 static void paint_background(void)
 {
@@ -972,6 +974,13 @@ static void paint_background(void)
     const uint8_t index = scene_bg_placeholder(s.scene);
     if (index == 0xFF || !v2_assets_ready()) {
         return;
+    }
+
+    if (s_bg_bad == (int16_t)index) {
+        return;                 // already known bad; don't retry every frame
+    }
+    if (s_bg_entry != (int16_t)index) {
+        s_bg_bad = -1;          // new entry: allow a fresh attempt
     }
 
     const v2_asset_entry_t *e = v2_assets_find(V2_ASSET_IMAGE, index);
@@ -988,16 +997,19 @@ static void paint_background(void)
         s_bg_entry = -1;
     }
 
-    if (s_bg_entry != (int8_t)index) {
+    if (s_bg_entry != (int16_t)index) {
         if (!v2_image_decode(e, s_bg_indices, LCD_H_RES * LCD_V_RES)) {
             s_bg_entry = -1;
+            s_bg_bad = (int16_t)index;
             return;
         }
-        s_bg_entry = (int8_t)index;
+        s_bg_entry = (int16_t)index;
     }
 
     const uint16_t *palette = v2_image_palette(e);
     if (palette == NULL) {
+        s_bg_entry = -1;
+        s_bg_bad = (int16_t)index;
         return;
     }
 
