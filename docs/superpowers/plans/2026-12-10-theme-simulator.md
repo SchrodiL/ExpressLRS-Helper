@@ -907,7 +907,7 @@ Expected: FAIL.
 
 #define V2_THEME_MAX_PAGES 16
 #define V2_THEME_MAX_QUICK 8
-#define V2_THEME_SCENE_COUNT 24   /* must equal the scene_t count in v2_ui.c */
+#define V2_THEME_SCENE_COUNT 25   /* must equal the scene_t count in v2_ui.c (SC_SPLASH..SC_MON_DEVICE) */
 #define V2_THEME_NO_BG 0xFF
 
 typedef struct {
@@ -1419,5 +1419,6 @@ Expected: PASS. Record the binary size.
 git add tools/simulator/README.md V2_UI.md HARDWARE.md
 git commit -m "docs: theme editor, assets partition and build caveats"
 ```
+
 
 
