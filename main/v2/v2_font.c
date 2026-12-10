@@ -2,8 +2,13 @@
 
 #include <string.h>
 
+#include "v2_font_5x7.h"
+
 #ifdef ESP_PLATFORM
+#include "esp_log.h"
 #include "v2_assets.h"
+
+static const char *TAG = "v2_font";
 #else
 /*
  * Same signature as v2_display_pixel() in v2_display.h. That header cannot be
@@ -13,106 +18,14 @@
 void v2_display_pixel(int x, int y, v2_color_t color);
 #endif
 
-/* Framebuffer bounds, pinned by the panel driver. */
+/* Must equal LCD_H_RES/LCD_V_RES in v2_config.h; duplicated because
+ * v2_config.h is not host-safe. */
 #define V2_FONT_PANEL_W 240
 #define V2_FONT_PANEL_H 135
 
 #define V2_FONT_BUILTIN_W 5
 #define V2_FONT_BUILTIN_H 7
 #define V2_FONT_BUILTIN_ADV 6
-
-/*
- * The built-in glyphs are duplicated from v2_display.c. v2_display.c is not
- * part of the host build (it needs ESP-IDF), yet the font module must be able
- * to draw a built-in glyph for a character that an active atlas does not
- * cover, on both host and device. Keep these tables byte-identical to the ones
- * in v2_display.c; they are column-major with bit `row` selecting row `row`.
- */
-static const uint8_t s_font_digits[10][5] = {
-    {0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00},
-    {0x62, 0x51, 0x49, 0x49, 0x46}, {0x22, 0x49, 0x49, 0x49, 0x36},
-    {0x18, 0x14, 0x12, 0x7F, 0x10}, {0x2F, 0x49, 0x49, 0x49, 0x31},
-    {0x3E, 0x49, 0x49, 0x49, 0x32}, {0x01, 0x71, 0x09, 0x05, 0x03},
-    {0x36, 0x49, 0x49, 0x49, 0x36}, {0x26, 0x49, 0x49, 0x49, 0x3E},
-};
-
-static const uint8_t s_font_upper[26][5] = {
-    {0x7E, 0x11, 0x11, 0x11, 0x7E}, {0x7F, 0x49, 0x49, 0x49, 0x36},
-    {0x3E, 0x41, 0x41, 0x41, 0x22}, {0x7F, 0x41, 0x41, 0x22, 0x1C},
-    {0x7F, 0x49, 0x49, 0x49, 0x41}, {0x7F, 0x09, 0x09, 0x09, 0x01},
-    {0x3E, 0x41, 0x49, 0x49, 0x7A}, {0x7F, 0x08, 0x08, 0x08, 0x7F},
-    {0x00, 0x41, 0x7F, 0x41, 0x00}, {0x20, 0x40, 0x41, 0x3F, 0x01},
-    {0x7F, 0x08, 0x14, 0x22, 0x41}, {0x7F, 0x40, 0x40, 0x40, 0x40},
-    {0x7F, 0x02, 0x0C, 0x02, 0x7F}, {0x7F, 0x04, 0x08, 0x10, 0x7F},
-    {0x3E, 0x41, 0x41, 0x41, 0x3E}, {0x7F, 0x09, 0x09, 0x09, 0x06},
-    {0x3E, 0x41, 0x51, 0x21, 0x5E}, {0x7F, 0x09, 0x19, 0x29, 0x46},
-    {0x46, 0x49, 0x49, 0x49, 0x31}, {0x01, 0x01, 0x7F, 0x01, 0x01},
-    {0x3F, 0x40, 0x40, 0x40, 0x3F}, {0x1F, 0x20, 0x40, 0x20, 0x1F},
-    {0x7F, 0x20, 0x18, 0x20, 0x7F}, {0x63, 0x14, 0x08, 0x14, 0x63},
-    {0x03, 0x04, 0x78, 0x04, 0x03}, {0x61, 0x51, 0x49, 0x45, 0x43},
-};
-
-static const uint8_t s_font_lower[26][5] = {
-    {0x20, 0x54, 0x54, 0x54, 0x78}, {0x7F, 0x48, 0x44, 0x44, 0x38},
-    {0x38, 0x44, 0x44, 0x44, 0x20}, {0x38, 0x44, 0x44, 0x48, 0x7F},
-    {0x38, 0x54, 0x54, 0x54, 0x18}, {0x08, 0x7E, 0x09, 0x01, 0x02},
-    {0x0C, 0x52, 0x52, 0x52, 0x3E}, {0x7F, 0x08, 0x04, 0x04, 0x78},
-    {0x00, 0x44, 0x7D, 0x40, 0x00}, {0x20, 0x40, 0x40, 0x3D, 0x00},
-    {0x7F, 0x10, 0x28, 0x44, 0x00}, {0x00, 0x41, 0x7F, 0x40, 0x00},
-    {0x7C, 0x04, 0x18, 0x04, 0x78}, {0x7C, 0x08, 0x04, 0x04, 0x78},
-    {0x38, 0x44, 0x44, 0x44, 0x38}, {0xFC, 0x18, 0x24, 0x24, 0x18},
-    {0x18, 0x24, 0x24, 0x18, 0xFC}, {0x7C, 0x08, 0x04, 0x04, 0x08},
-    {0x48, 0x54, 0x54, 0x54, 0x20}, {0x04, 0x3F, 0x44, 0x40, 0x20},
-    {0x3C, 0x40, 0x40, 0x20, 0x7C}, {0x1C, 0x20, 0x40, 0x20, 0x1C},
-    {0x3C, 0x40, 0x30, 0x40, 0x3C}, {0x44, 0x28, 0x10, 0x28, 0x44},
-    {0x4C, 0x90, 0x90, 0x90, 0x7C}, {0x44, 0x64, 0x54, 0x4C, 0x44},
-};
-
-static const uint8_t s_font_blank[5] = {0, 0, 0, 0, 0};
-static const uint8_t s_font_dot[5] = {0x00, 0x60, 0x60, 0x00, 0x00};
-static const uint8_t s_font_dash[5] = {0x08, 0x08, 0x08, 0x08, 0x08};
-static const uint8_t s_font_colon[5] = {0x00, 0x36, 0x36, 0x00, 0x00};
-static const uint8_t s_font_pct[5] = {0x62, 0x64, 0x08, 0x13, 0x23};
-static const uint8_t s_font_slash[5] = {0x20, 0x10, 0x08, 0x04, 0x02};
-static const uint8_t s_font_plus[5] = {0x08, 0x08, 0x3E, 0x08, 0x08};
-static const uint8_t s_font_lt[5] = {0x08, 0x14, 0x22, 0x41, 0x00};
-static const uint8_t s_font_gt[5] = {0x00, 0x41, 0x22, 0x14, 0x08};
-static const uint8_t s_font_underscore[5] = {0x40, 0x40, 0x40, 0x40, 0x40};
-static const uint8_t s_font_bar[5] = {0x00, 0x00, 0x7F, 0x00, 0x00};
-static const uint8_t s_font_bang[5] = {0x00, 0x00, 0x5F, 0x00, 0x00};
-static const uint8_t s_font_query[5] = {0x02, 0x01, 0x51, 0x09, 0x06};
-static const uint8_t s_font_caret[5] = {0x04, 0x02, 0x01, 0x02, 0x04};
-
-static const uint8_t *builtin_glyph(char c)
-{
-    if (c >= '0' && c <= '9') {
-        return s_font_digits[(int)(c - '0')];
-    }
-    switch (c) {
-    case ' ': return s_font_blank;
-    case '.': return s_font_dot;
-    case '-': return s_font_dash;
-    case ':': return s_font_colon;
-    case '%': return s_font_pct;
-    case '/': return s_font_slash;
-    case '+': return s_font_plus;
-    case '<': return s_font_lt;
-    case '>': return s_font_gt;
-    case '_': return s_font_underscore;
-    case '|': return s_font_bar;
-    case '!': return s_font_bang;
-    case '?': return s_font_query;
-    case '^': return s_font_caret;
-    default: break;
-    }
-    if (c >= 'A' && c <= 'Z') {
-        return s_font_upper[(int)(c - 'A')];
-    }
-    if (c >= 'a' && c <= 'z') {
-        return s_font_lower[(int)(c - 'a')];
-    }
-    return s_font_blank;
-}
 
 /* ---- active atlas ------------------------------------------------------ */
 
@@ -121,9 +34,11 @@ static const uint8_t *s_atlas;
 static size_t s_atlas_len;
 static v2_font_hdr_t s_hdr;
 
+#ifndef ESP_PLATFORM
 /* Host test seam (see v2_font_test_set_atlas). */
 static const uint8_t *s_test_atlas;
 static size_t s_test_len;
+#endif
 
 static void deactivate(void)
 {
@@ -150,7 +65,12 @@ static bool install_atlas(const uint8_t *atlas, size_t len)
     v2_font_hdr_t h;
     memcpy(&h, atlas, sizeof(h));
 
-    if (h.glyph_h == 0u || h.glyph_h > 64u) {
+    if (h.version != 1u) {
+        return false;
+    }
+    /* The renderer and every UI layout assume the built-in 7 px cell. Taller
+     * type is produced with the integer scale argument instead. */
+    if (h.glyph_h != V2_FONT_BUILTIN_H) {
         return false;
     }
     if (h.bpp != 1u && h.bpp != 2u && h.bpp != 4u) {
@@ -170,6 +90,16 @@ static bool install_atlas(const uint8_t *atlas, size_t len)
         return false;
     }
 
+    /* A zero advance would silently overprint the next glyph. */
+    for (uint16_t i = 0; i < h.glyph_count; i++) {
+        v2_glyph_t g;
+        memcpy(&g, atlas + sizeof(v2_font_hdr_t) +
+                        (size_t)i * sizeof(v2_glyph_t), sizeof(g));
+        if (g.advance == 0u) {
+            return false;
+        }
+    }
+
     s_hdr = h;
     s_atlas = atlas;
     s_atlas_len = len;
@@ -183,14 +113,12 @@ bool v2_font_set_active(uint16_t font_index)
 
 #ifdef ESP_PLATFORM
     const v2_asset_entry_t *e = v2_assets_find(V2_ASSET_FONT, font_index);
-    if (e == NULL) {
-        return false;
+    const uint8_t *data = e != NULL ? v2_assets_data(e) : NULL;
+    if (data != NULL && install_atlas(data, e->length)) {
+        return true;
     }
-    const uint8_t *data = v2_assets_data(e);
-    if (data == NULL) {
-        return false;
-    }
-    return install_atlas(data, e->length);
+    ESP_LOGW(TAG, "font %u rejected, using built-in", (unsigned)font_index);
+    return false;
 #else
     (void)font_index;
     return install_atlas(s_test_atlas, s_test_len);
@@ -202,6 +130,7 @@ bool v2_font_active(void)
     return s_active;
 }
 
+#ifndef ESP_PLATFORM
 void v2_font_test_set_atlas(const uint8_t *atlas, size_t len)
 {
     s_test_atlas = atlas;
@@ -210,6 +139,7 @@ void v2_font_test_set_atlas(const uint8_t *atlas, size_t len)
         deactivate();
     }
 }
+#endif
 
 /* True when the active atlas covers c; fills *out with its glyph entry. */
 static bool atlas_glyph_for(char c, v2_glyph_t *out)
@@ -268,16 +198,26 @@ int v2_font_text_width(const char *text, int scale)
     }
 
     /*
-     * Same contract as the monospace path: the sum of the per-character
-     * advances minus the width of the final drawn pixel column. The brief pins
-     * ("AB", 2) at 30 with the atlas below, i.e. 18 + 14 - 2, so the trailing
-     * term is the pixel width, not the last glyph's bitmap width.
+     * Width is the visual right edge: the advances of every glyph except the
+     * last, plus the last glyph's drawn bitmap width. For the built-in 5x7
+     * this reduces to the historical n*advance - 2 (scale 1) / - 2 (scale 2)
+     * numbers because its bitmap is CHAR_ADVANCE - 1 wide.
      */
     int total = 0;
+    char last = 0;
     for (const char *p = text; *p != '\0'; p++) {
         total += v2_font_advance(*p, scale);
+        last = *p;
     }
-    return total - pixel_w(scale);
+
+    v2_glyph_t g;
+    int last_width;
+    if (atlas_glyph_for(last, &g)) {
+        last_width = (int)g.width * pixel_w(scale);
+    } else {
+        last_width = V2_FONT_BUILTIN_W * pixel_w(scale);
+    }
+    return total - v2_font_advance(last, scale) + last_width;
 }
 
 /* ---- rendering --------------------------------------------------------- */
@@ -322,10 +262,8 @@ static void draw_builtin_glyph(int x, int y, const uint8_t *g, int scale,
 }
 
 /* Packed bytes per bitmap column: rows are packed from the most significant
- * used bits downward, so row r occupies the field starting at bit r * bpp
- * counted from the MSB of the column's first byte. A 12 px glyph therefore
- * needs 3 bytes per column at 2 bpp and 6 bytes per column at 4 bpp, with any
- * low bits of the final byte unused. */
+ * used bits downward. With glyph_h fixed at 7 this is 1 byte at bpp 1, 2 at
+ * bpp 2 and 4 at bpp 4; low bits of the final byte are unused. */
 static size_t atlas_col_bytes(uint8_t bpp, uint8_t glyph_h)
 {
     return ((size_t)glyph_h * (size_t)bpp + 7u) / 8u;
@@ -341,14 +279,16 @@ static uint8_t atlas_field(const uint8_t *col, uint8_t bpp, int row)
     return (uint8_t)((byte >> shift) & mask);
 }
 
-static void draw_atlas_glyph(int x, int y, const v2_glyph_t *g, int scale,
+/* Returns false when the glyph's declared width runs past the atlas blob, so
+ * the caller can substitute the built-in glyph. */
+static bool draw_atlas_glyph(int x, int y, const v2_glyph_t *g, int scale,
                              v2_color_t color)
 {
     const size_t row_bytes = atlas_col_bytes(s_hdr.bpp, s_hdr.glyph_h);
     const size_t start = (size_t)s_hdr.bitmap_offset + (size_t)g->bitmap_off;
     const size_t span = row_bytes * (size_t)g->width;
     if (start > s_atlas_len || span > s_atlas_len - start) {
-        return; /* truncated glyph: draw nothing rather than read past the blob */
+        return false;
     }
     const uint8_t *bitmap = s_atlas + start;
 
@@ -370,6 +310,7 @@ static void draw_atlas_glyph(int x, int y, const v2_glyph_t *g, int scale,
             fill_clipped(gx + col * pw, gy + row * ph, pw, ph, color);
         }
     }
+    return true;
 }
 
 void v2_font_draw(int x, int y, const char *text, int scale, v2_color_t color)
@@ -380,11 +321,13 @@ void v2_font_draw(int x, int y, const char *text, int scale, v2_color_t color)
 
     for (const char *p = text; *p != '\0'; p++) {
         v2_glyph_t g;
+        bool drawn = false;
         if (atlas_glyph_for(*p, &g)) {
-            draw_atlas_glyph(x, y, &g, scale, color);
-        } else {
-            /* No atlas, or a character outside its range: built-in 5x7. */
-            draw_builtin_glyph(x, y, builtin_glyph(*p), scale, color);
+            drawn = draw_atlas_glyph(x, y, &g, scale, color);
+        }
+        if (!drawn) {
+            /* No atlas, an out-of-range character or a truncated glyph. */
+            draw_builtin_glyph(x, y, glyph_for_char(*p), scale, color);
         }
         x += v2_font_advance(*p, scale);
         if (x >= V2_FONT_PANEL_W) {
