@@ -747,8 +747,8 @@ void test_font(void)
     TEST_ASSERT(v2_font_active() == true);
     TEST_ASSERT(v2_font_advance('A', 2) == 18);
     TEST_ASSERT(v2_font_advance('B', 2) == 14);
-    /* Σadv - adv_last + width_last*pw = (9+7) - 7 + 5*2 = 19 */
-    TEST_ASSERT(v2_font_text_width("AB", 2) == 19);
+    /* scaled advances: Σadv - adv_last + width_last*pw = (18+14) - 14 + 10 = 28 */
+    TEST_ASSERT(v2_font_text_width("AB", 2) == 28);
 
     /* glyph outside the atlas -> built-in fallback for that char only */
     TEST_ASSERT(v2_font_advance('Z', 2) == 12);
@@ -1419,4 +1419,5 @@ Expected: PASS. Record the binary size.
 git add tools/simulator/README.md V2_UI.md HARDWARE.md
 git commit -m "docs: theme editor, assets partition and build caveats"
 ```
+
 
