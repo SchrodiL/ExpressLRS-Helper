@@ -13,6 +13,7 @@
 #include "esp_log.h"
 
 #include "v2_config.h"
+#include "v2_font.h"
 
 static const char *TAG = "lcd";
 
@@ -195,7 +196,9 @@ void v2_display_dashed_hline(int x, int y, int w, int dash, int gap, v2_color_t 
 // every glyph pixel two pixels wide (height stays 7 px).
 static int text_advance(int scale)
 {
-	return scale == 1 ? 2 * CHAR_ADVANCE : CHAR_ADVANCE * scale;
+	// Built-in monospace estimate. Per-character advances come from
+	// v2_font_advance(); with no atlas active both produce the same numbers.
+	return v2_font_advance('0', scale);
 }
 
 static int text_pixel_w(int scale)
@@ -206,6 +209,10 @@ static int text_pixel_w(int scale)
 void v2_display_text(int x, int y, const char *text, int scale, v2_color_t color)
 {
 	if (!text || scale <= 0) {
+		return;
+	}
+	if (v2_font_active()) {
+		v2_font_draw(x, y, text, scale, color);
 		return;
 	}
 	const int pw = text_pixel_w(scale);
@@ -232,6 +239,9 @@ int v2_display_text_width(const char *text, int scale)
 {
 	if (!text) {
 		return 0;
+	}
+	if (v2_font_active()) {
+		return v2_font_text_width(text, scale);
 	}
 	const int n = (int)strlen(text);
 	if (n <= 0) {
