@@ -9,6 +9,7 @@ idf_component_register(SRCS
                             "v2/v2_display.c"
                             "v2/v2_font.c"
                             "v2/v2_image.c"
+                            "v2/v2_theme.c"
                             "v2/v2_key.c"
                             "v2/v2_ui.c"
                             "v2/qrcodegen.c"

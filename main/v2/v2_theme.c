@@ -1,0 +1,199 @@
+#include "v2_theme.h"
+
+#include <string.h>
+
+#ifdef ESP_PLATFORM
+#include "esp_log.h"
+#include "v2_assets.h"
+
+static const char *TAG = "theme";
+#else
+/*
+ * Host mirror of the palette macros in v2_display.h (which cannot be included
+ * without ESP-IDF headers). Keep these values identical; the host tests assert
+ * the defaults as numeric constants so drift is caught.
+ */
+#define V2_C565(r, g, b) \
+    ((v2_color_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+#define V2_BG     V2_C565(0, 0, 0)
+#define V2_PANEL  V2_C565(12, 12, 16)
+#define V2_G3     V2_C565(128, 128, 140)
+#define V2_WHITE  V2_C565(238, 238, 242)
+#define V2_ORANGE V2_C565(255, 96, 28)
+#define V2_RED    V2_C565(255, 36, 48)
+#endif
+
+/* Built-in V2 layout: 4+16+25+25+8 = 78 bytes of fields, then six uint16
+ * colours, no trailing padding. The browser packer must match this exactly. */
+_Static_assert(sizeof(v2_theme_cfg_t) == 90,
+               "theme config must stay 90 bytes on the wire");
+_Static_assert(V2_THEME_SCENE_COUNT == 25,
+               "theme scene count must match the scene_t enum in v2_ui.c");
+
+static v2_theme_cfg_t s_cfg;
+static bool s_ready;
+
+/* Host seam. On the device the payload comes from the theme asset instead. */
+static const uint8_t *s_test_cfg;
+static size_t s_test_len;
+
+/* Today's UI, byte for byte: the five main pages, no backgrounds, no dim,
+ * and the stock palette. */
+static void install_defaults(void)
+{
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    s_cfg.version = 1;
+    s_cfg.page_count = 5;
+
+    /* SC_DASH, SC_LINK, SC_SCOPE, SC_HOPS, SC_DEVICE */
+    s_cfg.page_order[0] = 1;
+    s_cfg.page_order[1] = 2;
+    s_cfg.page_order[2] = 3;
+    s_cfg.page_order[3] = 4;
+    s_cfg.page_order[4] = 5;
+
+    for (uint8_t i = 0; i < V2_THEME_SCENE_COUNT; i++) {
+        s_cfg.scene_bg[i] = V2_THEME_NO_BG;
+    }
+    /* scene_dim stays 0 from the memset. */
+    for (uint8_t i = 0; i < V2_THEME_MAX_QUICK; i++) {
+        s_cfg.quick_row_order[i] = V2_THEME_NO_BG;
+    }
+
+    s_cfg.color_bg = V2_BG;
+    s_cfg.color_panel = V2_PANEL;
+    s_cfg.color_accent = V2_ORANGE;
+    s_cfg.color_alert = V2_RED;
+    s_cfg.color_text = V2_WHITE;
+    s_cfg.color_text_dim = V2_G3;
+}
+
+/* Validate and install a payload. False leaves the caller's defaults intact. */
+static bool apply_cfg(const uint8_t *payload, size_t len)
+{
+    if (payload == NULL || len < sizeof(v2_theme_cfg_t)) {
+        return false;
+    }
+
+    v2_theme_cfg_t in;
+    memcpy(&in, payload, sizeof(in));
+    if (in.version != 1) {
+        return false;
+    }
+
+    if (in.page_count > V2_THEME_MAX_PAGES) {
+        in.page_count = V2_THEME_MAX_PAGES;
+    }
+    if (in.quick_rows > V2_THEME_MAX_QUICK) {
+        in.quick_rows = V2_THEME_MAX_QUICK;
+    }
+
+    s_cfg = in;
+    return true;
+}
+
+void v2_theme_init(void)
+{
+    s_ready = false;
+    install_defaults();
+
+    const uint8_t *payload = NULL;
+    size_t len = 0;
+
+#ifdef ESP_PLATFORM
+    const v2_asset_entry_t *entry = v2_assets_find(V2_ASSET_THEME, 0);
+    if (entry != NULL) {
+        payload = v2_assets_data(entry);
+        len = entry->length;
+    }
+#else
+    payload = s_test_cfg;
+    len = s_test_len;
+#endif
+
+    if (!apply_cfg(payload, len)) {
+#ifdef ESP_PLATFORM
+        ESP_LOGW(TAG, "theme config missing or invalid; using defaults");
+#endif
+        return;
+    }
+    s_ready = true;
+}
+
+bool v2_theme_ready(void)
+{
+    return s_ready;
+}
+
+uint8_t v2_theme_page_count(void)
+{
+    return s_cfg.page_count;
+}
+
+uint8_t v2_theme_page_at(uint8_t i)
+{
+    if (i >= s_cfg.page_count) {
+        return V2_THEME_NO_BG;
+    }
+    return s_cfg.page_order[i];
+}
+
+uint8_t v2_theme_quick_row_at(uint8_t i)
+{
+    if (i >= s_cfg.quick_rows) {
+        return V2_THEME_NO_BG;
+    }
+    return s_cfg.quick_row_order[i];
+}
+
+uint8_t v2_theme_scene_bg(uint8_t scene)
+{
+    if (scene >= V2_THEME_SCENE_COUNT) {
+        return V2_THEME_NO_BG;
+    }
+    return s_cfg.scene_bg[scene];
+}
+
+uint8_t v2_theme_scene_dim(uint8_t scene)
+{
+    if (scene >= V2_THEME_SCENE_COUNT) {
+        return 0;
+    }
+    return s_cfg.scene_dim[scene];
+}
+
+v2_color_t v2_theme_color_bg(void)
+{
+    return s_cfg.color_bg;
+}
+
+v2_color_t v2_theme_color_panel(void)
+{
+    return s_cfg.color_panel;
+}
+
+v2_color_t v2_theme_color_accent(void)
+{
+    return s_cfg.color_accent;
+}
+
+v2_color_t v2_theme_color_alert(void)
+{
+    return s_cfg.color_alert;
+}
+
+v2_color_t v2_theme_color_text(void)
+{
+    return s_cfg.color_text;
+}
+
+v2_color_t v2_theme_color_text_dim(void)
+{
+    return s_cfg.color_text_dim;
+}
+
+void v2_theme_test_set_cfg(const uint8_t *cfg, size_t len)
+{
+    s_test_cfg = cfg;
+    s_test_len = cfg != NULL ? len : 0;
+}

@@ -1,0 +1,128 @@
+#include "v2_theme.h"
+
+#include <string.h>
+
+#include "test_harness.h"
+
+/*
+ * Defaults must reproduce today's UI exactly: five main pages in the built-in
+ * order, no backgrounds, no dim, and the stock palette. The colour values are
+ * pinned as literals computed from the RGB triples in v2_display.h, so this
+ * file does not simply re-apply the same macro the firmware uses.
+ */
+#define EXPECT_BG     0        /* V2_C565(0, 0, 0)       */
+#define EXPECT_PANEL  2146     /* V2_C565(12, 12, 16)    */
+#define EXPECT_ACCENT 64259    /* V2_C565(255, 96, 28)   */
+#define EXPECT_ALERT  63782    /* V2_C565(255, 36, 48)   */
+#define EXPECT_TEXT   61310    /* V2_C565(238, 238, 242) */
+#define EXPECT_DIM    33809    /* V2_C565(128, 128, 140) */
+
+void test_theme(void)
+{
+    /* no theme asset -> defaults, page order is the built-in order */
+    v2_theme_test_set_cfg(NULL, 0);
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_ready() == false);
+    TEST_ASSERT(v2_theme_page_count() == 5);
+    TEST_ASSERT(v2_theme_page_at(0) == 1);  /* SC_DASH */
+    TEST_ASSERT(v2_theme_page_at(1) == 2);  /* SC_LINK */
+    TEST_ASSERT(v2_theme_page_at(2) == 3);  /* SC_SCOPE */
+    TEST_ASSERT(v2_theme_page_at(3) == 4);  /* SC_HOPS */
+    TEST_ASSERT(v2_theme_page_at(4) == 5);  /* SC_DEVICE */
+    TEST_ASSERT(v2_theme_page_at(5) == 0xFF);
+    TEST_ASSERT(v2_theme_quick_row_at(0) == 0xFF);
+    TEST_ASSERT(v2_theme_scene_bg(1) == 0xFF); /* no background by default */
+    TEST_ASSERT(v2_theme_scene_dim(1) == 0);
+
+    /* stock palette */
+    TEST_ASSERT(v2_theme_color_bg() == EXPECT_BG);
+    TEST_ASSERT(v2_theme_color_panel() == EXPECT_PANEL);
+    TEST_ASSERT(v2_theme_color_accent() == EXPECT_ACCENT);
+    TEST_ASSERT(v2_theme_color_alert() == EXPECT_ALERT);
+    TEST_ASSERT(v2_theme_color_text() == EXPECT_TEXT);
+    TEST_ASSERT(v2_theme_color_text_dim() == EXPECT_DIM);
+
+    /* a theme that reverses the first two pages and points DASH at image 3 */
+    uint8_t blob[256];
+    memset(blob, 0, sizeof(blob));
+    v2_theme_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version = 1;
+    cfg.page_count = 2;
+    cfg.quick_rows = 2;
+    cfg.page_order[0] = 2; /* SC_LINK */
+    cfg.page_order[1] = 1; /* SC_DASH */
+    cfg.quick_row_order[0] = 7;
+    cfg.quick_row_order[1] = 8;
+    cfg.scene_bg[1] = 3;
+    cfg.scene_dim[1] = 128;
+    cfg.color_bg = 1;
+    cfg.color_panel = 2;
+    cfg.color_accent = 3;
+    cfg.color_alert = 4;
+    cfg.color_text = 5;
+    cfg.color_text_dim = 6;
+    memcpy(blob, &cfg, sizeof(cfg));
+
+    v2_theme_test_set_cfg(blob, sizeof(cfg));
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_ready() == true);
+    TEST_ASSERT(v2_theme_page_count() == 2);
+    TEST_ASSERT(v2_theme_page_at(0) == 2);
+    TEST_ASSERT(v2_theme_page_at(1) == 1);
+    TEST_ASSERT(v2_theme_quick_row_at(0) == 7);
+    TEST_ASSERT(v2_theme_quick_row_at(1) == 8);
+    TEST_ASSERT(v2_theme_quick_row_at(2) == 0xFF);
+    TEST_ASSERT(v2_theme_scene_bg(1) == 3);
+    TEST_ASSERT(v2_theme_scene_dim(1) == 128);
+    TEST_ASSERT(v2_theme_color_bg() == 1);
+    TEST_ASSERT(v2_theme_color_panel() == 2);
+    TEST_ASSERT(v2_theme_color_accent() == 3);
+    TEST_ASSERT(v2_theme_color_alert() == 4);
+    TEST_ASSERT(v2_theme_color_text() == 5);
+    TEST_ASSERT(v2_theme_color_text_dim() == 6);
+
+    /* out-of-range indices return sentinels, never read past the array */
+    TEST_ASSERT(v2_theme_page_at(99) == 0xFF);
+    TEST_ASSERT(v2_theme_quick_row_at(99) == 0xFF);
+    TEST_ASSERT(v2_theme_scene_bg(25) == 0xFF);
+    TEST_ASSERT(v2_theme_scene_dim(25) == 0);
+
+    /* a payload one byte short of the struct is rejected, defaults stay */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version = 1;
+    cfg.page_count = 2;
+    cfg.page_order[0] = 2;
+    memcpy(blob, &cfg, sizeof(cfg));
+    v2_theme_test_set_cfg(blob, sizeof(cfg) - 1);
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_ready() == false);
+    TEST_ASSERT(v2_theme_page_count() == 5);
+    TEST_ASSERT(v2_theme_page_at(0) == 1);
+    TEST_ASSERT(v2_theme_scene_bg(1) == 0xFF);
+
+    /* an unknown version is rejected and defaults are installed */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version = 2;
+    cfg.page_count = 2;
+    cfg.page_order[0] = 2;
+    memcpy(blob, &cfg, sizeof(cfg));
+    v2_theme_test_set_cfg(blob, sizeof(cfg));
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_ready() == false);
+    TEST_ASSERT(v2_theme_page_count() == 5);
+    TEST_ASSERT(v2_theme_page_at(0) == 1);
+
+    /* page_count above the array size is clamped, not trusted */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version = 1;
+    cfg.page_count = 200;
+    memcpy(blob, &cfg, sizeof(cfg));
+    v2_theme_test_set_cfg(blob, sizeof(cfg));
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_ready() == true);
+    TEST_ASSERT(v2_theme_page_count() == 16);
+    TEST_ASSERT(v2_theme_page_at(15) == 0); /* in range, zeroed payload */
+
+    v2_theme_test_set_cfg(NULL, 0);
+}
