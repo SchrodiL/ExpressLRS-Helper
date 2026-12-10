@@ -75,6 +75,8 @@ typedef struct {
     int8_t   bearing_x;
     int8_t   bearing_y;
     uint8_t  reserved;
+    uint8_t  pad;        /* explicit tail padding: an external packer must
+                          * write 8 bytes per glyph, not 7 */
 } v2_glyph_t;
 
 /* The wire layout above is what an external packer writes. Pin it in every
