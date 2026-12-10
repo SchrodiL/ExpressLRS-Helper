@@ -15,6 +15,7 @@
 #include "halfduplex_uart.h"
 #include "user_config.h"
 
+#include "v2_assets.h"
 #include "v2_config.h"
 #include "v2_key.h"
 #include "v2_ui.h"
@@ -96,6 +97,12 @@ void board_app_main(void)
 	ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_crsf_timer));
 	ESP_ERROR_CHECK(esp_timer_start_periodic(s_crsf_timer,
 	                                         crsf_driver_get_current_period_ms() * 1000));
+
+	// The assets partition is optional: a blank or invalid blob only means the
+	// UI falls back to its built-in look, so never abort the boot here.
+	if (!v2_assets_init()) {
+		ESP_LOGW(TAG, "assets partition missing or invalid; using built-in look");
+	}
 
 	v2_ui_start();
 
