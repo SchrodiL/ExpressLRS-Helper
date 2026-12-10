@@ -502,7 +502,7 @@ Expected: PASS. Partition table shows `assets` at `0x360000` size `0xA0000`.
 
 - [ ] **Step 5: Verify partition table output**
 
-Run: `python -c "import sys;sys.path.insert(0,r'C:\esp\esp-idf\components\partition_table');" ` — simpler: open `build/partition_table/partition-table.csv` and confirm a row `assets,data,0x40,0x360000,0xA0000`.
+Run: open `build/partition_table/partition-table.csv` and confirm a row for assets. Note the CSV renders the subtype in **decimal** and the size in KB, so the row reads `assets,data,64,0x360000,640K,` — do not grep for `0x40`.
 
 - [ ] **Step 6: Commit**
 
