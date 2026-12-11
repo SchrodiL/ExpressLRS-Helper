@@ -125,4 +125,56 @@ void test_theme(void)
     TEST_ASSERT(v2_theme_page_at(15) == 0); /* in range, zeroed payload */
 
     v2_theme_test_set_cfg(NULL, 0);
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_quick_row_count() == 0);
+    TEST_ASSERT(v2_theme_quick_row_at(0) == 0xFF);
+
+    /* quick_rows is clamped and reported by the count accessor */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version = 1;
+    cfg.page_count = 2;
+    cfg.quick_rows = 3;
+    cfg.quick_row_order[0] = 2;
+    cfg.quick_row_order[1] = 0;
+    cfg.quick_row_order[2] = 1;
+    memcpy(blob, &cfg, sizeof(cfg));
+    v2_theme_test_set_cfg(blob, sizeof(cfg));
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_quick_row_count() == 3);
+    TEST_ASSERT(v2_theme_quick_row_at(2) == 1);
+    TEST_ASSERT(v2_theme_quick_row_at(3) == 0xFF);
+
+    cfg.quick_rows = 200;
+    memcpy(blob, &cfg, sizeof(cfg));
+    v2_theme_test_set_cfg(blob, sizeof(cfg));
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_quick_row_count() == 8);
+
+    /* a non-zero reserved byte marks the payload malformed */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version = 1;
+    cfg.page_count = 2;
+    cfg.reserved = 1;
+    memcpy(blob, &cfg, sizeof(cfg));
+    v2_theme_test_set_cfg(blob, sizeof(cfg));
+    v2_theme_init();
+    TEST_ASSERT(v2_theme_ready() == false);
+    TEST_ASSERT(v2_theme_page_count() == 5);
+
+    /* the seam copies: a caller buffer that dies after the call is still safe */
+    {
+        uint8_t scratch[sizeof(v2_theme_cfg_t)];
+        v2_theme_cfg_t c2;
+        memset(&c2, 0, sizeof(c2));
+        c2.version = 1;
+        c2.page_count = 3;
+        memcpy(scratch, &c2, sizeof(c2));
+        v2_theme_test_set_cfg(scratch, sizeof(scratch));
+        memset(scratch, 0xEE, sizeof(scratch));   /* poison the caller's buffer */
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_page_count() == 3);
+    }
+
+    v2_theme_test_set_cfg(NULL, 0);
 }

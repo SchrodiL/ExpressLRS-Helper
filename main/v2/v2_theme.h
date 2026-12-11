@@ -8,9 +8,9 @@
  * built-in defaults installed and v2_theme_ready() false, so the UI keeps
  * working exactly as it does without a theme.
  *
- * V2_THEME_SCENE_COUNT must stay in sync with the scene_t enum in v2_ui.c
- * (SC_SPLASH .. SC_MON_DEVICE, 25 members). Keep V2_THEME_SCENE_COUNT in sync
- * with this enum.
+ * V2_THEME_SCENE_COUNT must equal the number of scene_t members in v2_ui.c
+ * (SC_SPLASH .. SC_MON_DEVICE, 25). The cross-check lives in v2_ui.c, the only
+ * translation unit that can see the enum.
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -60,6 +60,12 @@ bool v2_theme_ready(void);
 
 uint8_t v2_theme_page_count(void);
 uint8_t v2_theme_page_at(uint8_t i); /* V2_THEME_NO_BG when i >= page_count */
+/*
+ * Order arrays are interpreted by the UI, whose valid ranges this module does
+ * not know: page_order entries that do not name a valid page must be skipped
+ * by the consumer, and quick_row_order entries must be < V2_THEME_MAX_QUICK.
+ */
+uint8_t v2_theme_quick_row_count(void); /* 0 means "no override" */
 uint8_t v2_theme_quick_row_at(uint8_t i); /* V2_THEME_NO_BG when i >= quick_rows */
 uint8_t v2_theme_scene_bg(uint8_t scene);  /* V2_THEME_NO_BG when out of range */
 uint8_t v2_theme_scene_dim(uint8_t scene); /* 0 when out of range */

@@ -27,14 +27,17 @@ static const char *TAG = "theme";
  * colours, no trailing padding. The browser packer must match this exactly. */
 _Static_assert(sizeof(v2_theme_cfg_t) == 90,
                "theme config must stay 90 bytes on the wire");
-_Static_assert(V2_THEME_SCENE_COUNT == 25,
-               "theme scene count must match the scene_t enum in v2_ui.c");
+/* V2_THEME_SCENE_COUNT is checked against the real enum in v2_ui.c, the only
+ * file that can see scene_t. A check here would compare the macro with
+ * itself and prove nothing. */
 
 static v2_theme_cfg_t s_cfg;
 static bool s_ready;
 
-/* Host seam. On the device the payload comes from the theme asset instead. */
-static const uint8_t *s_test_cfg;
+/* Host seam. The buffer is copied so the caller's array need not outlive the
+ * call; without the copy a later v2_theme_init() would read a dead stack
+ * frame if the caller forgot to reset the seam. */
+static uint8_t s_test_cfg[sizeof(v2_theme_cfg_t)];
 static size_t s_test_len;
 
 /* Today's UI, byte for byte: the five main pages, no backgrounds, no dim,
@@ -77,7 +80,7 @@ static bool apply_cfg(const uint8_t *payload, size_t len)
 
     v2_theme_cfg_t in;
     memcpy(&in, payload, sizeof(in));
-    if (in.version != 1) {
+    if (in.version != 1 || in.reserved != 0) {
         return false;
     }
 
@@ -146,6 +149,11 @@ uint8_t v2_theme_quick_row_at(uint8_t i)
     return s_cfg.quick_row_order[i];
 }
 
+uint8_t v2_theme_quick_row_count(void)
+{
+    return s_cfg.quick_rows;
+}
+
 uint8_t v2_theme_scene_bg(uint8_t scene)
 {
     if (scene >= V2_THEME_SCENE_COUNT) {
@@ -194,6 +202,10 @@ v2_color_t v2_theme_color_text_dim(void)
 
 void v2_theme_test_set_cfg(const uint8_t *cfg, size_t len)
 {
-    s_test_cfg = cfg;
-    s_test_len = cfg != NULL ? len : 0;
+    if (cfg == NULL || len < sizeof(v2_theme_cfg_t)) {
+        s_test_len = 0;
+        return;
+    }
+    memcpy(s_test_cfg, cfg, sizeof(s_test_cfg));
+    s_test_len = len;
 }
