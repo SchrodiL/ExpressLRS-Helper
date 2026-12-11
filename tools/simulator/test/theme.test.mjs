@@ -1,0 +1,264 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  ASSET_FORMAT,
+  ASSET_TYPE,
+  THEME_BYTES,
+  parseContainer,
+  parseTheme,
+} from '../js/format.js';
+import { readU16, readU32 } from '../js/bytes.js';
+import { rleDecode } from '../js/rle.js';
+import {
+  CAPACITY,
+  DEFAULT_PAGE_ORDER,
+  NO_BG,
+  createThemeModel,
+  fitImageData,
+  sceneIndexOf,
+} from '../js/theme.js';
+
+function solidImage(width, height, r, g, b) {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    data[i * 4] = r;
+    data[i * 4 + 1] = g;
+    data[i * 4 + 2] = b;
+    data[i * 4 + 3] = 255;
+  }
+  return { width, height, data };
+}
+
+function gradientImage(width, height) {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const o = (y * width + x) * 4;
+      data[o] = Math.round((x * 255) / Math.max(1, width - 1));
+      data[o + 1] = Math.round((y * 255) / Math.max(1, height - 1));
+      data[o + 2] = 64;
+      data[o + 3] = 255;
+    }
+  }
+  return { width, height, data };
+}
+
+test('budget reports the 0xA0000 assets partition capacity', () => {
+  const model = createThemeModel();
+  const budget = model.budget();
+
+  assert.equal(budget.capacity, 0xa0000);
+  assert.equal(budget.capacity, 655360);
+  assert.equal(CAPACITY, 0xa0000);
+  assert.ok(budget.used > 0);
+  assert.ok(budget.used < budget.capacity);
+  assert.deepEqual(budget.items[0], { name: 'theme', bytes: 90 });
+});
+
+test('addImage grows the budget and removeImage shrinks it again', () => {
+  const model = createThemeModel();
+  const empty = model.budget().used;
+
+  const index = model.addImage(solidImage(8, 8, 255, 0, 0), 'red');
+  assert.equal(index, 0);
+  assert.equal(model.assets.length, 1);
+  const withOne = model.budget().used;
+  assert.ok(withOne > empty, `${withOne} should exceed ${empty}`);
+
+  model.addImage(gradientImage(12, 8), 'gradient');
+  const withTwo = model.budget().used;
+  assert.ok(withTwo > withOne);
+
+  model.removeImage(1);
+  assert.equal(model.assets.length, 1);
+  assert.equal(model.budget().used, withOne);
+
+  model.removeImage(0);
+  assert.equal(model.budget().used, empty);
+});
+
+test('addImage copies the source so later caller edits do not leak in', () => {
+  const model = createThemeModel();
+  const source = solidImage(4, 4, 0, 0, 255);
+  model.addImage(source, 'blue');
+  source.data.fill(0);
+
+  assert.equal(model.assets[0].source.data[2], 255);
+  assert.equal(model.assets[0].fitted.width, 240);
+  assert.equal(model.assets[0].fitted.height, 135);
+});
+
+test('addImage keeps a display name while the wire name stays ASCII', () => {
+  const model = createThemeModel();
+  model.addImage(solidImage(4, 4, 255, 255, 255), '背景 1');
+  assert.equal(model.assets[0].displayName, '背景 1');
+  assert.equal(model.assets[0].name, '__ 1');
+});
+
+test('assign writes the image namespace and the animation namespace', () => {
+  const model = createThemeModel();
+  const device = sceneIndexOf('device');
+  assert.equal(device, 5);
+
+  assert.equal(model.assign('device', { image: 3 }), 3);
+  assert.equal(model.sceneBg[device], 3);
+  assert.equal(model.sceneBgFor('device'), 3);
+
+  assert.equal(model.assign('device', { anim: 2 }), 0x82);
+  assert.equal(model.sceneBg[device], 0x82);
+  assert.equal(model.sceneBgFor('device'), 0x82);
+
+  // Raw encoded values pass through, and null clears the assignment.
+  assert.equal(model.assign('device', 7), 7);
+  assert.equal(model.assign('device', null), NO_BG);
+  assert.equal(model.sceneBg[device], NO_BG);
+
+  assert.throws(() => model.assign('device', { anim: 128 }), /animation index/);
+  assert.throws(() => model.assign('device', { image: -1 }), /image index/);
+  assert.throws(() => model.assign('device', 256), /0\.\.255/);
+  assert.throws(() => model.assign('nope', 0), /unknown scene/);
+});
+
+test('all six quick pages map to the firmware QUICK scene', () => {
+  const model = createThemeModel();
+  assert.equal(sceneIndexOf('quick0'), 7);
+  assert.equal(sceneIndexOf('quick5'), 7);
+
+  model.assign('quick3', { image: 1 });
+  assert.equal(model.sceneBg[7], 1);
+  assert.equal(model.sceneBgFor('quick0'), 1);
+});
+
+test('removeImage repairs references to shifted and removed images', () => {
+  const model = createThemeModel();
+  model.addImage(solidImage(4, 4, 255, 0, 0), 'a');
+  model.addImage(solidImage(4, 4, 0, 255, 0), 'b');
+  model.addImage(solidImage(4, 4, 0, 0, 255), 'c');
+
+  model.assign('device', { image: 2 });
+  model.assign('binding', { image: 1 });
+  model.assign('model', { anim: 0 });
+
+  model.removeImage(1); // drop 'b'
+  assert.equal(model.sceneBgFor('device'), 1);
+  assert.equal(model.sceneBgFor('binding'), NO_BG);
+  assert.equal(model.sceneBgFor('model'), 0x80);
+});
+
+test('buildContainer carries one THEME entry and one IMAGE entry per asset', () => {
+  const model = createThemeModel();
+  model.addImage(solidImage(8, 8, 255, 0, 0), 'red');
+  model.addImage(gradientImage(16, 9), 'a very long image name');
+
+  const bytes = model.buildContainer();
+  const parsed = parseContainer(bytes);
+
+  const themes = parsed.entries.filter((entry) => entry.type === ASSET_TYPE.THEME);
+  const images = parsed.entries.filter((entry) => entry.type === ASSET_TYPE.IMAGE);
+
+  assert.equal(themes.length, 1);
+  assert.equal(themes[0].data.length, 90);
+  assert.equal(images.length, model.assets.length);
+  assert.equal(images.length, 2);
+
+  for (const image of images) {
+    assert.equal(image.format, ASSET_FORMAT.PAL8_RLE);
+    assert.equal(image.width, 240);
+    assert.equal(image.height, 135);
+    assert.equal(image.frameCount, 1);
+    assert.ok(image.flags > 0 && image.flags <= 256);
+    assert.ok(image.data.length >= image.flags * 2 + 4);
+  }
+
+  // packContainer stores at most 16 name bytes.
+  assert.ok(images[1].name.length <= 16);
+  assert.ok(images[1].name.startsWith('a very long'));
+});
+
+test('packed image payloads share one palette and decode to 240x135', () => {
+  const model = createThemeModel();
+  model.addImage(gradientImage(32, 18), 'gradient');
+
+  const parsed = parseContainer(model.buildContainer());
+  const image = parsed.entries.find((entry) => entry.type === ASSET_TYPE.IMAGE);
+  assert.ok(image);
+
+  const paletteCount = image.flags;
+  const paletteBytes = paletteCount * 2;
+  for (let i = 0; i < paletteCount; i++) {
+    assert.doesNotThrow(() => readU16(image.data, i * 2));
+  }
+
+  const streamLength = readU32(image.data, paletteBytes);
+  assert.equal(streamLength, image.data.length - paletteBytes - 4);
+
+  const indices = rleDecode(
+    image.data.subarray(paletteBytes + 4, paletteBytes + 4 + streamLength),
+    240 * 135,
+  );
+  assert.equal(indices.length, 240 * 135);
+  assert.ok(indices.every((value) => value < paletteCount));
+  assert.ok(indices.some((value) => value > 0));
+});
+
+test('themeBytes is 90 bytes and parseTheme round-trips pageOrder', () => {
+  const model = createThemeModel();
+  assert.deepEqual(model.pageOrder.slice(0, 6), [...DEFAULT_PAGE_ORDER]);
+
+  model.setPageOrder([3, 2, 1, 0, 5, 4]);
+  const bytes = model.themeBytes();
+  assert.equal(bytes.length, THEME_BYTES);
+  assert.equal(bytes.length, 90);
+
+  const parsed = parseTheme(bytes);
+  assert.equal(parsed.pageCount, 6);
+  assert.equal(parsed.quickRows, 8);
+  assert.deepEqual(parsed.pageOrder.slice(0, 6), [3, 2, 1, 0, 5, 4]);
+  assert.deepEqual(parsed.quickRowOrder, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(parsed.sceneBg.length, 25);
+  assert.ok(parsed.sceneBg.every((value) => value === NO_BG));
+});
+
+test('page order moves preserve the six distinct quick pages', () => {
+  const model = createThemeModel();
+  model.movePage(0, 5);
+  assert.deepEqual(model.pageOrder.slice(0, 6), [1, 0, 3, 4, 5, 2]);
+
+  assert.throws(() => model.setPageOrder([0, 1, 2, 3, 4]), /6 entries/);
+  assert.throws(() => model.setPageOrder([0, 1, 2, 3, 4, 4]), /repeat/);
+  assert.throws(() => model.setPageOrder([0, 1, 2, 3, 4, 6]), /quick page/);
+});
+
+test('scene dim is clamped per scene and survives packing', () => {
+  const model = createThemeModel();
+  model.setSceneDim('device', 300);
+  model.setSceneDim('profile', -5);
+  assert.equal(model.sceneDimFor('device'), 255);
+  assert.equal(model.sceneDimFor('profile'), 0);
+
+  model.setSceneDim('device', 96);
+  const parsed = parseTheme(model.themeBytes());
+  assert.equal(parsed.sceneDim[sceneIndexOf('device')], 96);
+});
+
+test('fit mode changes refit every asset and invalidates its thumbnail', () => {
+  const model = createThemeModel();
+  model.addImage(solidImage(4, 4, 255, 0, 0), 'square');
+  model.assets[0].thumb = 'data:stale';
+
+  const coverBytes = model.assets[0].entry.data.length;
+  assert.equal(model.setFit('contain'), 'contain');
+  assert.equal(model.assets[0].thumb, null);
+  assert.equal(model.assets[0].fitted.width, 240);
+  assert.equal(model.assets[0].fitted.height, 135);
+  assert.equal(model.fit, 'contain');
+  assert.ok(model.assets[0].entry.data.length > 0);
+
+  // Invalid fits fall back to cover rather than breaking the preview.
+  assert.equal(model.setFit('bogus'), 'cover');
+  assert.equal(model.fit, 'cover');
+
+  assert.equal(fitImageData(solidImage(4, 2, 0, 255, 0), 'cover').width, 240);
+  assert.equal(coverBytes > 0, true);
+});

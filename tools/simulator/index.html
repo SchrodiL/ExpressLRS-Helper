@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Theme Editor</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1 data-i18n="appTitle">Theme Editor</h1>
+      <p class="subtitle" data-i18n="subtitle">Backgrounds, scene assignments and page order for the ELRS Helper V2</p>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="panel left">
+      <section class="block">
+        <h2 data-i18n="scenes">Scenes</h2>
+        <ul id="sceneList" class="scene-list"></ul>
+      </section>
+
+      <section class="block">
+        <h2 data-i18n="assets">Backgrounds</h2>
+        <div id="dropZone" class="drop-zone">
+          <p>
+            <span data-i18n="dropHint">Drop PNG or JPEG here, or</span>
+            <button id="pickBtn" type="button" class="link" data-i18n="chooseFile">choose a file</button>
+          </p>
+          <input id="fileInput" type="file" accept="image/png,image/jpeg" multiple hidden>
+        </div>
+        <p id="assetCount" class="muted"></p>
+        <ul id="assetList" class="asset-list"></ul>
+        <p id="emptyAssets" class="muted" data-i18n="noAssets">No backgrounds imported yet</p>
+      </section>
+    </aside>
+
+    <section class="panel center">
+      <div class="canvas-frame">
+        <canvas id="preview" width="240" height="135" data-i18n-aria="preview" aria-label="Preview"></canvas>
+      </div>
+      <div class="preview-controls">
+        <label class="inline">
+          <span data-i18n="scene">Scene</span>
+          <select id="sceneSelect"></select>
+        </label>
+        <button id="playToggle" type="button" class="secondary" data-i18n="play">Play</button>
+        <span id="playStatus" class="muted" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <aside class="panel right">
+      <section class="block">
+        <h2 data-i18n="appearance">Scene background</h2>
+        <label class="field">
+          <span data-i18n="assign">Background</span>
+          <select id="bgSelect"></select>
+        </label>
+        <label class="field">
+          <span data-i18n="fit">Fit</span>
+          <select id="fitSelect"></select>
+        </label>
+        <label class="field">
+          <span data-i18n="dim">Dim</span>
+          <span class="range-row">
+            <input id="dimRange" type="range" min="0" max="255" step="1" value="0">
+            <output id="dimValue">0</output>
+          </span>
+        </label>
+        <p id="sceneHint" class="muted"></p>
+      </section>
+
+      <section class="block grow">
+        <h2 data-i18n="pageOrder">Quick page order</h2>
+        <ol id="pageOrderList" class="page-order"></ol>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="bottom">
+    <div class="budget">
+      <div class="budget-head">
+        <span data-i18n="budget">Size budget</span>
+        <span id="budgetText"></span>
+      </div>
+      <div class="budget-track" role="progressbar" aria-valuemin="0" aria-valuemax="655360" aria-valuenow="0">
+        <div id="budgetFill" class="budget-fill"></div>
+      </div>
+      <p id="budgetWarn" class="warn" data-i18n="overBudget" hidden>Over capacity: shrink or remove backgrounds before flashing.</p>
+    </div>
+
+    <div class="actions">
+      <button id="connectBtn" type="button" class="secondary" data-i18n="connect">Connect</button>
+      <button id="flashBtn" type="button" class="primary" data-i18n="flash">Flash</button>
+    </div>
+
+    <div class="lang" role="group" data-i18n-aria="language" aria-label="Language">
+      <button type="button" class="lang-btn" data-lang="zh">中文</button>
+      <button type="button" class="lang-btn" data-lang="en">EN</button>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <div id="bootFallback" class="boot-fallback" hidden>
+    <h2>无法加载编辑器脚本 / Could not load the editor scripts</h2>
+    <p>浏览器不允许在 <code>file://</code> 下加载 ES 模块。请用静态服务器打开本页：</p>
+    <pre>cd tools/simulator
+python -m http.server 8000</pre>
+    <p>然后访问 <code>http://localhost:8000/</code>。也可在 Chrome 启动参数中加上
+      <code>--allow-file-access-from-files</code> 后重新双击本文件。</p>
+    <p>Browsers block ES modules on <code>file://</code>. Serve this folder instead, or
+      launch Chrome with <code>--allow-file-access-from-files</code>.</p>
+  </div>
+
+  <script>
+    // Classic fallback: module loading is blocked on file://, so report the
+    // cause instead of leaving a blank page.
+    window.setTimeout(function () {
+      if (!window.__themeEditorReady) {
+        var node = document.getElementById('bootFallback');
+        if (node) node.hidden = false;
+      }
+    }, 1500);
+  </script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

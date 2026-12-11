@@ -24,6 +24,16 @@ function clamp(value, lo, hi) {
   return Math.min(hi, Math.max(lo, value));
 }
 
+/*
+ * Scenes normally clear to the theme background before drawing. The editor may
+ * pre-paint an imported background instead, so `state.paintedBackground` skips
+ * the clear. It is opt-in and absent everywhere else, keeping the default
+ * clear-first behaviour unchanged.
+ */
+function pageClear(r, state, color = BG) {
+  if (!state || state.paintedBackground !== true) r.clear(color);
+}
+
 // Shared page header: accent chip, title at scale 2, optional right label and
 // the one-pixel rule the firmware places at y = 19.
 function header(r, title, right = '', rightColor = ORANGE) {
@@ -46,7 +56,7 @@ function rightText(r, xRight, y, str, minX, color) {
 // ---------------------------------------------------------------- device
 
 function drawDevice(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   header(r, 'DEVICE', pick(state.band, '2.4G'), G3);
 
   const name = pick(state.name, 'ELRS HELPER');
@@ -88,7 +98,7 @@ function quickRows(pageIndex, state) {
 }
 
 function drawQuick(r, state, pageIndex) {
-  r.clear(BG);
+  pageClear(r, state);
   const def = QUICK_PAGES[pageIndex];
   header(r, def.tag, `${pageIndex + 1}/6`, G3);
   r.fill(6, 24, 1, 107, ORANGE);
@@ -114,7 +124,7 @@ function drawQuick(r, state, pageIndex) {
 // ---------------------------------------------------------------- model
 
 function drawModel(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   header(r, 'MODEL', 'M1', G3);
   r.fill(6, 24, 1, 107, ORANGE);
 
@@ -134,7 +144,7 @@ function drawModel(r, state) {
 // ---------------------------------------------------------------- binding
 
 function drawBinding(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   header(r, 'BINDING', 'UID', G3);
 
   const uid = pick(state.uid, '------------');
@@ -154,7 +164,7 @@ function drawBinding(r, state) {
 // ---------------------------------------------------------------- profile
 
 function drawProfile(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   header(r, 'PROFILE', '3 SLOTS', G3);
 
   const selected = clamp(Number.isInteger(state.profile) ? state.profile : 1, 0, 2);
@@ -186,7 +196,7 @@ function lqHistory(state, lq) {
 }
 
 function drawMonHome(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   const linked = state.link !== false;
   header(r, linked ? 'SNIFFER' : 'NO LINK', 'RX ONLY');
 
@@ -215,7 +225,7 @@ function drawMonHome(r, state) {
 }
 
 function drawMonStats(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   header(r, 'STATS', 'RX ONLY');
 
   const lib = pick(state.lib, 'ELRS');
@@ -236,7 +246,7 @@ function drawMonStats(r, state) {
 }
 
 function drawMonChannels(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   header(r, 'CHANNELS', '16 CH');
 
   const channels = Array.isArray(state.channels) ? state.channels : [
@@ -254,7 +264,7 @@ function drawMonChannels(r, state) {
 }
 
 function drawMonRaw(r, state) {
-  r.clear(BG);
+  pageClear(r, state);
   header(r, 'RAW', 'RX ONLY');
 
   const fallback = [

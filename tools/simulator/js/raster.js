@@ -100,6 +100,57 @@ export const COLORS = Object.freeze({
   white: WHITE, orange: ORANGE, red: RED, green: GREEN,
 });
 
+const FIT_MODES = new Set(['cover', 'contain', 'stretch']);
+
+function normalizeFit(fit) {
+  return FIT_MODES.has(fit) ? fit : 'cover';
+}
+
+function clampDim(dim) {
+  const value = Number(dim);
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(255, Math.trunc(value)));
+}
+
+/**
+ * Darken an RGB565 colour towards black. Dim runs 0 (unchanged) to 255 (black).
+ * The arithmetic mirrors v2_image.c's dim_color(): each 5/6/5 component is
+ * floor-scaled independently, so the editor matches the firmware exactly.
+ */
+function dim565(color, dim) {
+  const amount = clampDim(dim);
+  if (amount === 0) return color & 0xffff;
+  const v = color & 0xffff;
+  const scale = 255 - amount;
+  const r = Math.floor((((v >>> 11) & 0x1f) * scale) / 255);
+  const g = Math.floor((((v >>> 5) & 0x3f) * scale) / 255);
+  const b = Math.floor(((v & 0x1f) * scale) / 255);
+  return ((r << 11) | (g << 5) | b) & 0xffff;
+}
+
+/*
+ * Geometry for a fit mode. `cover` and `contain` preserve the source aspect and
+ * centre the result; `stretch` fills the destination exactly. Rounded integer
+ * sizes keep the nearest-neighbour mapping independent of the host's float
+ * rounding. Negative offsets are expected for cover.
+ */
+function fitRect(srcW, srcH, dstW, dstH, fit) {
+  if (fit === 'stretch') {
+    return { x: 0, y: 0, w: dstW, h: dstH };
+  }
+  const scale = fit === 'cover'
+    ? Math.max(dstW / srcW, dstH / srcH)
+    : Math.min(dstW / srcW, dstH / srcH);
+  const w = Math.max(1, Math.round(srcW * scale));
+  const h = Math.max(1, Math.round(srcH * scale));
+  return {
+    x: Math.trunc((dstW - w) / 2),
+    y: Math.trunc((dstH - h) / 2),
+    w,
+    h,
+  };
+}
+
 function textAdvance(scale) {
   return scale === 1 ? 2 * CHAR_ADVANCE : CHAR_ADVANCE * scale;
 }
@@ -289,6 +340,66 @@ export function createRaster(width = 240, height = 135) {
     return image;
   }
 
+  /**
+   * Copy RGB565 pixels into the framebuffer.
+   *
+   * `fit` is cover (default, fills and centre-crops), contain (fits inside and
+   * leaves the rest of the framebuffer untouched) or stretch (exact fill).
+   * Sampling is nearest-neighbour with no smoothing. `dim` optionally darkens
+   * the copied pixels by 0..255. Only pixels inside the drawn rectangle are
+   * written; the caller keeps responsibility for clearing beforehand.
+   */
+  function blit565(srcPixels, srcW, srcH, options = {}) {
+    const sw = Math.max(0, Math.trunc(srcW));
+    const sh = Math.max(0, Math.trunc(srcH));
+    if (sw === 0 || sh === 0) return;
+
+    const src = srcPixels instanceof Uint16Array
+      ? srcPixels
+      : Uint16Array.from(srcPixels ?? []);
+    if (src.length < sw * sh) throw new RangeError('blit source is smaller than its dimensions');
+
+    const fit = normalizeFit(options.fit);
+    const dim = clampDim(options.dim);
+    const rect = fitRect(sw, sh, w, h, fit);
+
+    const x0 = Math.max(0, rect.x);
+    const y0 = Math.max(0, rect.y);
+    const x1 = Math.min(w, rect.x + rect.w);
+    const y1 = Math.min(h, rect.y + rect.h);
+
+    for (let y = y0; y < y1; y++) {
+      const sy = Math.min(sh - 1, Math.floor(((y - rect.y) * sh) / rect.h));
+      const srcRow = sy * sw;
+      const dstRow = y * w;
+      for (let x = x0; x < x1; x++) {
+        const sx = Math.min(sw - 1, Math.floor(((x - rect.x) * sw) / rect.w));
+        const color = src[srcRow + sx] & 0xffff;
+        pixels[dstRow + x] = dim === 0 ? color : dim565(color, dim);
+      }
+    }
+  }
+
+  /**
+   * Convert RGBA ImageData to RGB565 and blit it. Extra alpha bytes are
+   * ignored: the framebuffer is opaque and the firmware paints backgrounds
+   * without blending.
+   */
+  function blitRGBA(imageData, options = {}) {
+    if (!imageData || !imageData.data) throw new TypeError('imageData is required');
+    const sw = Math.max(0, imageData.width | 0);
+    const sh = Math.max(0, imageData.height | 0);
+    if (sw === 0 || sh === 0) return;
+
+    const data = imageData.data;
+    const pixels16 = new Uint16Array(sw * sh);
+    for (let i = 0; i < pixels16.length; i++) {
+      const o = i * 4;
+      pixels16[i] = rgb565(data[o], data[o + 1], data[o + 2]);
+    }
+    blit565(pixels16, sw, sh, options);
+  }
+
   return {
     width: w,
     height: h,
@@ -307,6 +418,8 @@ export function createRaster(width = 240, height = 135) {
     textClip,
     segBar,
     graph,
+    blit565,
+    blitRGBA,
     flush,
   };
 }

@@ -1,0 +1,365 @@
+/*
+ * Theme model for the browser editor.
+ *
+ * The model is deliberately DOM-free so Node tests can drive it: it stores
+ * RGBA ImageData-like objects and RGB565 colours, and uses raster.js for the
+ * nearest-neighbour fit. app.js owns the canvas and file input.
+ *
+ * Background encoding matches main/v2/v2_theme.h:
+ *   0xFF        no background
+ *   0x00..0x7F  static image index
+ *   0x80 | n    animation index n (0..0x7F)
+ */
+
+import {
+  ASSET_FORMAT,
+  ASSET_TYPE,
+  THEME_BYTES,
+  packContainer,
+  packTheme,
+} from './format.js';
+import { writeU16, writeU32 } from './bytes.js';
+import { medianCut } from './palette.js';
+import { quantize } from './quantize.js';
+import { rleEncode } from './rle.js';
+import { BG, G3, ORANGE, PANEL, RED, WHITE, createRaster } from './raster.js';
+
+export const CAPACITY = 0xa0000;
+export const PANEL_W = 240;
+export const PANEL_H = 135;
+export const NO_BG = 0xff;
+export const FIT_MODES = Object.freeze(['cover', 'contain', 'stretch']);
+
+/** Built-in quick carousel order from v2_ui.c. */
+export const DEFAULT_PAGE_ORDER = Object.freeze([2, 1, 0, 3, 4, 5]);
+export const QUICK_PAGE_COUNT = DEFAULT_PAGE_ORDER.length;
+export const MAX_PAGE_ORDER = 16;
+export const MAX_QUICK_ROWS = 8;
+
+/*
+ * scene_bg/scene_dim are indexed by the firmware's scene_t. The editor only
+ * exposes reachable pages; the six quick pages share SC_QUICK (7) because the
+ * firmware has one QUICK scene and swaps its rows per carousel page.
+ */
+export const SCENE_INDEX = Object.freeze({
+  device: 5,
+  model: 6,
+  quick0: 7,
+  quick1: 7,
+  quick2: 7,
+  quick3: 7,
+  quick4: 7,
+  quick5: 7,
+  binding: 8,
+  profile: 17,
+  monHome: 20,
+  monStats: 21,
+  monChannels: 22,
+  monRaw: 23,
+});
+
+export const DEFAULT_COLORS = Object.freeze({
+  bg: BG,
+  panel: PANEL,
+  accent: ORANGE,
+  alert: RED,
+  text: WHITE,
+  textDim: G3,
+});
+
+/** Resolve a scene id to its firmware scene_t index. */
+export function sceneIndexOf(sceneId) {
+  const index = SCENE_INDEX[sceneId];
+  if (index === undefined) throw new Error(`unknown scene: ${sceneId}`);
+  return index;
+}
+
+/** Normalise a fit mode to one of cover/contain/stretch (default cover). */
+export function normalizeFit(fit) {
+  return FIT_MODES.includes(fit) ? fit : 'cover';
+}
+
+function clampByte(value, fallback = 0) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.max(0, Math.min(255, Math.trunc(number)));
+}
+
+function sanitizeName(name, fallback) {
+  const text = String(name ?? '').replace(/[^\x20-\x7e]/g, '_').trim();
+  return text.slice(0, 16) || fallback;
+}
+
+function copyImageData(imageData) {
+  const width = Math.max(0, imageData.width | 0);
+  const height = Math.max(0, imageData.height | 0);
+  if (width === 0 || height === 0) throw new Error('imageData has no pixels');
+  const needed = width * height * 4;
+  if (!imageData.data || imageData.data.length < needed) {
+    throw new Error('imageData is shorter than its dimensions');
+  }
+  return {
+    width,
+    height,
+    data: new Uint8ClampedArray(imageData.data.slice(0, needed)),
+  };
+}
+
+/**
+ * Fit an RGBA image into the 240x135 panel with the same nearest-neighbour
+ * rules as raster.blitRGBA(). The result is RGB565-quantised because that is
+ * what the firmware displays.
+ */
+export function fitImageData(imageData, fit = 'cover') {
+  const source = copyImageData(imageData);
+  const raster = createRaster(PANEL_W, PANEL_H);
+  raster.clear(0);
+  raster.blitRGBA(source, { fit: normalizeFit(fit) });
+  return raster.flush();
+}
+
+/**
+ * Pack one 240x135 image as a PAL8_RLE ASSET_IMAGE entry: a little-endian
+ * RGB565 palette followed by one 4-byte length-prefixed RLE frame. Flags carry
+ * the actual palette size, as the firmware requires.
+ */
+export function packImageEntry(imageData, name) {
+  const width = imageData.width | 0;
+  const height = imageData.height | 0;
+  const palette = medianCut(imageData, 256);
+  const indices = quantize(imageData, palette, { dither: false });
+  const stream = rleEncode(indices);
+  const paletteBytes = palette.length * 2;
+  const data = new Uint8Array(paletteBytes + 4 + stream.length);
+
+  for (let i = 0; i < palette.length; i++) writeU16(data, i * 2, palette[i]);
+  writeU32(data, paletteBytes, stream.length);
+  data.set(stream, paletteBytes + 4);
+
+  return {
+    type: ASSET_TYPE.IMAGE,
+    format: ASSET_FORMAT.PAL8_RLE,
+    flags: palette.length,
+    width,
+    height,
+    frameCount: 1,
+    fpsX10: 0,
+    name,
+    data,
+  };
+}
+
+function resolveAssignment(value) {
+  if (value === null || value === undefined || value === NO_BG || value === -1) {
+    return NO_BG;
+  }
+  if (typeof value === 'object') {
+    if (value.animation !== undefined || value.anim !== undefined) {
+      const index = Number(value.animation ?? value.anim);
+      if (!Number.isInteger(index) || index < 0 || index > 0x7f) {
+        throw new RangeError('animation index must be 0..127');
+      }
+      return 0x80 | index;
+    }
+    if (value.image !== undefined) {
+      const index = Number(value.image);
+      if (!Number.isInteger(index) || index < 0 || index > 0x7f) {
+        throw new RangeError('image index must be 0..127');
+      }
+      return index;
+    }
+    throw new TypeError('assignment needs an image or animation field');
+  }
+  const raw = Number(value);
+  if (!Number.isInteger(raw) || raw < 0 || raw > 0xff) {
+    throw new RangeError('background value must be an integer in 0..255');
+  }
+  return raw;
+}
+
+/**
+ * Create a theme model. All mutations that affect packed bytes keep the asset
+ * entries in sync so budget() and buildContainer() stay cheap.
+ */
+export function createThemeModel(overrides = {}) {
+  const model = {
+    fit: normalizeFit(overrides.fit),
+    assets: [],
+    sceneBg: Array(25).fill(NO_BG),
+    sceneDim: Array(25).fill(0),
+    pageOrder: [
+      ...DEFAULT_PAGE_ORDER,
+      ...Array(MAX_PAGE_ORDER - QUICK_PAGE_COUNT).fill(0),
+    ],
+    quickRowOrder: Array.from({ length: MAX_QUICK_ROWS }, (_, i) => i),
+    quickRows: MAX_QUICK_ROWS,
+    pageCount: QUICK_PAGE_COUNT,
+    colors: { ...DEFAULT_COLORS, ...(overrides.colors ?? {}) },
+  };
+
+  function themeConfig() {
+    return {
+      version: 1,
+      pageCount: model.pageCount,
+      quickRows: model.quickRows,
+      pageOrder: model.pageOrder.slice(0, MAX_PAGE_ORDER),
+      sceneBg: model.sceneBg.slice(),
+      sceneDim: model.sceneDim.slice(),
+      quickRowOrder: model.quickRowOrder.slice(0, MAX_QUICK_ROWS),
+      colors: { ...model.colors },
+    };
+  }
+
+  function themeBytes() {
+    return packTheme(themeConfig());
+  }
+
+  function buildContainer() {
+    const entries = [
+      {
+        type: ASSET_TYPE.THEME,
+        format: 0,
+        flags: 0,
+        width: 0,
+        height: 0,
+        frameCount: 0,
+        fpsX10: 0,
+        name: 'theme',
+        data: themeBytes(),
+      },
+      ...model.assets.map((asset) => asset.entry),
+    ];
+    return packContainer(entries);
+  }
+
+  function budget() {
+    // The brief counts the container plus the standalone theme payload, which
+    // keeps a small reserve for the theme entry's own header.
+    const container = buildContainer();
+    const items = [{ name: 'theme', bytes: THEME_BYTES }];
+    for (const asset of model.assets) {
+      items.push({ name: asset.name, bytes: asset.entry.data.length });
+    }
+    return {
+      used: container.length + THEME_BYTES,
+      capacity: CAPACITY,
+      items,
+    };
+  }
+
+  function repack(asset) {
+    asset.fitted = fitImageData(asset.source, model.fit);
+    asset.entry = packImageEntry(asset.fitted, asset.name);
+    asset.thumb = null;
+  }
+
+  function addImage(imageData, name) {
+    const cleanName = sanitizeName(name, `img${model.assets.length}`);
+    const sourceName = String(name ?? '').trim().slice(0, 48);
+    const asset = {
+      // `name` is the 16-byte ASCII field in the container; `displayName`
+      // keeps the original file name (including CJK) for the UI.
+      name: cleanName,
+      displayName: sourceName || cleanName,
+      source: copyImageData(imageData),
+      fitted: null,
+      entry: null,
+      thumb: null,
+    };
+    repack(asset);
+    model.assets.push(asset);
+    return model.assets.length - 1;
+  }
+
+  function removeImage(index) {
+    if (!Number.isInteger(index) || index < 0 || index >= model.assets.length) {
+      throw new RangeError('image index out of range');
+    }
+    model.assets.splice(index, 1);
+    for (let i = 0; i < model.sceneBg.length; i++) {
+      const value = model.sceneBg[i];
+      if (value <= 0x7f) {
+        if (value === index) model.sceneBg[i] = NO_BG;
+        else if (value > index) model.sceneBg[i] = value - 1;
+      }
+    }
+  }
+
+  function assign(sceneId, value) {
+    const index = sceneIndexOf(sceneId);
+    model.sceneBg[index] = resolveAssignment(value);
+    return model.sceneBg[index];
+  }
+
+  function sceneBgFor(sceneId) {
+    return model.sceneBg[sceneIndexOf(sceneId)];
+  }
+
+  function setSceneDim(sceneId, value) {
+    const index = sceneIndexOf(sceneId);
+    model.sceneDim[index] = clampByte(value);
+    return model.sceneDim[index];
+  }
+
+  function sceneDimFor(sceneId) {
+    return model.sceneDim[sceneIndexOf(sceneId)];
+  }
+
+  function setFit(fit) {
+    const next = normalizeFit(fit);
+    if (next === model.fit) return model.fit;
+    model.fit = next;
+    for (const asset of model.assets) repack(asset);
+    return model.fit;
+  }
+
+  function setPageOrder(order) {
+    if (!Array.isArray(order) || order.length !== QUICK_PAGE_COUNT) {
+      throw new RangeError(`page order needs ${QUICK_PAGE_COUNT} entries`);
+    }
+    const seen = new Set();
+    for (const value of order) {
+      if (!Number.isInteger(value) || value < 0 || value >= QUICK_PAGE_COUNT) {
+        throw new RangeError('page order entries must be quick page indices 0..5');
+      }
+      if (seen.has(value)) throw new RangeError('page order must not repeat pages');
+      seen.add(value);
+    }
+    model.pageOrder = [...order, ...Array(MAX_PAGE_ORDER - QUICK_PAGE_COUNT).fill(0)];
+    return model.pageOrder.slice(0, QUICK_PAGE_COUNT);
+  }
+
+  function movePage(from, to) {
+    const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
+    if (!Number.isInteger(from) || from < 0 || from >= QUICK_PAGE_COUNT) {
+      throw new RangeError('source page is out of range');
+    }
+    const target = Math.max(0, Math.min(QUICK_PAGE_COUNT - 1, Math.trunc(to)));
+    const [page] = order.splice(from, 1);
+    order.splice(target, 0, page);
+    return setPageOrder(order);
+  }
+
+  function imageForBackground(value) {
+    if (value === NO_BG || (value & 0x80) !== 0) return null;
+    return model.assets[value] ?? null;
+  }
+
+  Object.assign(model, {
+    themeConfig,
+    themeBytes,
+    buildContainer,
+    budget,
+    addImage,
+    removeImage,
+    assign,
+    sceneBgFor,
+    setSceneDim,
+    sceneDimFor,
+    setFit,
+    setPageOrder,
+    movePage,
+    imageForBackground,
+  });
+  return model;
+}
