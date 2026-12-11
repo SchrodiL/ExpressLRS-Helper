@@ -1163,6 +1163,7 @@ Median cut on the RGB histogram, then nearest-colour lookup in RGB565 space. Dit
 
 1. Write the actual palette size into the entry's `flags` field. Do not rely on the reader inferring it, and do not write `0` unless the palette really is the nominal 256 (PAL8) or 16 (PAL4).
 2. Every animation frame's RLE stream — **including frame 0** — is prefixed with a 4-byte little-endian length. There is no unprefixed first frame.
+3. The theme `scene_bg` value uses the high bit as a namespace: `0xFF` = none, `0x00..0x7F` = the Nth static image, `0x80|n` = the Nth animation. `v2_assets_find()` counts per type, so without this an index would select both an image and an animation.
 
 - [ ] **Step 5: Run tests, expect pass**
 
@@ -1416,6 +1417,7 @@ Expected: PASS. Record the binary size.
 git add tools/simulator/README.md V2_UI.md HARDWARE.md
 git commit -m "docs: theme editor, assets partition and build caveats"
 ```
+
 
 
 
