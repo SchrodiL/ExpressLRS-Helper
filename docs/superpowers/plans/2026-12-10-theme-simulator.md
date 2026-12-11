@@ -1264,46 +1264,52 @@ git commit -m "feat(sim): canvas raster primitives and scene renderers"
 
 ---
 
-### Task 12: Golden-image parity test
+### Task 12: Golden-image parity test (real firmware drawing code)
 
 **Files:**
-- Create: `tools/tests/golden/README.md`
+- Already created: `tools/tests/golden/stubs/` (ESP-IDF stub headers) and `tools/tests/golden/stubs/stub_impl.c` (no-op panel/SPI/GPIO)
+- Create: `tools/tests/golden/primitive_script.h` — one shared list of drawing operations
+- Create: `tools/tests/golden/firmware_render.c` — runs the script through the REAL `main/v2/v2_display.c`
 - Create: `tools/tests/golden/run_golden.ps1`
-- Create: `tools/tests/golden/firmware_render.c`
-- Create: `tools/simulator/test/golden.test.mjs`
-- Create: `tools/tests/golden/expected/*.png` (generated, committed)
+- Create: `tools/simulator/test/golden.test.mjs` — runs the same script through `raster.js`
+- Create: `tools/tests/golden/expected/*.rgb565` (generated, committed)
 
 **Interfaces:**
-- Consumes: `raster.js` + `scenes.js` (Task 11), and the firmware's own drawing code.
-- Produces: a byte-exact comparison gate.
+- Consumes: `raster.js` (Task 11). Produces: a byte-exact gate between the firmware renderer and the editor renderer.
 
-- [ ] **Step 1: Build a host renderer for the firmware side**
+**Controller note (verified before this task):** `main/v2/v2_display.c` **does** build and link on the host with the stub headers plus `stub_impl.c`, and reproduces `v2_display_text_width("AB", 2) == 22`. Do not attempt to host-compile `v2_ui.c` — it needs FreeRTOS, NVS and the CRSF driver. Scene-level parity is therefore a manual acceptance step; this task pins the **primitives**, which is where layout drift actually lives.
 
-`firmware_render.c` includes the real `v2_display.c` and a trimmed `v2_ui.c` scene function, stubs the ESP-IDF calls from `host_stubs.h`, and writes a raw RGB565 dump of one scene to stdout. `run_golden.ps1` compiles it with host gcc, runs it for each scene id, and writes the dump to `expected/<scene>.rgb565`.
+- [ ] **Step 1: Define one script both renderers execute**
 
-- [ ] **Step 2: Write the comparison test**
+`primitive_script.h` lists operations as a small struct array (op code + args), covering at minimum:
+- `clear`
+- `fill` at several rectangles, including ones that straddle the edges
+- `hline`, `vline`, `rect`, `dashed_hline`
+- `pixel` at (0,0), (239,0), (0,134), (239,134), and one out of bounds
+- `text` of `"ACQUIRING"`, `"-65dBm"`, `"NO SIGNAL"`, `"100%"`, `"1.87M"` at scales 1, 2, 3, 4, 6
+- `text_right` at x=234 and x=239 with `"1.87M"` and `"1000.0mW"`
+- `text_center`
+- a `seg_bar`-like series of fills and a graph-like polyline (as plain fills/lines)
 
-`golden.test.mjs` renders the same scene with `scenes.js` into an `ImageData`, converts it to RGB565 in memory, and compares it byte-for-byte against the committed `expected/<scene>.rgb565`. **Use the raw RGB565 dump route — do not add a PNG decoder to the test.**
+- [ ] **Step 2: Firmware renderer**
 
-- [ ] **Step 3: Generate expected output and commit it**
+`firmware_render.c` includes `v2_display.h`, applies the script, then writes the 240×135 RGB565 framebuffer to stdout (or a file given in argv). Compile it with:
+`gcc -std=c17 -I tools/tests/golden/stubs -I main/v2 -I main -o out.exe firmware_render.c main/v2/v2_display.c main/v2/v2_font.c tools/tests/golden/stubs/stub_impl.c`
 
-Run: `powershell -File tools/tests/golden/run_golden.ps1 -Update`
-Expected: writes `expected/*.rgb565`.
+- [ ] **Step 3: Editor renderer**
 
-- [ ] **Step 4: Run the gate**
+`golden.test.mjs` runs the identical script through `raster.js`, converts the resulting `ImageData` to RGB565, and compares byte-for-byte against the committed `expected/*.rgb565`.
 
-Run: `node --test tools/simulator/test/*.test.mjs`
-Expected: PASS. Then deliberately change one layout constant in `raster.js` and confirm the test FAILS, then revert.
+- [ ] **Step 4: Generate expectations and gate**
+
+`run_golden.ps1 -Update` rewrites `expected/`. Then `node --test tools/simulator/test/*.test.mjs` must pass. Deliberately change one constant in `raster.js`, confirm the test FAILS, revert.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add tools/tests/golden tools/simulator/test/golden.test.mjs
+git add tools/tests/golden tools/simulator/test/golden.test.mjs tools/simulator/js/raster.js
 git commit -m "test: golden-image parity between firmware and editor renderers"
 ```
-
----
-
 ### Task 13: Browser editor shell, i18n, and import UI
 
 **Files:**
