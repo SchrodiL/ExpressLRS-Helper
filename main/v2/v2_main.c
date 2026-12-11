@@ -18,6 +18,7 @@
 #include "v2_assets.h"
 #include "v2_config.h"
 #include "v2_key.h"
+#include "v2_theme.h"
 #include "v2_ui.h"
 
 static const char *TAG = "main_v2";
@@ -103,6 +104,10 @@ void board_app_main(void)
 	if (!v2_assets_init()) {
 		ESP_LOGW(TAG, "assets partition missing or invalid; using built-in look");
 	}
+
+	// After the assets: the theme lives in that partition, and a missing or
+	// invalid entry only means the built-in defaults stay installed.
+	v2_theme_init();
 
 	v2_ui_start();
 

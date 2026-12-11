@@ -29,6 +29,7 @@
 #include "v2_display.h"
 #include "v2_image.h"
 #include "v2_key.h"
+#include "v2_theme.h"
 
 static const char *TAG = "ui";
 
@@ -45,6 +46,18 @@ static const char *TAG = "ui";
 // the reference geometry scaled by ~1.5 and rounded to the 5x7 font grid.
 #define HDR_H   20
 
+/*
+ * Scenes, indexed the way the theme indexes them: a theme entry names a scene
+ * by its position in this enum, so V2_THEME_SCENE_COUNT must match. The
+ * cross-check below fails the build when a scene is added here without
+ * widening the theme.
+ *
+ * SC_DASH, SC_LINK, SC_SCOPE and SC_HOPS are still drawn but unreachable:
+ * handle_key from SC_DEVICE maps LEFT/RIGHT to the quick carousel, CENTER to
+ * SC_MODEL, DOWN to SC_BINDING and UP to SC_PROFILE, so no path leads to
+ * them. The theme's page order therefore drives the quick carousel pages
+ * (quick_page_step), not these four.
+ */
 typedef enum {
     SC_SPLASH = 0,
     SC_DASH,
@@ -72,6 +85,9 @@ typedef enum {
     SC_MON_RAW,
     SC_MON_DEVICE,
 } scene_t;
+
+_Static_assert(SC_MON_DEVICE + 1 == V2_THEME_SCENE_COUNT,
+               "theme scene count must match the scene_t enum");
 
 typedef struct {
     bool monitor;
@@ -944,17 +960,17 @@ static void draw_graph(int x, int y, int w, int h, const uint8_t *hist,
 
 // ---------------------------------------------------------------- background
 
-// Task 8 replaces these with v2_theme_scene_bg()/v2_theme_scene_dim().
+// Thin wrappers over the theme, kept so the call sites below and the failure
+// latch they feed stay as they are. 0xFF still means "this scene has no
+// background", 0 still means "no dim".
 static uint8_t scene_bg_placeholder(const scene_t scene)
 {
-    (void)scene;
-    return 0xFF;
+    return v2_theme_scene_bg((uint8_t)scene);
 }
 
 static uint8_t scene_dim_placeholder(const scene_t scene)
 {
-    (void)scene;
-    return 0;
+    return v2_theme_scene_dim((uint8_t)scene);
 }
 
 /*
@@ -1931,6 +1947,35 @@ static int16_t quick_def_id(const quick_param_def_t *def)
                : find_param_by_name_type(def->name, def->type);
 }
 
+/*
+ * Slot shown at a row position of the current quick page. Without a theme
+ * (v2_theme_quick_row_count() == 0) the rows keep the order of the page's
+ * definition table, so slot == position and the page is exactly what it is
+ * today. A theme lists the slots it wants in its own order; a position whose
+ * entry is absent (0xFF) or names a slot this page does not have drops out.
+ *
+ * The mapping is applied once, where the rows are built: every consumer -
+ * the value text, the draw path, the edit and save paths, the row stepping -
+ * reads s.quick_row_slot[], which then holds the slot the user actually sees,
+ * so a value edit always writes the row on screen.
+ */
+static int quick_row_slot_at(int pos)
+{
+    if (v2_theme_quick_row_count() == 0) {
+        return pos;
+    }
+    if (pos < 0 || pos >= V2_THEME_MAX_QUICK) {
+        return -1;
+    }
+    int ndefs = 0;
+    (void)quick_page_defs(s.quick_page, &ndefs);
+    const uint8_t slot = v2_theme_quick_row_at((uint8_t)pos);
+    if (slot == V2_THEME_NO_BG || (int)slot >= ndefs) {
+        return -1;
+    }
+    return (int)slot;
+}
+
 // A page is offered only when the module exposes at least one of its
 // parameters (VTX folder, WiFi folder, Backpack folder, BLE Joystick).
 static bool quick_page_available(int page)
@@ -1981,7 +2026,12 @@ static void quick_find_params(void)
     // rows always present on their page
     const bool loaded = crsf_params_is_loaded(MODULE_ID);
     int n = 0;
-    for (int i = 0; i < ndefs; i++) {
+    for (int pos = 0; pos < ndefs; pos++) {
+        // the theme may reorder or drop positions; slot == pos without one
+        const int i = quick_row_slot_at(pos);
+        if (i < 0) {
+            continue;
+        }
         bool core = false;
         switch (defs[i].kind) {
         case QK_TELE:
@@ -2028,24 +2078,84 @@ static void quick_goto(int page)
     }
 }
 
+// number of quick pages: 0 (tele/swch) .. 5 (Backpack)
+#define QUICK_PAGE_COUNT 6
+
+/*
+ * Fill seq with the effective quick page order and return its length.
+ *
+ * A theme names the pages it wants, in its order: entries that are not a
+ * quick page and repeats are skipped, and a theme that names no valid page
+ * leaves the built-in order in force. The override applies only when a theme
+ * payload was actually parsed (v2_theme_ready()): the built-in page_order
+ * names the master pages SC_DASH..SC_DEVICE, which are unreachable, and
+ * reading those scene ids as quick page indices would reorder the carousel on
+ * a device that has no theme installed.
+ */
+static int quick_page_seq(int *seq, bool *themed)
+{
+    static const int builtin[QUICK_PAGE_COUNT] = {2, 1, 0, 3, 4, 5};
+    int n = 0;
+    if (v2_theme_ready()) {
+        const uint8_t count = v2_theme_page_count();
+        for (uint8_t i = 0; i < count; i++) {
+            const uint8_t page = v2_theme_page_at(i);
+            if (page >= QUICK_PAGE_COUNT) {
+                continue;       // not a quick page
+            }
+            bool dup = false;
+            for (int k = 0; k < n; k++) {
+                if (seq[k] == (int)page) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                seq[n++] = (int)page;
+            }
+        }
+    }
+    *themed = n > 0;
+    if (n == 0) {
+        for (int i = 0; i < QUICK_PAGE_COUNT; i++) {
+            seq[i] = builtin[i];
+        }
+        n = QUICK_PAGE_COUNT;
+    }
+    return n;
+}
+
 // page order: 2 (band/rate/antenna) -> 1 (power) -> 0 (tele/swch) ->
-// 3 (VTX) -> 4 (WiFi) -> 5 (Backpack); pages the module does not offer are
-// skipped, -1 means stepping past either end (back to the device page)
+// 3 (VTX) -> 4 (WiFi) -> 5 (Backpack), or the pages the theme names; pages
+// the module does not offer are skipped, -1 means stepping past either end
+// (back to the device page)
 static int quick_page_step(int current, int dir)
 {
-    static const int order[6] = {2, 1, 0, 3, 4, 5};
-    int pos = dir > 0 ? -1 : 6;
-    for (int i = 0; i < 6; i++) {
-        if (order[i] == current) {
+    int seq[QUICK_PAGE_COUNT];
+    bool themed = false;
+    const int n = quick_page_seq(seq, &themed);
+    int pos = dir > 0 ? -1 : n;
+    for (int i = 0; i < n; i++) {
+        if (seq[i] == current) {
             pos = i;
         }
     }
-    for (int i = pos + dir; i >= 0 && i < 6; i += dir) {
-        if (quick_page_available(order[i])) {
-            return order[i];
+    for (int i = pos + dir; i >= 0 && i < n; i += dir) {
+        if (quick_page_available(seq[i])) {
+            return seq[i];
         }
     }
     return -1;
+}
+
+// A page can turn out empty once the parameter list is known: fall back to
+// the first page the theme asks for, or to today's core page 0 without one.
+static int quick_fallback_page(void)
+{
+    int seq[QUICK_PAGE_COUNT];
+    bool themed = false;
+    (void)quick_page_seq(seq, &themed);
+    return themed ? seq[0] : 0;
 }
 
 // "Max Power" options arrive as bare milliwatts: 1000/2000 read as 1W/2W
@@ -5592,7 +5702,7 @@ static void poll_crsf(uint32_t now)
     // a settings page can turn out empty once the parameter list is known
     // (e.g. no VTX folder); fall back to the first core page
     if (s.scene == SC_QUICK && !s.quick_edit && s.quick_rows == 0) {
-        quick_goto(0);
+        quick_goto(quick_fallback_page());
     }
 
     // WiFi / BLE modes own the screen while running: lock to their status
