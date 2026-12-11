@@ -1359,6 +1359,57 @@ git commit -m "feat(sim): editor shell with import, preview and budget UI"
 
 ---
 
+### Task 13b: Animation import and font baking
+
+**Files:**
+- Create: `tools/simulator/js/anim-import.js`
+- Create: `tools/simulator/js/fontbake.js`
+- Modify: `tools/simulator/js/app.js`
+- Create: `tools/simulator/test/anim-import.test.mjs`
+- Create: `tools/simulator/test/fontbake.test.mjs`
+
+**Interfaces:**
+- Consumes: `palette.js`, `format.js`, `rle.js`, `theme.js` (Task 13).
+- Produces: `framesToAnimEntry(frames, fps)` and `bakeFont(fontData, {bpp})`.
+
+**Contract notes (firmware-checked, do not change):**
+- Every RLE frame, including frame 0, carries a 4-byte little-endian length prefix.
+- `flags` carries the real palette entry count; never 0 unless the palette is nominal.
+- Fonts are 7 px cells: `glyph_h = 7`, `baseline = 7`. Bigger type comes from the firmware's integer `scale`, never from a taller cell.
+- Font glyph bitmaps are **MSB-first column-major** — the opposite of the built-in 5x7 tables. Glyph records are 8 bytes; header is 12.
+- Animation frames max 64; `fps_x10` is frames per second times 10.
+
+- [ ] **Step 1: Animation import**
+
+`framesToAnimEntry(frames, fpsX10)`: `frames` is an array of `ImageData` at 240x135. Quantize all frames against ONE shared palette (so colours do not flicker), RLE-encode each frame with its 4-byte prefix, concatenate, and return `{format: ASSET_FORMAT.PAL8_RLE, flags: palette.length, width, height, frameCount, fpsX10, data}`. Reject more than 64 frames.
+
+- [ ] **Step 2: GIF and video sources**
+
+In `app.js`, accept GIF via a bundled minimal decoder or `ImageDecoder` when available, and video via `<video>` + seek + `drawImage`. Cap at 64 frames and offer a frames-per-second picker (5, 8, 10, 12).
+
+- [ ] **Step 3: Font baking**
+
+`bakeFont(fontData, {bpp = 1})` using `opentype.js`: rasterise ASCII 32..126 into 7 px cells at the font's own scale-to-7px size, emit the 12-byte header, 8-byte glyph records with per-glyph `advance` (clamped 1..255), then the MSB-first column-major bitmap.
+
+- [ ] **Step 4: Tests**
+
+- `framesToAnimEntry` round-trips through `v2_image`-compatible decoding: encode 2 frames, decode with `rleDecode` after stripping each 4-byte prefix, compare to the quantised input.
+- more than 64 frames is rejected.
+- shared palette: every frame's decoded indices index the same palette array.
+- `bakeFont` output is parsed by a Node mirror of `v2_font.c`'s `install_atlas` rules (header 12, glyph 8, `glyph_h`/`baseline` 7, advance non-zero, bitmap_offset >= table size) and accepted.
+- a glyph pixel round-trips at bpp 1, 2 and 4 (set a pixel, read it back through the MSB-first rule).
+
+- [ ] **Step 5: Verify and commit**
+
+Run `cd tools/simulator; node --test test/*.test.mjs` and `powershell -File tools/tests/run_all.ps1`.
+
+```bash
+git add tools/simulator
+git commit -m "feat(sim): animation import and 7 px font baking"
+```
+
+---
+
 ### Task 14: WebSerial flashing
 
 **Files:**
