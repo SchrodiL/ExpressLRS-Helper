@@ -15,6 +15,7 @@
 - Target: `esp32c3`, 4 MB flash, 160 MHz, **no PSRAM**, **no FPU** — no floating point in per-pixel paths.
 - Build: `idf.py build` must pass from a clean checkout. Project path must stay ASCII-only (ccache/kconfgen crash on non-ASCII paths).
 - Build env on this machine: `$env:IDF_TOOLS_PATH="C:\esp\espressif"; $env:IDF_PATH="C:\esp\esp-idf"; $env:PYTHONIOENCODING="utf-8"; $env:PYTHONUTF8="1"; & C:\esp\esp-idf\export.ps1`
+- Host checks (no board needed): `powershell -File tools/tests/run_all.ps1` runs the firmware logic tests, the editor unit tests and the cross-language interop test.
 - Existing RAM budget: framebuffer `s_fb` is 64.8 KB (`240*135*2`). **Static DRAM is already 293,276 / 321,296 bytes (28,020 free, measured in Task 5)** — do not add large static buffers. The 32.4 KB background/animation index buffer must be heap-allocated on first use and shared between background and animation.
 - Assets partition: offset `0x360000`, size `0xA0000`, type `data`, subtype `0x40`.
 - Asset container: magic `0x41524C45` ("ELRA"), version `1`, little-endian, entries 4-byte aligned.
@@ -1146,7 +1147,7 @@ test('quantize never emits an index past the palette', () => {
 
 - [ ] **Step 2: Run, expect module-not-found**
 
-Run: `node --test tools/simulator/test/`
+Run: `node --test tools/simulator/test/*.test.mjs`
 Expected: FAIL — cannot find `../js/format.js`.
 
 - [ ] **Step 3: Implement `format.js`**
@@ -1167,7 +1168,7 @@ Median cut on the RGB histogram, then nearest-colour lookup in RGB565 space. Dit
 
 - [ ] **Step 5: Run tests, expect pass**
 
-Run: `node --test tools/simulator/test/`
+Run: `node --test tools/simulator/test/*.test.mjs`
 Expected: PASS, 5 tests.
 
 - [ ] **Step 6: Commit**
@@ -1233,7 +1234,7 @@ test('every scene draws without throwing', async () => {
 
 - [ ] **Step 2: Run, expect failure**
 
-Run: `node --test tools/simulator/test/`
+Run: `node --test tools/simulator/test/*.test.mjs`
 Expected: FAIL — cannot find `../js/raster.js`.
 
 - [ ] **Step 3: Implement `raster.js`**
@@ -1251,7 +1252,7 @@ Reimplement the eight master-mode pages using only `raster.js` primitives, readi
 
 - [ ] **Step 5: Run tests, expect pass**
 
-Run: `node --test tools/simulator/test/`
+Run: `node --test tools/simulator/test/*.test.mjs`
 Expected: PASS, 4 new tests.
 
 - [ ] **Step 6: Commit**
@@ -1291,7 +1292,7 @@ Expected: writes `expected/*.rgb565`.
 
 - [ ] **Step 4: Run the gate**
 
-Run: `node --test tools/simulator/test/`
+Run: `node --test tools/simulator/test/*.test.mjs`
 Expected: PASS. Then deliberately change one layout constant in `raster.js` and confirm the test FAILS, then revert.
 
 - [ ] **Step 5: Commit**

@@ -1,0 +1,9 @@
+{
+  "name": "elrs-helper-simulator",
+  "private": true,
+  "type": "module",
+  "description": "Browser theme editor for the ELRS Helper V2 board. No dependencies, no build step.",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
