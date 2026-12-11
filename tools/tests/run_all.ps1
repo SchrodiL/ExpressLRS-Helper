@@ -23,4 +23,8 @@ Write-Host "`n=== cross-language interop ==="
 powershell -File (Join-Path $root "tools\tests\interop\run_interop.ps1")
 if ($LASTEXITCODE -ne 0) { throw "interop failed" }
 
+Write-Host "`n=== golden framebuffer ==="
+powershell -File (Join-Path $root "tools\tests\golden\run_golden.ps1")
+if ($LASTEXITCODE -ne 0) { throw "golden render failed" }
+
 Write-Host "`nAll host checks passed."

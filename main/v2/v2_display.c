@@ -433,3 +433,12 @@ esp_err_t v2_display_init(void)
 	         LCD_PIN_DC, LCD_PIN_RST, LCD_PIN_BL);
 	return ESP_OK;
 }
+
+#if defined(V2_GOLDEN_TEST)
+/* Host-only readback for the golden-image parity test. Never compiled into the
+ * device image: tools/tests/golden passes -DV2_GOLDEN_TEST. */
+const v2_color_t *v2_display_golden_fb(void)
+{
+	return s_fb;
+}
+#endif
