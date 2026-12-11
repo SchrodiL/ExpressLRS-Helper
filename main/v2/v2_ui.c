@@ -24,6 +24,7 @@
 #include "ota_wifi.h"
 
 #include "qrcodegen.h"
+#include "v2_anim.h"
 #include "v2_assets.h"
 #include "v2_config.h"
 #include "v2_display.h"
@@ -245,6 +246,15 @@ static uint8_t *s_bg_indices;
 static int16_t s_bg_entry = -1;   // entry index currently decoded, -1 = none
 static int16_t s_bg_bad = -1;     // entry index that already failed, -1 = none
 static bool s_bg_active;
+
+// Animation state, shared with the static path above: the same index buffer,
+// the same decode latch and the same s_bg_entry marker. s_bg_frame is the frame
+// of the clip currently in the buffer, so a clip costs one decode per frame
+// change and nothing while the index holds still. s_bg_t0 is the clip's start,
+// re-armed whenever the scene changes so a new clip begins at frame 0.
+static int32_t s_bg_frame = -1;   // animation frame currently decoded, -1 = none
+static uint32_t s_bg_t0;          // now_ms() when the current clip started
+static int16_t s_bg_scene = -1;   // scene s_bg_t0 belongs to, -1 = none
 
 static void draw_stredit(void);
 
@@ -974,6 +984,55 @@ static uint8_t scene_dim_placeholder(const scene_t scene)
 }
 
 /*
+ * Decode and paint the current frame of an animation entry into the shared
+ * background buffer. The decode is skipped while the computed frame index is
+ * still the one in the buffer, and a failed decode latches s_bg_bad so a
+ * corrupt clip costs one attempt instead of one per redraw.
+ *
+ * The static path below never runs for an index that has an animation entry
+ * (v2_assets_find counts per type, and both paths key on the same scene
+ * index), so s_bg_entry and s_bg_frame always describe the same asset.
+ */
+static void paint_animation(const v2_asset_entry_t *e, uint8_t index)
+{
+    if (s_bg_indices == NULL) {
+        s_bg_indices = heap_caps_malloc(LCD_H_RES * LCD_V_RES,
+                                        MALLOC_CAP_8BIT);
+        if (s_bg_indices == NULL) {
+            return;
+        }
+        s_bg_entry = -1;
+        s_bg_frame = -1;
+    }
+
+    const uint16_t frame =
+        v2_anim_frame_for(e->fps_x10, now_ms() - s_bg_t0, e->frame_count);
+
+    if (s_bg_entry != (int16_t)index || s_bg_frame != (int32_t)frame) {
+        if (!v2_anim_decode(e, frame, s_bg_indices, LCD_H_RES * LCD_V_RES)) {
+            s_bg_entry = -1;
+            s_bg_frame = -1;
+            s_bg_bad = (int16_t)index;
+            return;
+        }
+        s_bg_entry = (int16_t)index;
+        s_bg_frame = (int32_t)frame;
+    }
+
+    const uint16_t *palette = v2_image_palette(e);
+    if (palette == NULL) {
+        s_bg_entry = -1;
+        s_bg_frame = -1;
+        s_bg_bad = (int16_t)index;
+        return;
+    }
+
+    v2_image_blit_dim(s_bg_indices, e->width, e->height, palette, 0, 0,
+                      scene_dim_placeholder(s.scene));
+    s_bg_active = true;
+}
+
+/*
  * Paint the scene backdrop before the page draws its own content. The decoded
  * frame lives on the heap: a 32.4 KB array in .bss overflows dram0_0_seg by
  * about 4.5 KB, while the runtime heap has ~100 KB from _heap_start. Lazy
@@ -981,11 +1040,23 @@ static uint8_t scene_dim_placeholder(const scene_t scene)
  * missing or undecodable image leaves s_bg_active false so the page clears
  * itself as before; a failed entry is latched in s_bg_bad, so a corrupt asset
  * costs one decode attempt rather than one per frame.
+ *
+ * An animation mapped to the scene reuses that one buffer and that one latch,
+ * so a device never holds two decoded frames. No timer is added: the frame
+ * index is a pure function of the clock the redraw already reads.
  */
 static void paint_background(void)
 {
     v2_display_clear(V2_BG);
     s_bg_active = false;
+
+    // A new scene restarts its clip at frame 0. s.scene is assigned from many
+    // call sites (scene_slide, go_home, the monitor pager, the menu handlers),
+    // so the change is caught here instead of at each of them.
+    if (s_bg_scene != (int16_t)s.scene) {
+        s_bg_scene = (int16_t)s.scene;
+        s_bg_t0 = now_ms();
+    }
 
     const uint8_t index = scene_bg_placeholder(s.scene);
     if (index == 0xFF || !v2_assets_ready()) {
@@ -997,6 +1068,15 @@ static void paint_background(void)
     }
     if (s_bg_entry != (int16_t)index) {
         s_bg_bad = -1;          // new entry: allow a fresh attempt
+    }
+
+    // An animation mapped to this scene replaces the static image. An entry
+    // that is present but unusable (no frames, no rate, no pixels) falls
+    // through to the image path so the scene still gets a backdrop.
+    const v2_asset_entry_t *anim = v2_assets_find(V2_ASSET_ANIM, index);
+    if (anim != NULL && v2_anim_usable(anim)) {
+        paint_animation(anim, index);
+        return;
     }
 
     const v2_asset_entry_t *e = v2_assets_find(V2_ASSET_IMAGE, index);

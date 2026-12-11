@@ -14,10 +14,12 @@ $candidates = @(
     "$root\main\v2\v2_image.c",
     "$root\main\v2\v2_font.c",
     "$root\main\v2\v2_theme.c",
+    "$root\main\v2\v2_anim.c",
     "$root\tools\tests\test_assets.c",
     "$root\tools\tests\test_image.c",
     "$root\tools\tests\test_font.c",
     "$root\tools\tests\test_theme.c",
+    "$root\tools\tests\test_anim.c",
     "$root\tools\tests\host_stubs.c",
     "$root\tools\tests\test_main.c"
 )

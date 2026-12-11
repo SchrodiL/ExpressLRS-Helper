@@ -5,6 +5,7 @@ idf_component_register(SRCS
                             "halfduplex_uart.c"
                             "ota_wifi.c"
                             "v2/v2_main.c"
+                            "v2/v2_anim.c"
                             "v2/v2_assets.c"
                             "v2/v2_display.c"
                             "v2/v2_font.c"
