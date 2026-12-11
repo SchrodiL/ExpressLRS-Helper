@@ -243,18 +243,34 @@ static ui_state_t s;
 // dram0_0_seg by ~4.5 KB; the runtime heap has ~100 KB from _heap_start, so
 // the plan's 32.4 KB budget fits here without touching the static image.
 static uint8_t *s_bg_indices;
-static int16_t s_bg_entry = -1;   // entry index currently decoded, -1 = none
-static int16_t s_bg_bad = -1;     // entry index that already failed, -1 = none
+static int16_t s_bg_entry = -1;   // scene_bg value currently decoded, -1 = none
+static int16_t s_bg_bad = -1;     // scene_bg value that already failed, -1 = none
 static bool s_bg_active;
+
+// The theme's scene_bg value is one byte and names an asset in one of two
+// namespaces. v2_assets_find() counts entries per type, so without a namespace
+// bit the same ordinal would name both the Nth image and the Nth animation and
+// the editor could not express "image 3 here, animation 0 there":
+//
+//   0xFF          no background (the built-in default)
+//   0x00 .. 0x7F  the Nth static image entry
+//   0x80 | n      the Nth animation entry, n in 0x00 .. 0x7F
+//
+// s_bg_entry and s_bg_bad above are keyed on that full, unmasked value, so an
+// image and an animation that share an ordinal never share a cache slot or a
+// failure latch.
 
 // Animation state, shared with the static path above: the same index buffer,
 // the same decode latch and the same s_bg_entry marker. s_bg_frame is the frame
 // of the clip currently in the buffer, so a clip costs one decode per frame
 // change and nothing while the index holds still. s_bg_t0 is the clip's start,
 // re-armed whenever the scene changes so a new clip begins at frame 0.
+// s_bg_animating records that the last paint_background() blitted a live frame;
+// the UI loop's strip-only fast paths honour it so a clip never freezes.
 static int32_t s_bg_frame = -1;   // animation frame currently decoded, -1 = none
 static uint32_t s_bg_t0;          // now_ms() when the current clip started
 static int16_t s_bg_scene = -1;   // scene s_bg_t0 belongs to, -1 = none
+static bool s_bg_animating;       // an animation frame was painted last time
 
 static void draw_stredit(void);
 
@@ -989,11 +1005,11 @@ static uint8_t scene_dim_placeholder(const scene_t scene)
  * still the one in the buffer, and a failed decode latches s_bg_bad so a
  * corrupt clip costs one attempt instead of one per redraw.
  *
- * The static path below never runs for an index that has an animation entry
- * (v2_assets_find counts per type, and both paths key on the same scene
- * index), so s_bg_entry and s_bg_frame always describe the same asset.
+ * key is the full unmasked scene_bg value, not the ordinal handed to
+ * v2_assets_find(), so an image and an animation sharing an ordinal stay in
+ * separate cache slots.
  */
-static void paint_animation(const v2_asset_entry_t *e, uint8_t index)
+static void paint_animation(const v2_asset_entry_t *e, uint8_t key)
 {
     if (s_bg_indices == NULL) {
         s_bg_indices = heap_caps_malloc(LCD_H_RES * LCD_V_RES,
@@ -1008,14 +1024,14 @@ static void paint_animation(const v2_asset_entry_t *e, uint8_t index)
     const uint16_t frame =
         v2_anim_frame_for(e->fps_x10, now_ms() - s_bg_t0, e->frame_count);
 
-    if (s_bg_entry != (int16_t)index || s_bg_frame != (int32_t)frame) {
+    if (s_bg_entry != (int16_t)key || s_bg_frame != (int32_t)frame) {
         if (!v2_anim_decode(e, frame, s_bg_indices, LCD_H_RES * LCD_V_RES)) {
             s_bg_entry = -1;
             s_bg_frame = -1;
-            s_bg_bad = (int16_t)index;
+            s_bg_bad = (int16_t)key;
             return;
         }
-        s_bg_entry = (int16_t)index;
+        s_bg_entry = (int16_t)key;
         s_bg_frame = (int32_t)frame;
     }
 
@@ -1023,13 +1039,14 @@ static void paint_animation(const v2_asset_entry_t *e, uint8_t index)
     if (palette == NULL) {
         s_bg_entry = -1;
         s_bg_frame = -1;
-        s_bg_bad = (int16_t)index;
+        s_bg_bad = (int16_t)key;
         return;
     }
 
     v2_image_blit_dim(s_bg_indices, e->width, e->height, palette, 0, 0,
                       scene_dim_placeholder(s.scene));
     s_bg_active = true;
+    s_bg_animating = true;
 }
 
 /*
@@ -1041,14 +1058,21 @@ static void paint_animation(const v2_asset_entry_t *e, uint8_t index)
  * itself as before; a failed entry is latched in s_bg_bad, so a corrupt asset
  * costs one decode attempt rather than one per frame.
  *
- * An animation mapped to the scene reuses that one buffer and that one latch,
- * so a device never holds two decoded frames. No timer is added: the frame
- * index is a pure function of the clock the redraw already reads.
+ * The theme's scene_bg value picks the namespace: 0xFF is no background,
+ * 0x00..0x7F names the Nth static image and 0x80 | n names the Nth animation.
+ * The two lookups are mutually exclusive and the cache key is the full
+ * unmasked value, so an image and an animation with the same ordinal never
+ * collide in s_bg_entry or in the s_bg_bad latch.
+ *
+ * An animation reuses that one buffer and that one latch, so a device never
+ * holds two decoded frames. No timer is added: the frame index is a pure
+ * function of the clock the redraw already reads.
  */
 static void paint_background(void)
 {
     v2_display_clear(V2_BG);
     s_bg_active = false;
+    s_bg_animating = false;
 
     // A new scene restarts its clip at frame 0. s.scene is assigned from many
     // call sites (scene_slide, go_home, the monitor pager, the menu handlers),
@@ -1058,28 +1082,31 @@ static void paint_background(void)
         s_bg_t0 = now_ms();
     }
 
-    const uint8_t index = scene_bg_placeholder(s.scene);
-    if (index == 0xFF || !v2_assets_ready()) {
+    const uint8_t value = scene_bg_placeholder(s.scene);
+    if (value == 0xFF || !v2_assets_ready()) {
         return;
     }
 
-    if (s_bg_bad == (int16_t)index) {
+    if (s_bg_bad == (int16_t)value) {
         return;                 // already known bad; don't retry every frame
     }
-    if (s_bg_entry != (int16_t)index) {
-        s_bg_bad = -1;          // new entry: allow a fresh attempt
+    if (s_bg_entry != (int16_t)value) {
+        s_bg_bad = -1;          // new value: allow a fresh attempt
     }
 
-    // An animation mapped to this scene replaces the static image. An entry
-    // that is present but unusable (no frames, no rate, no pixels) falls
-    // through to the image path so the scene still gets a backdrop.
-    const v2_asset_entry_t *anim = v2_assets_find(V2_ASSET_ANIM, index);
-    if (anim != NULL && v2_anim_usable(anim)) {
-        paint_animation(anim, index);
+    // Animation namespace: 0x80 | ordinal. A value that names an animation
+    // never falls back to an image - the two ordinals mean different assets.
+    if ((value & 0x80u) != 0u) {
+        const v2_asset_entry_t *anim =
+            v2_assets_find(V2_ASSET_ANIM, (uint16_t)(value & 0x7Fu));
+        if (anim != NULL && v2_anim_usable(anim)) {
+            paint_animation(anim, value);
+        }
         return;
     }
 
-    const v2_asset_entry_t *e = v2_assets_find(V2_ASSET_IMAGE, index);
+    // Image namespace: 0x00 .. 0x7F.
+    const v2_asset_entry_t *e = v2_assets_find(V2_ASSET_IMAGE, value);
     if (e == NULL) {
         return;
     }
@@ -1093,19 +1120,19 @@ static void paint_background(void)
         s_bg_entry = -1;
     }
 
-    if (s_bg_entry != (int16_t)index) {
+    if (s_bg_entry != (int16_t)value) {
         if (!v2_image_decode(e, s_bg_indices, LCD_H_RES * LCD_V_RES)) {
             s_bg_entry = -1;
-            s_bg_bad = (int16_t)index;
+            s_bg_bad = (int16_t)value;
             return;
         }
-        s_bg_entry = (int16_t)index;
+        s_bg_entry = (int16_t)value;
     }
 
     const uint16_t *palette = v2_image_palette(e);
     if (palette == NULL) {
         s_bg_entry = -1;
-        s_bg_bad = (int16_t)index;
+        s_bg_bad = (int16_t)value;
         return;
     }
 
@@ -5931,15 +5958,17 @@ static void v2_ui_task(void *arg)
             (int32_t)(now - s.last_full_ms) >= V2_UI_FLOW_SYNC_MS;
         if ((int32_t)(now - s.last_draw_ms) >= (int32_t)frame_ms) {
             s.last_draw_ms = now;
+            // A live background animation must keep advancing, so a scene with
+            // one always takes the full draw_scene() path below.
             if (hatch_flow && s.hatch_flush_on && !flow_sync &&
-                s.scene != SC_SPLASH) {
+                s.scene != SC_SPLASH && !s_bg_animating) {
                 // flow-only frame: repaint the hatch rect and flush just that
                 // band (a full-frame flush would take ~13 ms over SPI)
                 quick_draw_hatch(s.hatch_x, s.hatch_y, s.hatch_w, 7,
                                  (int)(now / V2_UI_HATCH_STEP_MS));
                 v2_display_flush_strip(s.hatch_x, s.hatch_y, s.hatch_w, 7, 0);
             } else if (ant_flow && s.ant_flush_on && !flow_sync &&
-                       s.scene != SC_SPLASH) {
+                       s.scene != SC_SPLASH && !s_bg_animating) {
                 // arc sweep frame: repaint the icon rect and push its four
                 // 8-row strips
                 draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
@@ -5948,7 +5977,7 @@ static void v2_ui_task(void *arg)
                     v2_display_flush_strip(ANT_ICON_X, ay, ICON_W, 8, 0);
                 }
             } else if (pad_flow && s.pad_flush_on && !flow_sync &&
-                       s.scene != SC_SPLASH) {
+                       s.scene != SC_SPLASH && !s_bg_animating) {
                 // stick glide frame: the icon is large, so push it on every
                 // V2_UI_PAD_FLOW_MS tick; the LIVE hatch follows its phase
                 if ((uint32_t)(now - s.pad_last_ms) >= V2_UI_PAD_FLOW_MS) {
