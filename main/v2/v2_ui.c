@@ -5946,11 +5946,14 @@ static void v2_ui_task(void *arg)
         // page transitions and the flows run at the fastest gate; the
         // one-shot row / value animations keep their 12 ms pacing
         const bool ota_busy = s.scene == SC_OTA_WIFI && ota_wifi_busy();
+        // A live animation forces full draws (draw_scene + a ~13 ms SPI
+        // flush), so it must not inherit the 5 ms flow gate: that would
+        // saturate the UI task. Fall back to the normal 33 ms frame.
         const uint32_t frame_ms =
             (val_anim || row_anim || prof_anim)
                 ? V2_UI_ANIM_FRAME_MS
                 : ((s.slide_active || hatch_flow || ant_flow || pad_flow)
-                       ? V2_UI_FLOW_FRAME_MS
+                       ? (s_bg_animating ? V2_UI_FRAME_MS : V2_UI_FLOW_FRAME_MS)
                        : (ota_busy ? V2_OTA_PROGRESS_MS : V2_UI_FRAME_MS));
         // a flow-only frame skips draw_scene, so re-sync the whole panel
         // every V2_UI_FLOW_SYNC_MS to pick up anything else that changed
