@@ -212,3 +212,28 @@ XC6206 SOT-23 的封装额定耗散约 **250 mW（25 °C）**，θJA ≈ 300–4
 - EdgeTX `radio/src/pulses/crossfire.cpp`
 - ExpressLRS 新 UI 草案（PR #3884 / `feature/cool-ui`）：
   https://github.com/ExpressLRS/ExpressLRS/pull/3884
+
+## 主题素材分区（assets）
+
+V2 固件把背景图、字体和菜单顺序放在一个**独立的数据分区**里，换主题不需要重新编译固件。
+
+| 项目 | 值 |
+|---|---|
+| 偏移 | `0x360000`（`ota_1` 结束处） |
+| 大小 | `0xA0000`（640 KB，到 4 MB 末尾） |
+| 类型 / 子类型 | `data` / `0x40` |
+| 标签 | `assets` |
+| 访问方式 | `esp_partition_mmap` 只读映射，不占 RAM、不用文件系统 |
+
+写入只有一个地址：`esptool -p COMx write_flash 0x360000 assets.bin`，或者浏览器编辑器里的"烧写"。
+
+**OTA 不会重写分区表。** 已经通过 OTA 升级过的机器仍保留旧分区表，看不到 `assets` 分区，主题会一直回退到默认外观。这类机器需要整片 USB 烧录一次。
+
+**素材缺失或校验失败时固件正常启动**，用回退的内置外观，只在串口打一行警告：
+
+```
+W (xxx) main_v2: assets partition missing or invalid; using built-in look
+```
+
+容器格式、调色板/RLE、字体图集和主题字段的完整约定见
+[tools/simulator/README.md](tools/simulator/README.md)。
