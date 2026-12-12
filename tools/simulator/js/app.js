@@ -39,8 +39,7 @@ let restoreFailed = false;
 
 const elements = {
   canvas: byId('preview'),
-  sceneList: byId('sceneList'),
-  sceneSelect: byId('sceneSelect'),
+  pageGrid: byId('pageGrid'),
   playToggle: byId('playToggle'),
   playStatus: byId('playStatus'),
   dropZone: byId('dropZone'),
@@ -54,7 +53,6 @@ const elements = {
   dimRange: byId('dimRange'),
   dimValue: byId('dimValue'),
   sceneHint: byId('sceneHint'),
-  pageOrderList: byId('pageOrderList'),
   budgetText: byId('budgetText'),
   budgetFill: byId('budgetFill'),
   budgetTrack: document.querySelector('.budget-track'),
@@ -145,32 +143,101 @@ function renderPreview() {
   ctx.putImageData(raster.flush(), 0, 0);
 }
 
-function renderSceneList() {
-  elements.sceneList.replaceChildren();
-  for (const scene of SCENES) {
-    const li = document.createElement('li');
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.dataset.scene = scene.id;
-    button.textContent = sceneLabel(scene.id);
-    button.classList.toggle('active', scene.id === activeSceneId);
-    button.addEventListener('click', () => {
+/*
+ * Pages are presented as live thumbnails, not as tabs: clicking a thumbnail
+ * previews that page, dragging a quick page onto another reorders the carousel.
+ * The device page is the home screen and is not part of the carousel, so it is
+ * pinned and not draggable.
+ */
+function drawThumbnail(canvas, sceneId) {
+  const thumb = createRaster(PANEL_W, PANEL_H);
+  const resolved = model.assetForBackground(model.sceneBgFor(sceneId));
+  const dim = model.sceneDimFor(sceneId);
+  thumb.clear(0);
+  let painted = false;
+  if (resolved && resolved.isAnim) {
+    thumb.blit565(animFrameRgb565(resolved.asset.entry, 0), PANEL_W, PANEL_H,
+                  { fit: 'stretch', dim });
+    painted = true;
+  } else if (resolved) {
+    thumb.blitRGBA(resolved.asset.fitted, { fit: 'stretch', dim });
+    painted = true;
+  }
+  drawScene(sceneId, thumb, painted ? { paintedBackground: true } : {});
+  canvas.getContext('2d').putImageData(thumb.flush(), 0, 0);
+}
+
+function missionPages() {
+  const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
+  return [{ id: 'device', locked: true }, ...order.map((page) => ({ id: `quick${page}`, page }))];
+}
+
+function renderMission() {
+  const grid = elements.pageGrid;
+  if (!grid) return;
+  grid.replaceChildren();
+
+  for (const entry of missionPages()) {
+    const card = document.createElement('div');
+    card.className = 'mission-card';
+    card.classList.toggle('active', entry.id === activeSceneId);
+    card.dataset.scene = entry.id;
+    if (entry.locked) card.classList.add('locked');
+
+    const canvas = document.createElement('canvas');
+    canvas.width = PANEL_W;
+    canvas.height = PANEL_H;
+    drawThumbnail(canvas, entry.id);
+
+    const label = document.createElement('div');
+    label.className = 'mission-label';
+    const name = document.createElement('span');
+    name.textContent = sceneLabel(entry.id);
+    label.append(name);
+    if (entry.locked) {
+      const badge = document.createElement('span');
+      badge.className = 'mission-badge';
+      badge.textContent = t('homeBadge');
+      label.append(badge);
+    }
+
+    card.append(canvas, label);
+
+    card.addEventListener('click', () => {
       if (playing) setPlaying(false);
-      setActiveScene(scene.id);
+      setActiveScene(entry.id);
     });
-    li.append(button);
-    elements.sceneList.append(li);
+
+    if (!entry.locked) {
+      card.draggable = true;
+      card.addEventListener('dragstart', (event) => {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', String(entry.page));
+        card.classList.add('dragging');
+      });
+      card.addEventListener('dragend', () => card.classList.remove('dragging'));
+      card.addEventListener('dragover', (event) => {
+        event.preventDefault();
+        card.classList.add('drop-target');
+      });
+      card.addEventListener('dragleave', () => card.classList.remove('drop-target'));
+      card.addEventListener('drop', (event) => {
+        event.preventDefault();
+        card.classList.remove('drop-target');
+        const from = Number(event.dataTransfer.getData('text/plain'));
+        if (!Number.isInteger(from) || from === entry.page) return;
+        const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
+        const fromPos = order.indexOf(from);
+        const toPos = order.indexOf(entry.page);
+        if (fromPos < 0 || toPos < 0) return;
+        model.movePage(fromPos, toPos);
+        refreshAll();
+      });
+    }
+
+    grid.append(card);
   }
 }
-
-function renderSceneSelect() {
-  elements.sceneSelect.replaceChildren();
-  for (const scene of SCENES) {
-    elements.sceneSelect.add(new Option(sceneLabel(scene.id), scene.id));
-  }
-  elements.sceneSelect.value = activeSceneId;
-}
-
 function renderAssetList() {
   elements.assetList.replaceChildren();
   elements.emptyAssets.hidden = model.assets.length > 0;
@@ -268,81 +335,6 @@ function renderRightPanel() {
   updateSceneHint();
 }
 
-function renderPageOrder() {
-  elements.pageOrderList.replaceChildren();
-
-  const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
-  order.forEach((page, position) => {
-    const li = document.createElement('li');
-    li.draggable = true;
-    li.dataset.position = String(position);
-
-    const pos = document.createElement('span');
-    pos.className = 'pos';
-    pos.textContent = String(position + 1);
-    pos.title = t('pageRow', { n: position + 1 });
-
-    const label = document.createElement('span');
-    label.className = 'label';
-    label.textContent = sceneLabel(`quick${page}`);
-
-    const buttons = document.createElement('span');
-    buttons.className = 'reorder';
-    const up = document.createElement('button');
-    up.type = 'button';
-    up.textContent = '\u25B2';
-    up.title = t('moveUp');
-    up.setAttribute('aria-label', `${t('moveUp')} ${label.textContent}`);
-    up.disabled = position === 0;
-    up.addEventListener('click', () => {
-      model.movePage(position, position - 1);
-      renderPageOrder();
-      renderPreview();
-      saveProject();
-    });
-
-    const down = document.createElement('button');
-    down.type = 'button';
-    down.textContent = '\u25BC';
-    down.title = t('moveDown');
-    down.setAttribute('aria-label', `${t('moveDown')} ${label.textContent}`);
-    down.disabled = position === QUICK_PAGE_COUNT - 1;
-    down.addEventListener('click', () => {
-      model.movePage(position, position + 1);
-      renderPageOrder();
-      renderPreview();
-      saveProject();
-    });
-    buttons.append(up, down);
-
-    li.addEventListener('dragstart', (event) => {
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', String(position));
-      li.classList.add('dragging');
-    });
-    li.addEventListener('dragend', () => li.classList.remove('dragging'));
-    li.addEventListener('dragover', (event) => {
-      event.preventDefault();
-      li.classList.add('drop-target');
-    });
-    li.addEventListener('dragleave', () => li.classList.remove('drop-target'));
-    li.addEventListener('drop', (event) => {
-      event.preventDefault();
-      li.classList.remove('drop-target');
-      const from = Number(event.dataTransfer.getData('text/plain'));
-      if (Number.isInteger(from)) {
-        model.movePage(from, position);
-        renderPageOrder();
-        renderPreview();
-        saveProject();
-      }
-    });
-
-    li.append(pos, label, buttons);
-    elements.pageOrderList.append(li);
-  });
-}
-
 function updateBudget() {
   const { used, capacity } = model.budget();
   const over = used > capacity;
@@ -382,11 +374,9 @@ function applyStaticLabels() {
 
 function refreshAll() {
   applyStaticLabels();
-  renderSceneList();
-  renderSceneSelect();
+  renderMission();
   renderAssetList();
   renderRightPanel();
-  renderPageOrder();
   updateBudget();
   document.body.dataset.assets = String(model.assets.length);
   document.body.dataset.deviceBg = String(model.sceneBgFor('device'));
@@ -400,9 +390,8 @@ function refreshAll() {
 function setActiveScene(sceneId) {
   if (!SCENE_BY_ID.has(sceneId)) return;
   activeSceneId = sceneId;
-  elements.sceneSelect.value = sceneId;
-  elements.sceneList.querySelectorAll('button').forEach((button) => {
-    button.classList.toggle('active', button.dataset.scene === sceneId);
+  document.querySelectorAll('.mission-card').forEach((card) => {
+    card.classList.toggle('active', card.dataset.scene === sceneId);
   });
   renderRightPanel();
   renderPreview();
@@ -592,10 +581,6 @@ async function importFiles(fileList) {
 
 /* ---------------------------------------------------------------- wiring */
 
-elements.sceneSelect.addEventListener('change', () => {
-  if (playing) setPlaying(false);
-  setActiveScene(elements.sceneSelect.value);
-});
 
 elements.bgSelect.addEventListener('change', () => {
   const value = Number(elements.bgSelect.value);

@@ -38,6 +38,9 @@ const DICTIONARIES = {
     noBackground: 'No background assigned to this scene.',
     animationAssigned: 'Animation background assigned',
 
+    pages: 'Pages',
+    pagesHint: 'Click a page to preview it. Drag a quick page onto another to reorder the carousel.',
+    homeBadge: 'HOME',
     pageOrder: 'Quick page order',
     moveUp: 'Move up',
     moveDown: 'Move down',
@@ -111,6 +114,10 @@ const DICTIONARIES = {
     quickShared: '六个快捷页面共用一张背景。',
     noBackground: '当前场景未分配背景。',
     animationAssigned: '已分配动画背景',
+
+    pages: '页面',
+    pagesHint: '点一下预览该页；把一个快捷页拖到另一个上即可调整轮播顺序。',
+    homeBadge: '主页',
 
     pageOrder: '快捷页面顺序',
     moveUp: '上移',

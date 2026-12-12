@@ -17,10 +17,6 @@
 
   <main class="layout">
     <aside class="panel left">
-      <section class="block">
-        <h2 data-i18n="scenes">Scenes</h2>
-        <ul id="sceneList" class="scene-list"></ul>
-      </section>
 
       <section class="block">
         <h2 data-i18n="assets">Backgrounds</h2>
@@ -42,13 +38,15 @@
         <canvas id="preview" width="240" height="135" data-i18n-aria="preview" aria-label="Preview"></canvas>
       </div>
       <div class="preview-controls">
-        <label class="inline">
-          <span data-i18n="scene">Scene</span>
-          <select id="sceneSelect"></select>
-        </label>
         <button id="playToggle" type="button" class="secondary" data-i18n="play">Play</button>
         <span id="playStatus" class="muted" aria-live="polite"></span>
       </div>
+
+      <section class="mission-block">
+        <h2 data-i18n="pages">Pages</h2>
+        <p class="muted" data-i18n="pagesHint">Click a page to preview it. Drag a quick page onto another to reorder the carousel.</p>
+        <div id="pageGrid" class="mission-grid"></div>
+      </section>
     </section>
 
     <aside class="panel right">
@@ -72,10 +70,7 @@
         <p id="sceneHint" class="muted"></p>
       </section>
 
-      <section class="block grow">
-        <h2 data-i18n="pageOrder">Quick page order</h2>
-        <ol id="pageOrderList" class="page-order"></ol>
-      </section>
+
 
     </aside>
   </main>

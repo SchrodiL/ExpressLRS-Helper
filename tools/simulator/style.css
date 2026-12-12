@@ -570,3 +570,77 @@ h2 {
     bottom: 0;
   }
 }
+
+/* ---------------------------------------------------- page grid ("mission") */
+/*
+ * Pages are shown as live 240x135 thumbnails, not as a list of tabs: the user
+ * drags a page itself to reorder it, and clicks one to preview it.
+ */
+.mission-block {
+  margin-top: 18px;
+}
+
+.mission-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.mission-card {
+  position: relative;
+  padding: 6px;
+  border: 1px solid var(--line, #2a2a32);
+  border-radius: 8px;
+  background: #0d0d11;
+  cursor: pointer;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.mission-card:hover {
+  border-color: #4a4a58;
+}
+
+.mission-card.active {
+  border-color: #ff601c;
+  box-shadow: 0 0 0 1px #ff601c inset;
+}
+
+.mission-card.dragging {
+  opacity: 0.45;
+}
+
+.mission-card.drop-target {
+  border-color: #8ad4ff;
+  transform: scale(1.03);
+}
+
+.mission-card canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  image-rendering: pixelated;
+  border-radius: 4px;
+}
+
+.mission-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: #b9b9c6;
+}
+
+.mission-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #1c1c24;
+  color: #8a8a99;
+}
+
+.mission-card.locked {
+  cursor: default;
+}
