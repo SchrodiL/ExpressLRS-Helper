@@ -34,7 +34,8 @@ typedef uint16_t v2_color_t;
 
 /*
  * Wire layout shared with the browser packer (Task 10). Every field is a
- * uint8/uint16 and the struct is packed by the explicit reserved byte, so the
+ * uint8/uint16 with no implicit padding (the fourth byte, formerly reserved, now
+ * carries the font index), so the
  * in-memory layout is the wire layout on ESP32-C3 and on the host.
  */
 typedef struct {

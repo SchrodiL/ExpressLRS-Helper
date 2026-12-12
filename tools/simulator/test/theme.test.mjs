@@ -14,6 +14,7 @@ import {
   CAPACITY,
   DEFAULT_PAGE_ORDER,
   NO_BG,
+  MAX_QUICK_ROWS,
   createThemeModel,
   fitImageData,
   sceneIndexOf,
@@ -292,4 +293,33 @@ test('font index round-trips through the theme payload', () => {
   model.setFontIndex(2);
   const parsed = parseTheme(model.themeBytes());
   assert.equal(parsed.fontIndex, 2);
+});
+test('reordering rows never lowers quickRows, so bigger pages keep their rows', () => {
+  const model = createThemeModel();
+  const before = model.quickRows;
+  model.setRowOrder([2, 0, 1], 3);
+  assert.equal(model.quickRows, before, 'quickRows must stay at the maximum');
+  assert.equal(model.quickRows, MAX_QUICK_ROWS);
+  model.moveRow(3, 2, 0);
+  assert.equal(model.quickRows, MAX_QUICK_ROWS);
+});
+
+test('removing a font keeps the theme font index pointing at a real font', () => {
+  const model = createThemeModel();
+  const font = (name) => ({
+    type: 1, format: 0, flags: 0, width: 0, height: 0,
+    frameCount: 0, fpsX10: 0, name, data: new Uint8Array(40),
+  });
+  const f0 = model.addPackedAsset(font('f0'));
+  const f1 = model.addPackedAsset(font('f1'));
+
+  model.setFontIndex(model.fontOrdinalOf(f1));
+  assert.equal(model.fontIndex, 1);
+
+  // Removing f0 shifts f1 to ordinal 0, and the index must follow it.
+  model.removeImage(f0);
+  assert.equal(model.fontIndex, 0);
+  // f1 moved to index 0, so look it up by name rather than by its old index.
+  const f1Now = model.assets.findIndex((a) => a.name === 'f1');
+  assert.equal(model.fontOrdinalOf(f1Now), 0);
 });

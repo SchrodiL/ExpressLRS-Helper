@@ -28,6 +28,11 @@ import { rleDecode } from './rle.js';
 const byId = (id) => document.getElementById(id);
 
 let animStartMs = performance.now();
+/*
+ * Autosave must stay off until the stored project has been restored, or the
+ * first refreshAll() overwrites it with an empty model on every load.
+ */
+let projectReady = false;
 
 const elements = {
   canvas: byId('preview'),
@@ -52,7 +57,6 @@ const elements = {
   budgetTrack: document.querySelector('.budget-track'),
   budgetWarn: byId('budgetWarn'),
   exportBtn: byId('exportBtn'),
-  rowOrderList: byId('rowOrderList'),
   flashBtn: byId('flashBtn'),
   toast: byId('toast'),
 };
@@ -370,54 +374,6 @@ function applyStaticLabels() {
   });
 }
 
-function activeQuickPage() {
-  const match = /^quick(\d)$/.exec(activeSceneId);
-  return match ? Number(match[1]) : -1;
-}
-
-function renderRowOrder() {
-  const list = elements.rowOrderList;
-  if (!list) return;
-  list.replaceChildren();
-
-  const page = activeQuickPage();
-  if (page < 0) {
-    const li = document.createElement('li');
-    li.className = 'muted';
-    li.textContent = t('rowOrderOnlyQuick');
-    list.append(li);
-    return;
-  }
-
-  const rowCount = QUICK_ROW_COUNTS[page] ?? 3;
-  for (let pos = 0; pos < rowCount; pos++) {
-    const li = document.createElement('li');
-    const label = document.createElement('span');
-    label.textContent = `${pos + 1}. slot ${model.quickRowOrder[pos] ?? pos}`;
-
-    const up = document.createElement('button');
-    up.type = 'button';
-    up.textContent = '\u25b2';
-    up.disabled = pos === 0;
-    up.addEventListener('click', () => {
-      model.moveRow(rowCount, pos, pos - 1);
-      refreshAll();
-    });
-
-    const down = document.createElement('button');
-    down.type = 'button';
-    down.textContent = '\u25bc';
-    down.disabled = pos === rowCount - 1;
-    down.addEventListener('click', () => {
-      model.moveRow(rowCount, pos, pos + 1);
-      refreshAll();
-    });
-
-    li.append(label, up, down);
-    list.append(li);
-  }
-}
-
 function refreshAll() {
   applyStaticLabels();
   renderSceneList();
@@ -425,8 +381,8 @@ function refreshAll() {
   renderAssetList();
   renderRightPanel();
   renderPageOrder();
-  renderRowOrder();
   updateBudget();
+  document.body.dataset.assets = String(model.assets.length);
   saveProject();
   renderPreview();
   updatePlayLabel();
@@ -638,6 +594,7 @@ elements.bgSelect.addEventListener('change', () => {
   const value = Number(elements.bgSelect.value);
   model.assign(activeSceneId, value === NO_BG ? null : value);
   updateSceneHint();
+  saveProject();
   renderPreview();
 });
 
@@ -790,6 +747,9 @@ function entryToImageData(entry) {
 }
 
 function saveProject() {
+  if (!projectReady) return;
+  // The headless self test must never touch the user's saved project.
+  if (new URLSearchParams(window.location.search).has('selftest')) return;
   try {
     const doc = {
       v: 1,
@@ -856,7 +816,9 @@ function loadProject() {
     model.setRowOrder(doc.quickRowOrder, doc.quickRows || MAX_QUICK_ROWS);
     doc.sceneBg?.forEach((value, i) => { model.sceneBg[i] = value; });
     doc.sceneDim?.forEach((value, i) => { model.sceneDim[i] = value; });
-    if (doc.activeScene) activeSceneId = doc.activeScene;
+    if (doc.activeScene && SCENE_BY_ID.has(doc.activeScene)) {
+      activeSceneId = doc.activeScene;
+    }
     return true;
   } catch (error) {
     console.warn('restore failed', error);
@@ -898,13 +860,38 @@ async function runSelfTest() {
   }
 }
 
-if (new URLSearchParams(window.location.search).has('selftest')) {
+const params = new URLSearchParams(window.location.search);
+if (params.has('selftest')) {
   window.addEventListener('load', () => { runSelfTest(); });
 }
-/* Restore the last project before the first paint. The self test deliberately
- * skips this so it always starts from an empty model. */
-if (!new URLSearchParams(window.location.search).has('selftest')) {
+
+/* Persistence probe for tools/tests/browser-smoke.ps1: build one asset, allow
+ * autosave, then the next plain load must restore it. */
+if (params.has('seed')) {
+  window.addEventListener('load', () => {
+    try {
+      loadProject();
+      const image = ctx.createImageData(PANEL_W, PANEL_H);
+      for (let i = 0; i < PANEL_W * PANEL_H; i++) {
+        image.data[i * 4] = 0; image.data[i * 4 + 1] = 255;
+        image.data[i * 4 + 2] = 0; image.data[i * 4 + 3] = 255;
+      }
+      const index = model.addImage(image, 'seeded');
+      model.assign('device', model.backgroundValueFor(index));
+      projectReady = true;
+      refreshAll();
+      document.body.dataset.seed = 'ok';
+    } catch (error) {
+      document.body.dataset.seed = 'error:' + error.message;
+    }
+  });
+}
+/* Restore the last project before the first paint, then enable autosave. The
+ * self test starts from an empty model and must never touch the user's data. */
+if (!params.has('selftest') && !params.has('seed')) {
   window.addEventListener('load', () => {
     if (loadProject()) refreshAll();
+    projectReady = true;
+    refreshAll();
   });
 }

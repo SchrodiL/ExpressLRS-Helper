@@ -362,7 +362,16 @@ export function createThemeModel(overrides = {}) {
     model.assets.splice(index, 1);
 
     if (!inNamespace) {
-      // Removing a font shifts no background reference.
+      // Removing a font shifts no background reference, but it does shift the
+      // font ordinal the theme points at.
+      let fontOrdinal = 0;
+      for (let i = 0; i < index; i++) {
+        if (model.assets[i].entry.type === ASSET_TYPE.FONT) fontOrdinal++;
+      }
+      if (model.fontIndex === fontOrdinal) model.fontIndex = 0xff;
+      else if (model.fontIndex > fontOrdinal && model.fontIndex !== 0xff) {
+        model.fontIndex -= 1;
+      }
       return;
     }
 
@@ -439,7 +448,10 @@ export function createThemeModel(overrides = {}) {
       next[i] = slot;
     }
     model.quickRowOrder = next;
-    model.quickRows = rowCount;
+    // quickRows must stay at the maximum: the firmware reads positions 0..
+    // quickRows-1 for every page, and a smaller value would silently drop rows
+    // on the pages that have more of them.
+    model.quickRows = MAX_QUICK_ROWS;
     return model.quickRowOrder.slice(0, rowCount);
   }
 

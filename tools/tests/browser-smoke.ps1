@@ -53,6 +53,39 @@ try {
     if ($dom -notmatch 'id="budgetText"') { throw "budget bar did not render" }
 
     Write-Host "browser smoke test passed: $result"
+
+    # Persistence: seed a project in this profile, then load plainly and check
+    # that it was restored instead of being wiped by the first autosave.
+    $seedArgs = @(
+        "--headless=new", "--disable-gpu", "--no-sandbox",
+        "--user-data-dir=$work\profile",
+        "--enable-logging=stderr", "--v=0",
+        "--virtual-time-budget=8000", "--dump-dom",
+        "http://127.0.0.1:$port/index.html?seed=1"
+    )
+    $seedProc = Start-Process -FilePath $chrome -ArgumentList $seedArgs `
+        -RedirectStandardOutput "$work\seed.txt" -RedirectStandardError "$work\seed-err.txt" `
+        -NoNewWindow -Wait -PassThru
+    $seedDom = Get-Content "$work\seed.txt" -Raw
+    if ($seedDom -notmatch 'data-seed="ok"') { throw "seed run did not store a project" }
+
+    $loadArgs = @(
+        "--headless=new", "--disable-gpu", "--no-sandbox",
+        "--user-data-dir=$work\profile",
+        "--enable-logging=stderr", "--v=0",
+        "--virtual-time-budget=8000", "--dump-dom",
+        "http://127.0.0.1:$port/index.html"
+    )
+    $loadProc = Start-Process -FilePath $chrome -ArgumentList $loadArgs `
+        -RedirectStandardOutput "$work\reload.txt" -RedirectStandardError "$work\reload-err.txt" `
+        -NoNewWindow -Wait -PassThru
+    $reloadDom = Get-Content "$work\reload.txt" -Raw
+    $assets = [regex]::Match($reloadDom, 'data-assets="([0-9]+)"')
+    if (-not $assets.Success) { throw "reload did not report an asset count" }
+    if ([int]$assets.Groups[1].Value -lt 1) {
+        throw "project was not restored after reload (assets=0)"
+    }
+    Write-Host "persistence passed: restored $($assets.Groups[1].Value) asset(s)"
 } finally {
     Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }

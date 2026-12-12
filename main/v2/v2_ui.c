@@ -2066,7 +2066,7 @@ static int16_t quick_def_id(const quick_param_def_t *def)
  * reads s.quick_row_slot[], which then holds the slot the user actually sees,
  * so a value edit always writes the row on screen.
  */
-static int quick_row_slot_at(int pos)
+static int quick_row_slot_for(int page, int pos)
 {
     if (v2_theme_quick_row_count() == 0) {
         return pos;
@@ -2075,12 +2075,17 @@ static int quick_row_slot_at(int pos)
         return -1;
     }
     int ndefs = 0;
-    (void)quick_page_defs(s.quick_page, &ndefs);
+    (void)quick_page_defs(page, &ndefs);
     const uint8_t slot = v2_theme_quick_row_at((uint8_t)pos);
     if (slot == V2_THEME_NO_BG || (int)slot >= ndefs) {
         return -1;
     }
     return (int)slot;
+}
+
+static int quick_row_slot_at(int pos)
+{
+    return quick_row_slot_for(s.quick_page, pos);
 }
 
 // A page is offered only when the module exposes at least one of its
@@ -2092,8 +2097,12 @@ static bool quick_page_available(int page)
     }
     int ndefs = 0;
     const quick_param_def_t *defs = quick_page_defs(page, &ndefs);
-    for (int i = 0; i < ndefs; i++) {
-        if (quick_def_id(&defs[i]) >= 0) {
+    // Availability must follow the theme's row mapping, not the raw definition
+    // table: a page whose every visible position maps to a missing slot has no
+    // rows even though the module does expose some of its parameters.
+    for (int pos = 0; pos < ndefs; pos++) {
+        const int slot = quick_row_slot_for(page, pos);
+        if (slot >= 0 && quick_def_id(&defs[slot]) >= 0) {
             return true;
         }
     }
