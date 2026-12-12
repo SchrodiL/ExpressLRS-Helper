@@ -33,6 +33,9 @@ let animStartMs = performance.now();
  * first refreshAll() overwrites it with an empty model on every load.
  */
 let projectReady = false;
+// Set when a stored document exists but could not be applied, so the boot path
+// must not enable autosave over the user's intact copy.
+let restoreFailed = false;
 
 const elements = {
   canvas: byId('preview'),
@@ -828,6 +831,7 @@ function loadProject() {
     return true;
   } catch (error) {
     console.warn('restore failed', error);
+    restoreFailed = true;
     return false;
   }
 }
@@ -896,8 +900,10 @@ if (params.has('seed')) {
  * self test starts from an empty model and must never touch the user's data. */
 if (!params.has('selftest') && !params.has('seed')) {
   window.addEventListener('load', () => {
-    if (loadProject()) refreshAll();
-    projectReady = true;
+    loadProject();
+    // Never autosave over a project that failed to restore: the user's copy is
+    // still good and a save would overwrite it with a half-applied model.
+    if (!restoreFailed) projectReady = true;
     refreshAll();
   });
 }
