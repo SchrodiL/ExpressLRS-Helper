@@ -17,6 +17,7 @@
 
 #include "v2_assets.h"
 #include "v2_config.h"
+#include "v2_font.h"
 #include "v2_key.h"
 #include "v2_theme.h"
 #include "v2_ui.h"
@@ -108,6 +109,13 @@ void board_app_main(void)
 	// After the assets: the theme lives in that partition, and a missing or
 	// invalid entry only means the built-in defaults stay installed.
 	v2_theme_init();
+	// Apply the theme font before the first draw. 0xFF means "built-in".
+	if (v2_theme_font_index() != 0xFF) {
+		if (!v2_font_set_active(v2_theme_font_index())) {
+			ESP_LOGW(TAG, "theme font %u rejected; using built-in",
+			         (unsigned)v2_theme_font_index());
+		}
+	}
 
 	v2_ui_start();
 

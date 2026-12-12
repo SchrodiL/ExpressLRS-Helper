@@ -22,7 +22,7 @@ export function packTheme(cfg = {}) {
   out[0] = u8(cfg.version ?? 1, 'theme.version');
   out[1] = u8(cfg.pageCount ?? 0, 'theme.pageCount');
   out[2] = u8(cfg.quickRows ?? 0, 'theme.quickRows');
-  out[3] = 0; // reserved, must be zero
+  out[3] = u8(cfg.fontIndex ?? 0xff, 'theme.fontIndex'); // 0xFF = built-in font
 
   fillBytes(out, 4, 16, cfg.pageOrder, 0);
   if (cfg.pageOrder == null) {
@@ -45,7 +45,7 @@ export function parseTheme(bytes) {
   const src = toBytes(bytes);
   if (src.length < THEME_BYTES) throw new Error('theme payload too short');
   if (src[0] !== 1) throw new Error('theme version must be 1');
-  if (src[3] !== 0) throw new Error('theme reserved byte must be 0');
+
 
   const colors = {};
   COLOR_KEYS.forEach((key, index) => {
@@ -56,7 +56,7 @@ export function parseTheme(bytes) {
     version: src[0],
     pageCount: src[1],
     quickRows: src[2],
-    reserved: src[3],
+    fontIndex: src[3],
     pageOrder: Array.from(src.subarray(4, 20)),
     sceneBg: Array.from(src.subarray(20, 45)),
     sceneDim: Array.from(src.subarray(45, 70)),

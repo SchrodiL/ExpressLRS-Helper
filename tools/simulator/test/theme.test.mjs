@@ -262,3 +262,34 @@ test('fit mode changes refit every asset and invalidates its thumbnail', () => {
   assert.equal(fitImageData(solidImage(4, 2, 0, 255, 0), 'cover').width, 240);
   assert.equal(coverBytes > 0, true);
 });
+
+test('image ordinals ignore font entries, matching v2_assets_find per type', () => {
+  const model = createThemeModel();
+  const px = { width: 240, height: 135, data: new Uint8ClampedArray(240 * 135 * 4) };
+  const fontBytes = new Uint8Array(40);
+  const fontIndex = model.addPackedAsset(
+    { type: 1, format: 0, flags: 0, width: 0, height: 0, frameCount: 0, fpsX10: 0, name: 'f', data: fontBytes });
+  const a = model.addImage(px, 'a');
+  const b = model.addImage(px, 'b');
+
+  // The firmware counts images only, so a font in between must not shift them.
+  assert.equal(model.backgroundValueFor(fontIndex), 0xff);
+  assert.equal(model.backgroundValueFor(a), 0);
+  assert.equal(model.backgroundValueFor(b), 1);
+
+  assert.equal(model.assetForBackground(0).asset, model.assets[a]);
+  assert.equal(model.assetForBackground(1).asset, model.assets[b]);
+
+  // Removing the font must not move any image reference.
+  model.assign('device', 1);
+  model.removeImage(fontIndex);
+  assert.equal(model.sceneBgFor('device'), 1);
+  assert.equal(model.assetForBackground(1).asset.name, 'b');
+});
+
+test('font index round-trips through the theme payload', () => {
+  const model = createThemeModel();
+  model.setFontIndex(2);
+  const parsed = parseTheme(model.themeBytes());
+  assert.equal(parsed.fontIndex, 2);
+});

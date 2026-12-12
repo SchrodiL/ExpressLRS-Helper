@@ -176,15 +176,16 @@ export function rasteriseFont(font, { pxWidth = 6 } = {}) {
 
     for (let code = FONT_FIRST_CHAR; code <= FONT_LAST_CHAR; code++) {
         const ch = String.fromCharCode(code);
-        const path = font.getPath(ch, 0, 0, pxWidth * 10);
+        // Render at 10x the cell so outline points survive integer rounding,
+        // then divide back down to panel pixels.
+        const size = pxWidth * 10;
+        const path = font.getPath(ch, 0, 0, size);
         const rows = Array.from({ length: FONT_CELL_H }, () => Array(pxWidth).fill(false));
 
         for (const cmd of path.commands ?? []) {
             if (cmd.type !== 'M' && cmd.type !== 'L' && cmd.type !== 'Q' && cmd.type !== 'C') {
                 continue;
             }
-            // Sample every point on the outline; the font is tiny so this is
-            // cheaper and more predictable than scanline filling.
             const x = Math.round(cmd.x / 10);
             const y = FONT_CELL_H - 1 - Math.round(cmd.y / 10);
             if (y >= 0 && y < FONT_CELL_H && x >= 0 && x < pxWidth) {
@@ -192,10 +193,21 @@ export function rasteriseFont(font, { pxWidth = 6 } = {}) {
             }
         }
 
-        const advance = Math.max(1, Math.round(font.getAdvanceValue(ch) * scale * 10));
+        // Ink width, so narrow letters do not reserve a full cell.
+        let ink = 0;
+        for (let col = 0; col < pxWidth; col++) {
+            if (rows.some((row) => row[col])) ink = col + 1;
+        }
+        const width = Math.max(1, Math.min(pxWidth, ink || 1));
+
+        // Metrics advance is in font units; `scale` already converts units to
+        // panel pixels, so there is no extra factor of 10.
+        const metrics = font.getAdvanceValue(ch) * scale;
+        const advance = Math.max(width + 1, Math.round(metrics), 1);
+
         glyphs.push({
             code,
-            width: pxWidth,
+            width,
             advance: Math.min(255, advance),
             rows,
         });

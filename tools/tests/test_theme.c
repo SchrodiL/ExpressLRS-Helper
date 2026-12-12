@@ -150,16 +150,17 @@ void test_theme(void)
     v2_theme_init();
     TEST_ASSERT(v2_theme_quick_row_count() == 8);
 
-    /* a non-zero reserved byte marks the payload malformed */
+    /* the byte is the font index now: 0xFF means built-in, any other value is
+     * accepted and reported */
     memset(&cfg, 0, sizeof(cfg));
     cfg.version = 1;
     cfg.page_count = 2;
-    cfg.reserved = 1;
+    cfg.font_index = 3;
     memcpy(blob, &cfg, sizeof(cfg));
     v2_theme_test_set_cfg(blob, sizeof(cfg));
     v2_theme_init();
-    TEST_ASSERT(v2_theme_ready() == false);
-    TEST_ASSERT(v2_theme_page_count() == 5);
+    TEST_ASSERT(v2_theme_ready() == true);
+    TEST_ASSERT(v2_theme_font_index() == 3);
 
     /* the seam copies: a caller buffer that dies after the call is still safe */
     {

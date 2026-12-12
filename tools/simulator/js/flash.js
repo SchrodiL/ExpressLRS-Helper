@@ -10,7 +10,8 @@
 
 export const ASSETS_ADDRESS = 0x360000;
 export const ASSETS_CAPACITY = 0xa0000;
-export const ESPTOOL_URL = 'https://unpkg.com/esptool-js/bundle.js';
+// Pinned: unpkg's "latest" can change under us and break flashing.
+export const ESPTOOL_URL = 'https://unpkg.com/esptool-js@0.7.1/bundle.js';
 
 /** Throw a readable error when the payload cannot fit the partition. */
 export function assertFits(bytes) {

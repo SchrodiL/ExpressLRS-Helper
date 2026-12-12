@@ -13,7 +13,9 @@ import {
   NO_BG,
   PANEL_H,
   PANEL_W,
+  MAX_QUICK_ROWS,
   QUICK_PAGE_COUNT,
+  QUICK_ROW_COUNTS,
   createThemeModel,
   sceneIndexOf,
 } from './theme.js';
@@ -21,6 +23,7 @@ import { getLang, setLang, t } from './i18n.js';
 import { framesToAnimEntry, animFrameRgb565 } from './anim-import.js';
 import { bakeFont, rasteriseFont, validateAtlas } from './fontbake.js';
 import { flashAssets } from './flash.js';
+import { rleDecode } from './rle.js';
 
 const byId = (id) => document.getElementById(id);
 
@@ -48,7 +51,8 @@ const elements = {
   budgetFill: byId('budgetFill'),
   budgetTrack: document.querySelector('.budget-track'),
   budgetWarn: byId('budgetWarn'),
-  connectBtn: byId('connectBtn'),
+  exportBtn: byId('exportBtn'),
+  rowOrderList: byId('rowOrderList'),
   flashBtn: byId('flashBtn'),
   toast: byId('toast'),
 };
@@ -234,6 +238,9 @@ function renderRightPanel() {
   elements.bgSelect.replaceChildren();
   elements.bgSelect.add(new Option(t('none'), String(NO_BG)));
   model.assets.forEach((asset, i) => {
+    // Fonts are not backgrounds; the firmware counts images and animations
+    // separately and has no namespace for font entries.
+    if (asset.entry.type !== 2 && asset.entry.type !== 3) return;
     const value = model.backgroundValueFor(i);
     const mark = asset.entry.type === 3 ? '\u25b6 ' : '';
     elements.bgSelect.add(
@@ -363,6 +370,54 @@ function applyStaticLabels() {
   });
 }
 
+function activeQuickPage() {
+  const match = /^quick(\d)$/.exec(activeSceneId);
+  return match ? Number(match[1]) : -1;
+}
+
+function renderRowOrder() {
+  const list = elements.rowOrderList;
+  if (!list) return;
+  list.replaceChildren();
+
+  const page = activeQuickPage();
+  if (page < 0) {
+    const li = document.createElement('li');
+    li.className = 'muted';
+    li.textContent = t('rowOrderOnlyQuick');
+    list.append(li);
+    return;
+  }
+
+  const rowCount = QUICK_ROW_COUNTS[page] ?? 3;
+  for (let pos = 0; pos < rowCount; pos++) {
+    const li = document.createElement('li');
+    const label = document.createElement('span');
+    label.textContent = `${pos + 1}. slot ${model.quickRowOrder[pos] ?? pos}`;
+
+    const up = document.createElement('button');
+    up.type = 'button';
+    up.textContent = '\u25b2';
+    up.disabled = pos === 0;
+    up.addEventListener('click', () => {
+      model.moveRow(rowCount, pos, pos - 1);
+      refreshAll();
+    });
+
+    const down = document.createElement('button');
+    down.type = 'button';
+    down.textContent = '\u25bc';
+    down.disabled = pos === rowCount - 1;
+    down.addEventListener('click', () => {
+      model.moveRow(rowCount, pos, pos + 1);
+      refreshAll();
+    });
+
+    li.append(label, up, down);
+    list.append(li);
+  }
+}
+
 function refreshAll() {
   applyStaticLabels();
   renderSceneList();
@@ -370,7 +425,9 @@ function refreshAll() {
   renderAssetList();
   renderRightPanel();
   renderPageOrder();
+  renderRowOrder();
   updateBudget();
+  saveProject();
   renderPreview();
   updatePlayLabel();
 }
@@ -539,10 +596,11 @@ async function importFiles(fileList) {
         lastName = name;
       } else if (isFontFile(file)) {
         const bytes = await bakeFontFromFile(file);
-        model.addPackedAsset({
+        const assetIndex = model.addPackedAsset({
           type: 1, format: 0, flags: 0, width: 0, height: 0,
           frameCount: 0, fpsX10: 0, name, data: bytes,
         }, name);
+        model.setFontIndex(model.fontOrdinalOf(assetIndex));
         imported += 1;
         lastName = name;
       } else if (isImageFile(file)) {
@@ -620,8 +678,20 @@ window.addEventListener('dragover', (event) => event.preventDefault());
 window.addEventListener('drop', (event) => event.preventDefault());
 
 // Task 14 replaces these two stubs with the WebSerial implementation.
-elements.connectBtn.addEventListener('click', () => {
-  showToast(t('flashHint'));
+elements.exportBtn.addEventListener('click', () => {
+  try {
+    const bytes = model.buildContainer();
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'assets.bin';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(t('exported'));
+  } catch (error) {
+    showToast(t('importFailed') + ': ' + error.message, 'error');
+  }
 });
 
 elements.flashBtn.addEventListener('click', async () => {
@@ -672,6 +742,127 @@ refreshAll();
 // Signals the classic file:// fallback in index.html that modules did load.
 window.__themeEditorReady = true;
 
+
+/* ------------------------------------------------------------ persistence */
+/*
+ * The composer holds master bitmaps that cannot be rebuilt from the packed
+ * container, so an accidental reload would destroy the project. Autosave the
+ * packed entries plus every assignment; on load, packed images are decoded
+ * back to 240x135 so the preview and the fit control keep working.
+ */
+const STORAGE_KEY = 'elrs-helper-theme-v1';
+
+function toBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+function fromBase64(text) {
+  const s = atob(text);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+/* Decode the first frame of a packed PAL8_RLE image entry to RGBA. */
+function entryToImageData(entry) {
+  const count = entry.flags === 0 ? 256 : entry.flags;
+  const paletteBytes = count * 2;
+  const palette = new Uint16Array(count);
+  for (let i = 0; i < count; i++) {
+    palette[i] = entry.data[i * 2] | (entry.data[i * 2 + 1] << 8);
+  }
+  const len = entry.data[paletteBytes] | (entry.data[paletteBytes + 1] << 8) |
+              (entry.data[paletteBytes + 2] << 16) | (entry.data[paletteBytes + 3] << 24);
+  const indices = rleDecode(entry.data.subarray(paletteBytes + 4, paletteBytes + 4 + len),
+                            entry.width * entry.height);
+
+  const out = new Uint8ClampedArray(entry.width * entry.height * 4);
+  for (let i = 0; i < indices.length; i++) {
+    const v = palette[indices[i]] ?? 0;
+    const r = ((v >> 11) & 0x1f) * 255 / 31;
+    const g = ((v >> 5) & 0x3f) * 255 / 63;
+    const b = (v & 0x1f) * 255 / 31;
+    out[i * 4] = r; out[i * 4 + 1] = g; out[i * 4 + 2] = b; out[i * 4 + 3] = 255;
+  }
+  return { width: entry.width, height: entry.height, data: out };
+}
+
+function saveProject() {
+  try {
+    const doc = {
+      v: 1,
+      fit: model.fit,
+      fontIndex: model.fontIndex,
+      pageOrder: model.pageOrder.slice(0, QUICK_PAGE_COUNT),
+      quickRowOrder: model.quickRowOrder.slice(),
+      quickRows: model.quickRows,
+      sceneBg: model.sceneBg.slice(),
+      sceneDim: model.sceneDim.slice(),
+      activeScene: activeSceneId,
+      assets: model.assets.map((asset) => ({
+        type: asset.entry.type,
+        format: asset.entry.format,
+        flags: asset.entry.flags ?? 0,
+        width: asset.entry.width ?? 0,
+        height: asset.entry.height ?? 0,
+        frameCount: asset.entry.frameCount ?? 0,
+        fpsX10: asset.entry.fpsX10 ?? 0,
+        name: asset.entry.name,
+        display: asset.displayName,
+        data: toBase64(asset.entry.data),
+      })),
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(doc));
+  } catch (error) {
+    console.warn('autosave failed', error);
+  }
+}
+
+function loadProject() {
+  let doc;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return false;
+    doc = JSON.parse(raw);
+  } catch (error) {
+    console.warn('restore failed', error);
+    return false;
+  }
+  if (!doc || doc.v !== 1) return false;
+
+  try {
+    for (const saved of doc.assets ?? []) {
+      const data = fromBase64(saved.data);
+      const entry = {
+        type: saved.type, format: saved.format, flags: saved.flags,
+        width: saved.width, height: saved.height, frameCount: saved.frameCount,
+        fpsX10: saved.fpsX10, name: saved.name, data,
+      };
+      if (saved.type === 2) {
+        const image = entryToImageData(entry);
+        const index = model.addImage(image, saved.display ?? saved.name);
+        model.assets[index].entry = entry;
+        model.assets[index].name = saved.name;
+        model.assets[index].displayName = saved.display ?? saved.name;
+      } else {
+        model.addPackedAsset(entry, saved.display ?? saved.name);
+      }
+    }
+    model.setFit(doc.fit);
+    model.setFontIndex(doc.fontIndex);
+    model.setPageOrder(doc.pageOrder);
+    model.setRowOrder(doc.quickRowOrder, doc.quickRows || MAX_QUICK_ROWS);
+    doc.sceneBg?.forEach((value, i) => { model.sceneBg[i] = value; });
+    doc.sceneDim?.forEach((value, i) => { model.sceneDim[i] = value; });
+    if (doc.activeScene) activeSceneId = doc.activeScene;
+    return true;
+  } catch (error) {
+    console.warn('restore failed', error);
+    return false;
+  }
+}
 /* ------------------------------------------------------------ self test */
 /*
  * Headless smoke test hook: tools/tests/browser-smoke.ps1 opens
@@ -709,4 +900,11 @@ async function runSelfTest() {
 
 if (new URLSearchParams(window.location.search).has('selftest')) {
   window.addEventListener('load', () => { runSelfTest(); });
+}
+/* Restore the last project before the first paint. The self test deliberately
+ * skips this so it always starts from an empty model. */
+if (!new URLSearchParams(window.location.search).has('selftest')) {
+  window.addEventListener('load', () => {
+    if (loadProject()) refreshAll();
+  });
 }

@@ -47,6 +47,7 @@ static void install_defaults(void)
     memset(&s_cfg, 0, sizeof(s_cfg));
     s_cfg.version = 1;
     s_cfg.page_count = 5;
+    s_cfg.font_index = 0xFF;   /* built-in 5x7 */
 
     /* SC_DASH, SC_LINK, SC_SCOPE, SC_HOPS, SC_DEVICE */
     s_cfg.page_order[0] = 1;
@@ -80,7 +81,7 @@ static bool apply_cfg(const uint8_t *payload, size_t len)
 
     v2_theme_cfg_t in;
     memcpy(&in, payload, sizeof(in));
-    if (in.version != 1 || in.reserved != 0) {
+    if (in.version != 1) {
         return false;
     }
 
@@ -152,6 +153,11 @@ uint8_t v2_theme_quick_row_at(uint8_t i)
 uint8_t v2_theme_quick_row_count(void)
 {
     return s_cfg.quick_rows;
+}
+
+uint8_t v2_theme_font_index(void)
+{
+    return s_cfg.font_index;
 }
 
 uint8_t v2_theme_scene_bg(uint8_t scene)

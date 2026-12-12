@@ -41,7 +41,7 @@ typedef struct {
     uint8_t  version;        /* must be 1 */
     uint8_t  page_count;     /* <= V2_THEME_MAX_PAGES */
     uint8_t  quick_rows;     /* <= V2_THEME_MAX_QUICK */
-    uint8_t  reserved;       /* explicit padding, must be 0 */
+    uint8_t  font_index;     /* V2_ASSET_FONT ordinal, 0xFF = built-in */
     uint8_t  page_order[V2_THEME_MAX_PAGES];
     uint8_t  scene_bg[V2_THEME_SCENE_COUNT];
     uint8_t  scene_dim[V2_THEME_SCENE_COUNT];
@@ -66,6 +66,7 @@ uint8_t v2_theme_page_at(uint8_t i); /* V2_THEME_NO_BG when i >= page_count */
  * by the consumer, and quick_row_order entries must be < V2_THEME_MAX_QUICK.
  */
 uint8_t v2_theme_quick_row_count(void); /* 0 means "no override" */
+uint8_t v2_theme_font_index(void);       /* 0xFF = use the built-in 5x7 font */
 uint8_t v2_theme_quick_row_at(uint8_t i); /* V2_THEME_NO_BG when i >= quick_rows */
 uint8_t v2_theme_scene_bg(uint8_t scene);  /* V2_THEME_NO_BG when out of range */
 uint8_t v2_theme_scene_dim(uint8_t scene); /* 0 when out of range */

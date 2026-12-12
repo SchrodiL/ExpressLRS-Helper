@@ -180,7 +180,7 @@ test('packTheme writes the 90-byte struct at the documented offsets', () => {
   assert.equal(bytes[0], 1);
   assert.equal(bytes[1], 6);
   assert.equal(bytes[2], 3);
-  assert.equal(bytes[3], 0);
+  assert.equal(bytes[3], 0xff);   // fontIndex: 0xFF means the built-in font
   assert.deepEqual(Array.from(bytes.subarray(4, 10)), [2, 1, 0, 3, 4, 5]);
   assert.equal(bytes[20 + 3], 0x81);
   assert.equal(bytes[20 + 4], 2);
@@ -211,7 +211,7 @@ test('parseTheme returns the fields written by packTheme', () => {
   assert.equal(parsed.version, 1);
   assert.equal(parsed.pageCount, 6);
   assert.equal(parsed.quickRows, 8);
-  assert.equal(parsed.reserved, 0);
+  assert.equal(parsed.fontIndex, 0xff);
   assert.deepEqual(parsed.pageOrder, [5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   assert.deepEqual(parsed.sceneBg, sceneBg);
   assert.deepEqual(parsed.sceneDim, Array(25).fill(32));
@@ -219,16 +219,15 @@ test('parseTheme returns the fields written by packTheme', () => {
   assert.deepEqual(parsed.colors, { bg: 0, panel: 1, accent: 2, alert: 3, text: 4, textDim: 5 });
 });
 
-test('parseTheme rejects short, wrong-version and non-zero-reserved payloads', () => {
+test('parseTheme rejects short and wrong-version payloads; fontIndex is accepted', () => {
   assert.throws(() => parseTheme(new Uint8Array(89)), /short/i);
 
   const wrongVersion = packTheme({});
   wrongVersion[0] = 2;
   assert.throws(() => parseTheme(wrongVersion), /version/i);
 
-  const reserved = packTheme({});
-  reserved[3] = 1;
-  assert.throws(() => parseTheme(reserved), /reserved/i);
+  const withFont = packTheme({ fontIndex: 2 });
+  assert.equal(parseTheme(withFont).fontIndex, 2);
 
   // Extra trailing bytes are tolerated, matching the firmware's length check.
   const longer = new Uint8Array(100);

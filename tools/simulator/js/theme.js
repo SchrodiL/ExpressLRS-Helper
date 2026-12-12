@@ -35,6 +35,8 @@ export const DEFAULT_PAGE_ORDER = Object.freeze([2, 1, 0, 3, 4, 5]);
 export const QUICK_PAGE_COUNT = DEFAULT_PAGE_ORDER.length;
 export const MAX_PAGE_ORDER = 16;
 export const MAX_QUICK_ROWS = 8;
+/* Rows per quick page, from main/v2/v2_ui.c's s_qk_pageN tables. */
+export const QUICK_ROW_COUNTS = Object.freeze([3, 3, 3, 4, 5, 8]);
 
 /*
  * scene_bg/scene_dim are indexed by the firmware's scene_t. The editor only
@@ -195,6 +197,8 @@ export function createThemeModel(overrides = {}) {
     quickRows: MAX_QUICK_ROWS,
     pageCount: QUICK_PAGE_COUNT,
     colors: { ...DEFAULT_COLORS, ...(overrides.colors ?? {}) },
+    // 0xFF = built-in 5x7. Any other value is the V2_ASSET_FONT ordinal.
+    fontIndex: Number.isInteger(overrides.fontIndex) ? overrides.fontIndex : 0xff,
   };
 
   function themeConfig() {
@@ -206,6 +210,7 @@ export function createThemeModel(overrides = {}) {
       sceneBg: model.sceneBg.slice(),
       sceneDim: model.sceneDim.slice(),
       quickRowOrder: model.quickRowOrder.slice(0, MAX_QUICK_ROWS),
+      fontIndex: model.fontIndex,
       colors: { ...model.colors },
     };
   }
@@ -292,6 +297,10 @@ export function createThemeModel(overrides = {}) {
     return entry.type === ASSET_TYPE.ANIM;
   }
 
+  function isImageEntry(entry) {
+    return entry.type === ASSET_TYPE.IMAGE;
+  }
+
   /*
    * The wire value counts entries PER TYPE: 0x00..0x7f is the Nth image and
    * 0x80|n the Nth animation. The asset list mixes both, so map by ordinal
@@ -300,12 +309,23 @@ export function createThemeModel(overrides = {}) {
   function backgroundValueFor(assetIndex) {
     const asset = model.assets[assetIndex];
     if (!asset) return NO_BG;
-    const anim = isAnimEntry(asset.entry);
-    let ordinal = 0;
-    for (let i = 0; i < assetIndex; i++) {
-      if (isAnimEntry(model.assets[i].entry) === anim) ordinal++;
+    // Fonts occupy neither namespace; only images and animations are usable as
+    // backgrounds, and the firmware counts each type independently.
+    if (isAnimEntry(asset.entry)) {
+      let ordinal = 0;
+      for (let i = 0; i < assetIndex; i++) {
+        if (isAnimEntry(model.assets[i].entry)) ordinal++;
+      }
+      return 0x80 | ordinal;
     }
-    return anim ? (0x80 | ordinal) : ordinal;
+    if (isImageEntry(asset.entry)) {
+      let ordinal = 0;
+      for (let i = 0; i < assetIndex; i++) {
+        if (isImageEntry(model.assets[i].entry)) ordinal++;
+      }
+      return ordinal;
+    }
+    return NO_BG;
   }
 
   function assetForBackground(value) {
@@ -314,7 +334,8 @@ export function createThemeModel(overrides = {}) {
     const wanted = isAnim ? value & 0x7f : value;
     let ordinal = 0;
     for (const asset of model.assets) {
-      if (isAnimEntry(asset.entry) !== isAnim) continue;
+      const match = isAnim ? isAnimEntry(asset.entry) : isImageEntry(asset.entry);
+      if (!match) continue;
       if (ordinal === wanted) return { asset, isAnim };
       ordinal++;
     }
@@ -327,14 +348,23 @@ export function createThemeModel(overrides = {}) {
     }
     const victim = model.assets[index];
     const victimAnim = isAnimEntry(victim.entry);
+    const victimImage = isImageEntry(victim.entry);
+    const inNamespace = victimAnim || victimImage;
 
     // Ordinal of the removed asset within its own type.
     let removedOrdinal = 0;
     for (let i = 0; i < index; i++) {
-      if (isAnimEntry(model.assets[i].entry) === victimAnim) removedOrdinal++;
+      const same = victimAnim ? isAnimEntry(model.assets[i].entry)
+                              : isImageEntry(model.assets[i].entry);
+      if (same) removedOrdinal++;
     }
 
     model.assets.splice(index, 1);
+
+    if (!inNamespace) {
+      // Removing a font shifts no background reference.
+      return;
+    }
 
     for (let s = 0; s < model.sceneBg.length; s++) {
       const value = model.sceneBg[s];
@@ -368,6 +398,60 @@ export function createThemeModel(overrides = {}) {
 
   function sceneDimFor(sceneId) {
     return model.sceneDim[sceneIndexOf(sceneId)];
+  }
+
+  /* Ordinal of an asset among the FONT entries; that is what the theme's
+   * font_index byte refers to. */
+  function fontOrdinalOf(assetIndex) {
+    const asset = model.assets[assetIndex];
+    if (!asset || asset.entry.type !== ASSET_TYPE.FONT) return 0xff;
+    let ordinal = 0;
+    for (let i = 0; i < assetIndex; i++) {
+      if (model.assets[i].entry.type === ASSET_TYPE.FONT) ordinal++;
+    }
+    return ordinal;
+  }
+
+  function setFontIndex(value) {
+    if (value === null || value === undefined) {
+      model.fontIndex = 0xff;
+      return model.fontIndex;
+    }
+    const index = Number(value);
+    if (!Number.isInteger(index) || index < 0 || index > 0xfe) {
+      throw new RangeError('font index must be 0..254 (255 means built-in)');
+    }
+    model.fontIndex = index;
+    return model.fontIndex;
+  }
+
+  function setRowOrder(order, rowCount) {
+    if (!Array.isArray(order)) throw new RangeError('row order must be an array');
+    if (!Number.isInteger(rowCount) || rowCount < 1 || rowCount > MAX_QUICK_ROWS) {
+      throw new RangeError('row count out of range');
+    }
+    const next = model.quickRowOrder.slice();
+    for (let i = 0; i < rowCount; i++) {
+      const slot = Number(order[i] ?? i);
+      if (!Number.isInteger(slot) || slot < 0 || slot >= rowCount) {
+        throw new RangeError('row slot out of range');
+      }
+      next[i] = slot;
+    }
+    model.quickRowOrder = next;
+    model.quickRows = rowCount;
+    return model.quickRowOrder.slice(0, rowCount);
+  }
+
+  function moveRow(rowCount, from, to) {
+    const order = model.quickRowOrder.slice(0, rowCount);
+    if (!Number.isInteger(from) || from < 0 || from >= rowCount) {
+      throw new RangeError('row is out of range');
+    }
+    const target = Math.max(0, Math.min(rowCount - 1, Math.trunc(to)));
+    const [slot] = order.splice(from, 1);
+    order.splice(target, 0, slot);
+    return setRowOrder(order, rowCount);
   }
 
   function setFit(fit) {
@@ -406,8 +490,8 @@ export function createThemeModel(overrides = {}) {
   }
 
   function imageForBackground(value) {
-    if (value === NO_BG || (value & 0x80) !== 0) return null;
-    return model.assets[value] ?? null;
+    const resolved = assetForBackground(value);
+    return resolved && !resolved.isAnim ? resolved.asset : null;
   }
 
   Object.assign(model, {
@@ -425,6 +509,10 @@ export function createThemeModel(overrides = {}) {
     setSceneDim,
     sceneDimFor,
     setFit,
+    setRowOrder,
+    moveRow,
+    setFontIndex,
+    fontOrdinalOf,
     setPageOrder,
     movePage,
     imageForBackground,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
     bakeFont,
+    rasteriseFont,
     validateAtlas,
     packGlyphBitmap,
     columnBytes,
@@ -87,4 +88,24 @@ test('validateAtlas mirrors the firmware rejections', () => {
     assert.match(validateAtlas(badAdv).reason, /zero advance/);
 
     assert.equal(validateAtlas(new Uint8Array(4)).ok, false);
+});
+
+test('rasteriseFont converts metrics to panel pixels, not ten times them', () => {
+  // A fake opentype font: 1000 units per em, every glyph 500 units wide.
+  const fake = {
+    unitsPerEm: 1000,
+    getPath: () => ({ commands: [] }),
+    getAdvanceValue: () => 500,
+  };
+  const glyphs = rasteriseFont(fake, { pxWidth: 6 });
+  assert.equal(glyphs.length, 95);
+
+  const a = glyphs.find((g) => g.code === 65);
+  // 500 units at 6 px per 1000 units is 3 px, NOT 30.
+  assert.ok(a.advance >= 2 && a.advance <= 4, `advance was ${a.advance}`);
+  assert.ok(a.advance > a.width, 'advance must clear the glyph width');
+  assert.ok(a.width >= 1 && a.width <= 6);
+
+  const bytes = bakeFont(glyphs);
+  assert.deepEqual(validateAtlas(bytes), { ok: true });
 });

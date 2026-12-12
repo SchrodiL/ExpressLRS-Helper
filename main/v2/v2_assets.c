@@ -177,8 +177,13 @@ const uint8_t *v2_assets_data(const v2_asset_entry_t *e)
     if (!s_ready || s_blob == NULL || e == NULL) {
         return NULL;
     }
-    /* Bounds check against the mapped length, never past it. */
-    if (e->offset > s_len || e->length > s_len - e->offset) {
+    /* Bound by the container's own length as well as the mapped region: a
+     * stale byte range past total_len can survive a shorter rewrite because the
+     * flasher does not erase the tail of the partition. */
+    const uint32_t limit = (s_hdr != NULL && s_hdr->total_len < s_len)
+                               ? s_hdr->total_len
+                               : (uint32_t)s_len;
+    if (e->offset > limit || e->length > limit - e->offset) {
         return NULL;
     }
     return s_blob + e->offset;

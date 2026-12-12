@@ -2261,8 +2261,19 @@ static int quick_fallback_page(void)
 {
     int seq[QUICK_PAGE_COUNT];
     bool themed = false;
-    (void)quick_page_seq(seq, &themed);
-    return themed ? seq[0] : 0;
+    const int n = quick_page_seq(seq, &themed);
+    if (!themed) {
+        return 0;
+    }
+    // A theme may list a page the module does not expose (no VTX folder, no
+    // Backpack). Landing on an empty page re-runs quick_goto() on every poll,
+    // so fall back to the first page that actually has rows.
+    for (int i = 0; i < n; i++) {
+        if (quick_page_available(seq[i])) {
+            return seq[i];
+        }
+    }
+    return 0;
 }
 
 // "Max Power" options arrive as bare milliwatts: 1000/2000 read as 1W/2W
