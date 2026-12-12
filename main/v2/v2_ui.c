@@ -44,10 +44,6 @@ static const char *TAG = "ui";
 
 typedef enum {
     SC_SPLASH = 0,
-    SC_DASH,
-    SC_LINK,
-    SC_SCOPE,
-    SC_HOPS,
     SC_DEVICE,
     SC_MODEL,
     SC_QUICK,
@@ -94,13 +90,8 @@ typedef struct {
     uint32_t listen_baud;
 
     uint8_t hist_lq[V2_UI_HISTORY_LEN];
-    uint8_t hist_r1[V2_UI_HISTORY_LEN];
-    uint8_t hist_r2[V2_UI_HISTORY_LEN];
     uint16_t hist_head;
     uint16_t hist_count;
-
-    uint8_t wf[16][60];
-    uint8_t wf_head;
 
     bool params_loaded;
     bool load_requested;
@@ -451,24 +442,6 @@ static void fmt_age(TickType_t tick, char *out, size_t n)
     }
 }
 
-static const char *rf_mode_name(uint8_t mode)
-{
-    static const char *names[] = {
-        "4Hz", "25Hz", "50Hz", "100Hz", "150Hz", "200Hz",
-        "250Hz", "500Hz", "1K", "2K", "4K", "8K",
-    };
-    return mode < sizeof(names) / sizeof(names[0]) ? names[mode] : "?";
-}
-
-static const char *power_name(uint8_t level)
-{
-    static const char *names[] = {
-        "0mW", "10mW", "25mW", "50mW", "100mW", "250mW",
-        "500mW", "1W", "2W", "3W", "4W",
-    };
-    return level < sizeof(names) / sizeof(names[0]) ? names[level] : "?";
-}
-
 // ---------------------------------------------------------------- history
 
 static int hist_get(const uint8_t *hist, int i)
@@ -477,26 +450,13 @@ static int hist_get(const uint8_t *hist, int i)
     return hist[(start + i) % V2_UI_HISTORY_LEN];
 }
 
-static void hist_push(uint8_t lq, uint8_t r1, uint8_t r2)
+static void hist_push(uint8_t lq)
 {
     s.hist_lq[s.hist_head] = lq;
-    s.hist_r1[s.hist_head] = r1;
-    s.hist_r2[s.hist_head] = r2;
     s.hist_head = (uint16_t)((s.hist_head + 1) % V2_UI_HISTORY_LEN);
     if (s.hist_count < V2_UI_HISTORY_LEN) {
         s.hist_count++;
     }
-}
-
-static void wf_push(const uint16_t *channels)
-{
-    for (int r = 0; r < 16; r++) {
-        int v = channels[r];
-        if (v < 172) v = 172;
-        if (v > 1811) v = 1811;
-        s.wf[r][s.wf_head] = (uint8_t)((v - 172) * 255 / (1811 - 172));
-    }
-    s.wf_head = (uint8_t)((s.wf_head + 1) % 60);
 }
 
 // ---------------------------------------------------------------- params
@@ -612,11 +572,6 @@ static void rebuild_menu(void)
 
     s.params_loaded = crsf_params_is_loaded(MODULE_ID);
     ESP_LOGI(TAG, "menu dir %u: %d entries", (unsigned)s.menu_dir, s.menu_n);
-}
-
-static bool param_get(int16_t id, crsf_param_field_t *out)
-{
-    return id >= 0 && crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)id, out);
 }
 
 static int select_count(const char *values)
@@ -874,14 +829,6 @@ static void draw_topbar(const char *title, v2_color_t dot,
     v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
 }
 
-static void draw_ant_icon(int x, int y)
-{
-    v2_display_fill(x, y + 1, 5, 5, V2_WHITE);
-    v2_display_fill(x + 8, y + 1, 3, 2, V2_G2);
-    v2_display_fill(x + 8, y + 5, 3, 2, V2_G2);
-    v2_display_fill(x + 8, y + 9, 3, 2, V2_G2);
-}
-
 static void draw_value_right(int x_right, int y, const char *text, int min_x)
 {
     int scale = 3;
@@ -928,246 +875,6 @@ static void draw_graph(int x, int y, int w, int h, const uint8_t *hist,
         prev_x = px;
         prev_y = py;
     }
-}
-
-// ---------------------------------------------------------------- scenes
-
-static void draw_dash(void)
-{
-    v2_display_clear(V2_BG);
-    const bool fresh = link_fresh();
-    const bool have_module = s.status.connected || fresh;
-    crsf_param_field_t f;
-
-    char temp[16] = "";
-    if (param_get(s.id_temp, &f)) {
-        char t[12];
-        param_value_text(&f, t, sizeof(t));
-        snprintf(temp, sizeof(temp), "%sC", t);
-    }
-    draw_topbar(fresh ? "LINK" : (have_module ? "LINK" : "ACQUIRING"),
-                fresh ? V2_WHITE : V2_ORANGE, temp, V2_G3);
-
-    // Left: LQ block.
-    dotted_vline(112, 22, 84, 2, 4, V2_G1);
-    v2_display_text(6, 22, "LQ", 2, V2_G3);
-    const int lq = fresh ? s.link.uplink_lq : 0;
-    if (fresh) {
-        char num[8];
-        snprintf(num, sizeof(num), "%d", lq);
-        v2_display_text(2, 38, num, 6, V2_WHITE);
-    } else {
-        v2_display_text(2, 38, "---", 6, V2_G1);
-        v2_display_fill(28, 52, 22, 5, V2_G2);
-        v2_display_fill(58, 52, 22, 5, V2_G2);
-    }
-    seg_bar(4, 84, 104, 4, 16, fresh ? lq * 16 / 100 : 0, V2_WHITE, V2_G1);
-    if (!fresh) {
-        v2_display_fill(4 + 3 * 6, 84, 4, 4, V2_ORANGE);
-    }
-
-    char rssi[16];
-    if (fresh) {
-        snprintf(rssi, sizeof(rssi), "-%udBm", (unsigned)s.link.uplink_rssi1);
-    } else {
-        snprintf(rssi, sizeof(rssi), "NO SIGNAL");
-    }
-    v2_display_text(4, 92, rssi, 2, V2_G3);
-
-    // Right: rate / power / telem.
-    char rate[24] = "--";
-    char power[24] = "--";
-    char tlm[24] = "--";
-    if (param_get(s.id_rate, &f)) {
-        param_value_text(&f, rate, sizeof(rate));
-    } else if (fresh) {
-        snprintf(rate, sizeof(rate), "%s", rf_mode_name(s.link.rf_mode));
-    }
-    if (param_get(s.id_power, &f)) {
-        param_value_text(&f, power, sizeof(power));
-    } else if (fresh) {
-        snprintf(power, sizeof(power), "%s", power_name(s.link.tx_power));
-    }
-    if (param_get(s.id_tlm, &f)) {
-        param_value_text(&f, tlm, sizeof(tlm));
-    }
-
-    v2_display_text(118, 25, "RATE", 2, V2_G3);
-    draw_value_right(234, 20, rate, 170);
-    dotted_hline(118, 46, 118, 2, 4, V2_G1);
-
-    v2_display_text(118, 51, "PWR", 2, V2_G3);
-    int pwr_min_x = 158;
-    if (param_get(s.id_dynamic, &f)) {
-        char dyn[12];
-        param_value_text(&f, dyn, sizeof(dyn));
-        if (strcmp(dyn, "0") != 0 && strcasecmp(dyn, "OFF") != 0) {
-            v2_display_text(118 + 3 * 12 + 4, 51, "DYN", 1, V2_ORANGE);
-            pwr_min_x = 178;
-        }
-    }
-    draw_value_right(234, 48, power, pwr_min_x);
-    dotted_hline(118, 72, 118, 2, 4, V2_G1);
-
-    v2_display_text(118, 77, "TLM", 2, V2_G3);
-    draw_value_right(234, 74, tlm, 158);
-
-    // Bottom: RSSI history strip.
-    v2_display_hline(0, 110, LCD_H_RES, V2_G1);
-    if (fresh && s.hist_count > 1) {
-        draw_graph(4, 112, 226, 20, s.hist_r1, 20, 120, true, V2_WHITE);
-        v2_display_fill(232, 118, 4, 4, V2_ORANGE);
-    } else {
-        draw_noise(2, 112, 236, 20);
-        v2_display_text_center(114, "NO SIGNAL", 2, V2_G3);
-    }
-}
-
-static void draw_link_column(int x0, int x1, const char *label, bool fresh,
-                             int lq, const char *rssi, int snr)
-{
-    v2_display_text(x0, 22, label, 2, V2_G3);
-
-    char num[8];
-    snprintf(num, sizeof(num), "%d", lq);
-    v2_display_text(x0, 38, num, 5, fresh ? V2_WHITE : V2_G2);
-    v2_display_text(x0 + 3 * 30 + 2, 60, "LQ", 1, V2_G3);
-
-    seg_bar(x0, 76, x1 - x0, 4, 20, fresh ? lq * 20 / 100 : 0, V2_WHITE, V2_G1);
-
-    v2_display_text(x0, 84, "RSSI", 2, V2_G3);
-    v2_display_text_right(x1, 84, fresh ? rssi : "--", 2, V2_WHITE);
-
-    char sn[8];
-    snprintf(sn, sizeof(sn), "%d", snr);
-    v2_display_text(x0, 102, "SNR", 2, V2_G3);
-    v2_display_text_right(x1, 102, fresh ? sn : "--", 2, V2_WHITE);
-}
-
-static void draw_link(void)
-{
-    v2_display_clear(V2_BG);
-    const bool fresh = link_fresh();
-
-    v2_display_fill(5, 6, 7, 7, fresh ? V2_RED : V2_ORANGE);
-    v2_display_text(16, 2, "LINK", 2, V2_WHITE);
-    if (fresh) {
-        char ant[12];
-        snprintf(ant, sizeof(ant), "ANT %u", (unsigned)s.link.active_antenna + 1);
-        v2_display_text_right(220, 2, ant, 2, V2_RED);
-        draw_ant_icon(224, 5);
-    }
-    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
-
-    dotted_vline(120, 22, 108, 2, 4, V2_G1);
-
-    char rssi_up[16] = "--";
-    char rssi_dn[16] = "--";
-    if (fresh) {
-        snprintf(rssi_up, sizeof(rssi_up), "-%u/-%u",
-                 (unsigned)s.link.uplink_rssi1, (unsigned)s.link.uplink_rssi2);
-        snprintf(rssi_dn, sizeof(rssi_dn), "-%u", (unsigned)s.link.downlink_rssi);
-    }
-    draw_link_column(4, 114, "UPLINK", fresh, fresh ? s.link.uplink_lq : 0,
-                     rssi_up, s.link.uplink_snr);
-    draw_link_column(126, 236, "DOWNLINK", fresh, fresh ? s.link.downlink_lq : 0,
-                     rssi_dn, s.link.downlink_snr);
-}
-
-static void draw_scope(void)
-{
-    v2_display_clear(V2_BG);
-    const bool fresh = link_fresh();
-
-    v2_display_fill(5, 6, 7, 7, fresh ? V2_RED : V2_ORANGE);
-    v2_display_text(16, 2, "RSSI SCOPE", 2, V2_WHITE);
-    if (fresh) {
-        char v2[10], v1[10];
-        snprintf(v2, sizeof(v2), "-%u", (unsigned)s.link.uplink_rssi2);
-        snprintf(v1, sizeof(v1), "-%u", (unsigned)s.link.uplink_rssi1);
-        v2_display_text_right(236, 2, v2, 2, V2_WHITE);
-        v2_display_text_right(236 - v2_display_text_width(v2, 2) - 14, 2, v1, 2, V2_RED);
-    }
-    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
-
-    for (int x = 10; x < 236; x += 38) {
-        dotted_vline(x, 26, 100, 1, 3, V2_G1);
-    }
-    for (int y = 30; y <= 126; y += 24) {
-        dotted_hline(10, y, 224, 1, 3, V2_G1);
-    }
-    v2_display_text(12, 28, "-60", 1, V2_G3);
-    v2_display_text(12, 116, "-100", 1, V2_G3);
-
-    draw_graph(12, 30, 218, 94, s.hist_r1, 20, 120, true, V2_WHITE);
-    draw_graph(12, 30, 218, 94, s.hist_r2, 20, 120, true, V2_RED);
-}
-
-static void draw_hops(void)
-{
-    v2_display_clear(V2_BG);
-    v2_display_fill(5, 6, 7, 7, V2_RED);
-    v2_display_text(16, 2, "HOPS", 2, V2_WHITE);
-    draw_ant_icon(224, 5);
-    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
-
-    // Inactive RC channels over the recent samples (stand-in for weak hops,
-    // which the module does not expose over CRSF).
-    int weak = 0;
-    for (int r = 0; r < 16; r++) {
-        int mn = 255, mx = 0;
-        for (int c = 0; c < 8; c++) {
-            const int col = (s.wf_head + 60 - 1 - c) % 60;
-            const int v = s.wf[r][col];
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
-        }
-        if (mx - mn < 4) {
-            weak++;
-        }
-    }
-
-    // Left: telemetry success.
-    v2_display_text(4, 22, "TLM OK", 1, V2_G3);
-    char tlm[8];
-    snprintf(tlm, sizeof(tlm), "%u", (unsigned)(link_fresh() ? s.link.downlink_lq : 0));
-    v2_display_text(4, 32, tlm, 5, link_fresh() ? V2_WHITE : V2_G2);
-    v2_display_text(4, 70, "%", 1, V2_G3);
-
-    // Right: channel summary.
-    v2_display_text_right(236, 18, "CHANNELS", 1, V2_G3);
-    v2_display_text_right(236, 26, s.mon.channels_valid ? "16" : "--", 4, V2_WHITE);
-    v2_display_text_right(236, 94, "WEAK", 1, V2_G3);
-    char weak_s[8];
-    snprintf(weak_s, sizeof(weak_s), "%d", weak);
-    v2_display_text_right(236, 102, weak_s, 4, V2_RED);
-
-    // Polar plot from the RC channel values.
-    const int cx = 112;
-    const int cy = 82;
-    draw_circle(cx, cy, 18, V2_G1);
-    draw_circle(cx, cy, 30, V2_G1);
-    draw_circle(cx, cy, 42, V2_G1);
-
-    static const int8_t cs[16] = {127, 117, 90, 49, 0, -49, -90, -117,
-                                  -127, -117, -90, -49, 0, 49, 90, 117};
-    static const int8_t sn[16] = {0, 49, 90, 117, 127, 117, 90, 49,
-                                  0, -49, -90, -117, -127, -117, -90, -49};
-    if (s.mon.channels_valid) {
-        for (int i = 0; i < 16; i++) {
-            int v = s.mon.channels[i];
-            if (v < 172) v = 172;
-            if (v > 1811) v = 1811;
-            int d = v - 992;
-            if (d < 0) d = -d;
-            const int len = 12 + d * 36 / 819;
-            draw_line(cx, cy, cx + (len * cs[i]) / 127, cy + (len * sn[i]) / 127,
-                      V2_WHITE);
-        }
-    }
-
-    draw_circle(cx, cy, 10, V2_G3);
-    v2_display_fill(cx - 2, cy - 2, 4, 4, V2_G3);
 }
 
 // ---------------------------------------------------------------- device page
@@ -4423,10 +4130,6 @@ static void draw_scene(void)
 {
     switch (s.scene) {
     case SC_SPLASH: draw_splash(); break;
-    case SC_DASH: draw_dash(); break;
-    case SC_LINK: draw_link(); break;
-    case SC_SCOPE: draw_scope(); break;
-    case SC_HOPS: draw_hops(); break;
     case SC_DEVICE: draw_device(); break;
     case SC_MODEL: draw_model(); break;
     case SC_QUICK: draw_quick(); break;
@@ -4482,12 +4185,13 @@ static void listen_baud_cycle(void)
 static void monitor_page_step(int dir)
 {
     static const scene_t pages[] = {SC_MON_HOME, SC_MON_STATS, SC_MON_CHANNELS,
-                                    SC_MON_RAW, SC_MON_DEVICE};
+                                    SC_MON_DEVICE};
+    const int n = (int)(sizeof(pages) / sizeof(pages[0]));
     int idx = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < n; i++) {
         if (pages[i] == s.scene) idx = i;
     }
-    idx = (idx + dir + 5) % 5;
+    idx = (idx + dir + n) % n;
     s.scene = pages[idx];
     s.scene_ms = now_ms();
 }
@@ -5348,8 +5052,6 @@ static void poll_mode(uint32_t now)
     }
     s.hist_head = 0;
     s.hist_count = 0;
-    s.wf_head = 0;
-    memset(s.wf, 0, sizeof(s.wf));
     s.scene = raw ? SC_MON_HOME : SC_DEVICE;
     s.scene_ms = now;
     ESP_LOGI(TAG, "mode: %s", raw ? "SILENT MONITOR" : "MASTER");
@@ -5380,13 +5082,8 @@ static void poll_crsf(uint32_t now)
     if ((int32_t)(now - s.last_hist_ms) >= V2_UI_HISTORY_MS) {
         s.last_hist_ms = now;
         if (link_fresh()) {
-            hist_push((uint8_t)s.link.uplink_lq, s.link.uplink_rssi1,
-                      s.link.uplink_rssi2);
+            hist_push((uint8_t)s.link.uplink_lq);
         } else {
-            hist_push(0, 0, 0);
-        }
-        if (s.mon.channels_valid) {
-            wf_push(s.mon.channels);
         }
     }
 
