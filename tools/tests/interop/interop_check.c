@@ -104,6 +104,7 @@ int main(int argc, char **argv)
     CHECK(v2_theme_scene_bg(0) == 0xFF);
     CHECK(v2_theme_scene_dim(2) == 128);
     CHECK(v2_theme_color_accent() == 0xfb6e);
+    CHECK(v2_theme_font_index() == 1);   /* the JS packer wrote this */
 
     /* 3. The real image decoder must read the JS palette and indices. */
     const uint16_t *pal = v2_image_palette(im);

@@ -19,6 +19,7 @@ const theme = packTheme({
     version: 1,
     pageCount: 3,
     quickRows: 3,
+    fontIndex: 1,
     pageOrder: [2, 0, 1],
     sceneBg: (() => {
         const b = new Array(25).fill(0xff);
