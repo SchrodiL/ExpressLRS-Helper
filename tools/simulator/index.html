@@ -29,7 +29,7 @@
             <span data-i18n="dropHint">Drop PNG or JPEG here, or</span>
             <button id="pickBtn" type="button" class="link" data-i18n="chooseFile">choose a file</button>
           </p>
-          <input id="fileInput" type="file" accept="image/png,image/jpeg" multiple hidden>
+          <input id="fileInput" type="file" accept="image/png,image/jpeg,image/gif,.ttf,.otf,font/ttf,font/otf" multiple hidden>
         </div>
         <p id="assetCount" class="muted"></p>
         <ul id="assetList" class="asset-list"></ul>
@@ -125,6 +125,7 @@ python -m http.server 8000</pre>
       }
     }, 1500);
   </script>
-  <script type="module" src="js/app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/opentype.js@1.3.4/dist/opentype.min.js"></script>
+<script type="module" src="js/app.js"></script>
 </body>
 </html>

@@ -4,6 +4,9 @@
 import { writeFileSync } from 'node:fs';
 import { packContainer, ASSET_TYPE, ASSET_FORMAT } from '../../simulator/js/format.js';
 import { packTheme } from '../../simulator/js/theme-format.js';
+import { framesToAnimEntry } from '../../simulator/js/anim-import.js';
+import { bakeFont } from '../../simulator/js/fontbake.js';
+import { PANEL_W, PANEL_H } from '../../simulator/js/theme.js';
 
 const outPath = process.argv[2];
 if (!outPath) {
@@ -60,6 +63,24 @@ font[12] = 0; font[13] = 0; font[14] = 7; font[15] = 9;
 // glyph B at offset 20: bitmap_off 7, width 5, advance 7
 font[20] = 7; font[21] = 0; font[22] = 5; font[23] = 7;
 
+// ---- animation: 2 flat frames (red then green), shared palette via the module
+const solid = (r, g, b) => {
+    const data = new Uint8ClampedArray(PANEL_W * PANEL_H * 4);
+    for (let i = 0; i < PANEL_W * PANEL_H; i++) {
+        data[i * 4] = r; data[i * 4 + 1] = g; data[i * 4 + 2] = b; data[i * 4 + 3] = 255;
+    }
+    return { width: PANEL_W, height: PANEL_H, data };
+};
+const anim = framesToAnimEntry([solid(255, 0, 0), solid(0, 255, 0)], 100, 'anim0');
+
+// ---- baked font: 2 glyphs, 'A' with a lit corner so the MSB-first rule shows
+const blank = () => Array.from({ length: 7 }, () => Array(5).fill(false));
+const rowsA = blank(); rowsA[0][0] = true;
+const bakedFont = bakeFont([
+    { code: 65, width: 5, advance: 9, rows: rowsA },
+    { code: 66, width: 5, advance: 7, rows: blank() },
+]);
+
 const container = packContainer([
     { type: ASSET_TYPE.THEME, format: 0, flags: 0, width: 0, height: 0,
       frameCount: 0, fpsX10: 0, name: 'theme', data: theme },
@@ -67,7 +88,14 @@ const container = packContainer([
       frameCount: 1, fpsX10: 0, name: 'img0', data: img },
     { type: ASSET_TYPE.FONT, format: 0, flags: 0, width: 0, height: 0,
       frameCount: 0, fpsX10: 0, name: 'font0', data: font },
+    { type: ASSET_TYPE.ANIM, format: anim.format, flags: anim.flags,
+      width: anim.width, height: anim.height, frameCount: anim.frameCount,
+      fpsX10: anim.fpsX10, name: 'anim0', data: anim.data },
+    { type: ASSET_TYPE.FONT, format: 0, flags: 0, width: 0, height: 0,
+      frameCount: 0, fpsX10: 0, name: 'baked', data: bakedFont },
 ]);
+console.log('anim bytes', anim.data.length, 'flags', anim.flags, 'frames', anim.frameCount);
+console.log('baked font bytes', bakedFont.length);
 
 writeFileSync(outPath, container);
 console.log(`wrote ${container.length} bytes to ${outPath}`);

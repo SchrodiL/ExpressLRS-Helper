@@ -248,6 +248,9 @@ export function createThemeModel(overrides = {}) {
   }
 
   function repack(asset) {
+    // Packed assets (animations, fonts) carry their payload already and have no
+    // source bitmap, so re-fitting does not apply to them.
+    if (!asset.source) return;
     asset.fitted = fitImageData(asset.source, model.fit);
     asset.entry = packImageEntry(asset.fitted, asset.name);
     asset.thumb = null;
@@ -271,16 +274,78 @@ export function createThemeModel(overrides = {}) {
     return model.assets.length - 1;
   }
 
+  function addPackedAsset(entry, displayName = '') {
+    const asset = {
+      name: entry.name,
+      displayName: displayName || entry.name,
+      source: null,
+      fitted: null,
+      entry,
+      thumb: null,
+      kind: entry.type === ASSET_TYPE.ANIM ? 'anim' : 'font',
+    };
+    model.assets.push(asset);
+    return model.assets.length - 1;
+  }
+
+  function isAnimEntry(entry) {
+    return entry.type === ASSET_TYPE.ANIM;
+  }
+
+  /*
+   * The wire value counts entries PER TYPE: 0x00..0x7f is the Nth image and
+   * 0x80|n the Nth animation. The asset list mixes both, so map by ordinal
+   * within the type rather than by list position.
+   */
+  function backgroundValueFor(assetIndex) {
+    const asset = model.assets[assetIndex];
+    if (!asset) return NO_BG;
+    const anim = isAnimEntry(asset.entry);
+    let ordinal = 0;
+    for (let i = 0; i < assetIndex; i++) {
+      if (isAnimEntry(model.assets[i].entry) === anim) ordinal++;
+    }
+    return anim ? (0x80 | ordinal) : ordinal;
+  }
+
+  function assetForBackground(value) {
+    if (value === NO_BG) return null;
+    const isAnim = (value & 0x80) !== 0;
+    const wanted = isAnim ? value & 0x7f : value;
+    let ordinal = 0;
+    for (const asset of model.assets) {
+      if (isAnimEntry(asset.entry) !== isAnim) continue;
+      if (ordinal === wanted) return { asset, isAnim };
+      ordinal++;
+    }
+    return null;
+  }
+
   function removeImage(index) {
     if (!Number.isInteger(index) || index < 0 || index >= model.assets.length) {
       throw new RangeError('image index out of range');
     }
+    const victim = model.assets[index];
+    const victimAnim = isAnimEntry(victim.entry);
+
+    // Ordinal of the removed asset within its own type.
+    let removedOrdinal = 0;
+    for (let i = 0; i < index; i++) {
+      if (isAnimEntry(model.assets[i].entry) === victimAnim) removedOrdinal++;
+    }
+
     model.assets.splice(index, 1);
-    for (let i = 0; i < model.sceneBg.length; i++) {
-      const value = model.sceneBg[i];
-      if (value <= 0x7f) {
-        if (value === index) model.sceneBg[i] = NO_BG;
-        else if (value > index) model.sceneBg[i] = value - 1;
+
+    for (let s = 0; s < model.sceneBg.length; s++) {
+      const value = model.sceneBg[s];
+      if (value === NO_BG) continue;
+      const anim = (value & 0x80) !== 0;
+      if (anim !== victimAnim) continue;          // other namespace, untouched
+      const ordinal = anim ? value & 0x7f : value;
+      if (ordinal === removedOrdinal) {
+        model.sceneBg[s] = NO_BG;
+      } else if (ordinal > removedOrdinal) {
+        model.sceneBg[s] = anim ? (0x80 | (ordinal - 1)) : (ordinal - 1);
       }
     }
   }
@@ -351,6 +416,9 @@ export function createThemeModel(overrides = {}) {
     buildContainer,
     budget,
     addImage,
+    addPackedAsset,
+    assetForBackground,
+    backgroundValueFor,
     removeImage,
     assign,
     sceneBgFor,

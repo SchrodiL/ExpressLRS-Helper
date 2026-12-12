@@ -18,8 +18,13 @@ import {
   sceneIndexOf,
 } from './theme.js';
 import { getLang, setLang, t } from './i18n.js';
+import { framesToAnimEntry, animFrameRgb565 } from './anim-import.js';
+import { bakeFont, rasteriseFont, validateAtlas } from './fontbake.js';
+import { flashAssets } from './flash.js';
 
 const byId = (id) => document.getElementById(id);
+
+let animStartMs = performance.now();
 
 const elements = {
   canvas: byId('preview'),
@@ -100,18 +105,32 @@ function imageDataToDataURL(image) {
 
 /* ---------------------------------------------------------------- rendering */
 
+function currentAnimFrame(entry) {
+  // The firmware advances the frame from wall-clock time, so the preview does
+  // the same: 10 fps is fpsX10 100.
+  const fps = Math.max(1, (entry.fpsX10 || 100) / 10);
+  const elapsed = (performance.now() - animStartMs) / 1000;
+  return Math.floor(elapsed * fps) % Math.max(1, entry.frameCount);
+}
+
 function renderPreview() {
-  const background = model.imageForBackground(model.sceneBgFor(activeSceneId));
+  const resolved = model.assetForBackground(model.sceneBgFor(activeSceneId));
   const dim = model.sceneDimFor(activeSceneId);
 
   raster.clear(0);
-  if (background) {
+  let painted = false;
+  if (resolved && resolved.isAnim) {
+    const frame = animFrameRgb565(resolved.asset.entry, currentAnimFrame(resolved.asset.entry));
+    raster.blit565(frame, PANEL_W, PANEL_H, { fit: 'stretch', dim });
+    painted = true;
+  } else if (resolved) {
     // theme.js already applied the fit, so the packed image is 240x135 and
     // stretch is an exact copy. Dim runs here, not on the canvas below the
     // raster, because flush() is opaque.
-    raster.blitRGBA(background.fitted, { fit: 'stretch', dim });
+    raster.blitRGBA(resolved.asset.fitted, { fit: 'stretch', dim });
+    painted = true;
   }
-  drawScene(activeSceneId, raster, background ? { paintedBackground: true } : {});
+  drawScene(activeSceneId, raster, painted ? { paintedBackground: true } : {});
   ctx.putImageData(raster.flush(), 0, 0);
 }
 
@@ -151,11 +170,21 @@ function renderAssetList() {
   model.assets.forEach((asset, index) => {
     const li = document.createElement('li');
 
-    const thumb = document.createElement('img');
-    thumb.className = 'thumb';
-    thumb.alt = '';
-    if (!asset.thumb) asset.thumb = imageDataToDataURL(asset.fitted);
-    thumb.src = asset.thumb;
+    let thumb;
+    if (asset.fitted) {
+      const img = document.createElement('img');
+      img.className = 'thumb';
+      img.alt = '';
+      if (!asset.thumb) asset.thumb = imageDataToDataURL(asset.fitted);
+      img.src = asset.thumb;
+      thumb = img;
+    } else {
+      // Packed assets (animations, fonts) have no fitted bitmap to preview.
+      const badge = document.createElement('span');
+      badge.className = 'thumb badge';
+      badge.textContent = asset.kind === 'anim' ? t('kindAnim') : t('kindFont');
+      thumb = badge;
+    }
 
     const meta = document.createElement('div');
     meta.className = 'meta';
@@ -205,7 +234,10 @@ function renderRightPanel() {
   elements.bgSelect.replaceChildren();
   elements.bgSelect.add(new Option(t('none'), String(NO_BG)));
   model.assets.forEach((asset, i) => {
-    elements.bgSelect.add(new Option(asset.displayName ?? asset.name, String(i)));
+    const value = model.backgroundValueFor(i);
+    const mark = asset.entry.type === 3 ? '\u25b6 ' : '';
+    elements.bgSelect.add(
+      new Option(mark + (asset.displayName ?? asset.name), String(value)));
   });
   elements.bgSelect.value = String(model.sceneBg[index]);
   if (elements.bgSelect.value === '') elements.bgSelect.value = String(NO_BG);
@@ -396,6 +428,66 @@ function isImageFile(file) {
   return /^image\/(png|jpeg)$/i.test(file.type) || /\.(png|jpe?g)$/i.test(file.name);
 }
 
+function isGifFile(file) {
+  return file.type === 'image/gif' || /\.gif$/i.test(file.name);
+}
+
+function isFontFile(file) {
+  return /\.(ttf|otf)$/i.test(file.name) || /font\/(ttf|otf|sfnt)/i.test(file.type);
+}
+
+/* Draw any drawable source into an exact 240x135 RGBA frame. */
+function drawToPanel(source) {
+  const canvas = document.createElement('canvas');
+  canvas.width = PANEL_W;
+  canvas.height = PANEL_H;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  const sw = source.displayWidth || source.width || source.naturalWidth;
+  const sh = source.displayHeight || source.height || source.naturalHeight;
+  // cover: fill the panel, centre-crop the overflow
+  const scale = Math.max(PANEL_W / sw, PANEL_H / sh);
+  const w = Math.round(sw * scale);
+  const h = Math.round(sh * scale);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(source, Math.round((PANEL_W - w) / 2), Math.round((PANEL_H - h) / 2), w, h);
+  return context.getImageData(0, 0, PANEL_W, PANEL_H);
+}
+
+/* Decode a GIF into at most 64 panel-sized frames. ImageDecoder is the only
+ * dependency-free path that supports animated GIFs in a browser. */
+async function decodeGifFrames(file) {
+  if (typeof ImageDecoder === 'undefined') {
+    throw new Error('GIF needs Chrome or Edge (ImageDecoder is unavailable)');
+  }
+  const decoder = new ImageDecoder({ data: await file.arrayBuffer(), type: 'image/gif' });
+  await decoder.tracks.ready;
+  const track = decoder.tracks.selectedTrack;
+  const total = Math.max(1, track?.frameCount ?? 1);
+  const count = Math.min(total, 64);
+  const frames = [];
+  for (let i = 0; i < count; i++) {
+    const { image } = await decoder.decode({ frameIndex: i });
+    frames.push(drawToPanel(image));
+    image.close?.();
+  }
+  decoder.close?.();
+  return { frames, fpsX10: 100 };
+}
+
+/* Bake a TTF/OTF into the firmware's 7 px atlas using opentype.js. */
+async function bakeFontFromFile(file) {
+  if (typeof opentype === 'undefined') {
+    throw new Error('opentype.js is not loaded (no network?)');
+  }
+  const font = opentype.parse(await file.arrayBuffer());
+  const glyphs = rasteriseFont(font, { pxWidth: 6 });
+  const bytes = bakeFont(glyphs);
+  const check = validateAtlas(bytes);
+  if (!check.ok) throw new Error(`font rejected: ${check.reason}`);
+  return bytes;
+}
+
 function drawSourceToImageData(source) {
   const width = source.width || source.naturalWidth;
   const height = source.height || source.naturalHeight;
@@ -438,23 +530,36 @@ async function importFiles(fileList) {
   let lastName = '';
 
   for (const file of files) {
-    if (!isImageFile(file)) {
-      showToast(t('importType'), 'error');
-      continue;
-    }
+    const name = file.name.replace(/\.[^.]+$/, '').slice(0, 16) || 'asset';
     try {
-      const source = typeof createImageBitmap === 'function'
-        ? await createImageBitmap(file)
-        : await loadImageElement(file);
-      const imageData = drawSourceToImageData(source);
-      source.close?.();
-      const name = file.name.replace(/\.[^.]+$/, '');
-      model.addImage(imageData, name);
-      imported += 1;
-      lastName = name;
+      if (isGifFile(file)) {
+        const { frames, fpsX10 } = await decodeGifFrames(file);
+        model.addPackedAsset(framesToAnimEntry(frames, fpsX10, name), name);
+        imported += 1;
+        lastName = name;
+      } else if (isFontFile(file)) {
+        const bytes = await bakeFontFromFile(file);
+        model.addPackedAsset({
+          type: 1, format: 0, flags: 0, width: 0, height: 0,
+          frameCount: 0, fpsX10: 0, name, data: bytes,
+        }, name);
+        imported += 1;
+        lastName = name;
+      } else if (isImageFile(file)) {
+        const source = typeof createImageBitmap === 'function'
+          ? await createImageBitmap(file)
+          : await loadImageElement(file);
+        const imageData = drawSourceToImageData(source);
+        source.close?.();
+        model.addImage(imageData, name);
+        imported += 1;
+        lastName = name;
+      } else {
+        showToast(t('importType'), 'error');
+      }
     } catch (error) {
-      console.error('image import failed', error);
-      showToast(t('importFailed'), 'error');
+      console.error('import failed', file.name, error);
+      showToast(t('importFailed') + ': ' + error.message, 'error');
     }
   }
 
@@ -515,8 +620,45 @@ window.addEventListener('dragover', (event) => event.preventDefault());
 window.addEventListener('drop', (event) => event.preventDefault());
 
 // Task 14 replaces these two stubs with the WebSerial implementation.
-elements.connectBtn.addEventListener('click', () => showToast(t('notImplemented')));
-elements.flashBtn.addEventListener('click', () => showToast(t('notImplemented')));
+elements.connectBtn.addEventListener('click', () => {
+  showToast(t('flashHint'));
+});
+
+elements.flashBtn.addEventListener('click', async () => {
+  let bytes;
+  try {
+    bytes = model.buildContainer();
+  } catch (error) {
+    showToast(t('importFailed') + ': ' + error.message, 'error');
+    return;
+  }
+
+  const budget = model.budget();
+  if (budget.used > budget.capacity) {
+    showToast(t('overBudget'), 'error');
+    return;
+  }
+
+  elements.flashBtn.disabled = true;
+  elements.flashBtn.textContent = '0%';
+  try {
+    await flashAssets(bytes, {
+      onProgress: (frac) => {
+        elements.flashBtn.textContent = Math.round(frac * 100) + '%';
+      },
+      onLog: (line) => {
+        if (line) console.debug('[esptool]', line);
+      },
+    });
+    showToast(t('flashDone'));
+  } catch (error) {
+    console.error('flash failed', error);
+    showToast(t('flashFailed') + ': ' + error.message, 'error');
+  } finally {
+    elements.flashBtn.disabled = false;
+    elements.flashBtn.textContent = t('flash');
+  }
+});
 
 document.querySelectorAll('.lang-btn').forEach((button) => {
   button.addEventListener('click', () => {
@@ -529,3 +671,42 @@ document.querySelectorAll('.lang-btn').forEach((button) => {
 refreshAll();
 // Signals the classic file:// fallback in index.html that modules did load.
 window.__themeEditorReady = true;
+
+/* ------------------------------------------------------------ self test */
+/*
+ * Headless smoke test hook: tools/tests/browser-smoke.ps1 opens
+ * index.html?selftest=1 and asserts body[data-selftest] starts with "ok".
+ * It exercises the whole path a player uses: synthesise a frame, import it,
+ * assign it to a scene, re-render, and read the canvas back.
+ */
+async function runSelfTest() {
+  try {
+    const image = ctx.createImageData(PANEL_W, PANEL_H);
+    for (let i = 0; i < PANEL_W * PANEL_H; i++) {
+      image.data[i * 4] = 255;
+      image.data[i * 4 + 1] = 0;
+      image.data[i * 4 + 2] = 0;
+      image.data[i * 4 + 3] = 255;
+    }
+    const before = model.budget().used;
+    const index = model.addImage(image, 'selftest');
+    const value = model.backgroundValueFor(index);
+    model.assign('device', value);
+    setActiveScene('device');
+    refreshAll();
+
+    const after = model.budget().used;
+    const resolved = model.assetForBackground(model.sceneBgFor('device'));
+    if (!resolved) throw new Error('assignment did not resolve');
+    if (!(after > before)) throw new Error('budget did not grow');
+
+    const shot = ctx.getImageData(120, 67, 1, 1).data;
+    document.body.dataset.selftest = `ok:${value}:${shot[0]},${shot[1]},${shot[2]}`;
+  } catch (error) {
+    document.body.dataset.selftest = `error:${error.message}`;
+  }
+}
+
+if (new URLSearchParams(window.location.search).has('selftest')) {
+  window.addEventListener('load', () => { runSelfTest(); });
+}

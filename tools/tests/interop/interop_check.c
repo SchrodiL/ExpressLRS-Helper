@@ -126,6 +126,39 @@ int main(int argc, char **argv)
     CHECK(v2_font_advance('B', 2) == 14);
     CHECK(v2_font_advance('Z', 2) == 12);   /* fell back to the built-in glyph */
 
+    /* 5. The real animation decoder must read the JS animation entry. */
+    const v2_asset_entry_t *an = v2_assets_find(V2_ASSET_ANIM, 0);
+    CHECK(an != NULL);
+    if (an != NULL) {
+        CHECK(an->frame_count == 2);
+        CHECK(an->fps_x10 == 100);
+        CHECK(an->flags >= 2);
+        uint8_t fa[240 * 135];
+        uint8_t fb[240 * 135];
+        CHECK(v2_image_decode_frame(an, 0, fa, sizeof(fa)) == true);
+        CHECK(v2_image_decode_frame(an, 1, fb, sizeof(fb)) == true);
+        const uint16_t *ap = v2_image_palette(an);
+        CHECK(ap != NULL);
+        if (ap != NULL) {
+            const uint16_t c0 = ap[fa[0]];
+            const uint16_t c1 = ap[fb[0]];
+            CHECK(c0 != c1);                 /* red vs green */
+            CHECK(fa[0] == fa[1000]);        /* frame 0 is flat */
+            CHECK(fb[0] == fb[1000]);
+        }
+    }
+
+    /* 6. The baked font must pass the firmware's install_atlas rules. */
+    const v2_asset_entry_t *bf = v2_assets_find(V2_ASSET_FONT, 1);
+    CHECK(bf != NULL);
+    if (bf != NULL) {
+        v2_font_test_set_atlas(v2_assets_data(bf), bf->length);
+        CHECK(v2_font_set_active(0) == true);
+        CHECK(v2_font_advance('A', 2) == 18);   /* advance 9 */
+        CHECK(v2_font_advance('B', 2) == 14);   /* advance 7 */
+        v2_font_test_set_atlas(NULL, 0);
+    }
+
     v2_font_test_set_atlas(NULL, 0);
     v2_theme_test_set_cfg(NULL, 0);
     v2_assets_test_set_blob(NULL, 0);
