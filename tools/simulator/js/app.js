@@ -295,6 +295,7 @@ function renderPageOrder() {
       model.movePage(position, position - 1);
       renderPageOrder();
       renderPreview();
+      saveProject();
     });
 
     const down = document.createElement('button');
@@ -307,6 +308,7 @@ function renderPageOrder() {
       model.movePage(position, position + 1);
       renderPageOrder();
       renderPreview();
+      saveProject();
     });
     buttons.append(up, down);
 
@@ -329,6 +331,7 @@ function renderPageOrder() {
         model.movePage(from, position);
         renderPageOrder();
         renderPreview();
+        saveProject();
       }
     });
 
@@ -383,6 +386,7 @@ function refreshAll() {
   renderPageOrder();
   updateBudget();
   document.body.dataset.assets = String(model.assets.length);
+  document.body.dataset.deviceBg = String(model.sceneBgFor('device'));
   saveProject();
   renderPreview();
   updatePlayLabel();
@@ -608,6 +612,7 @@ elements.dimRange.addEventListener('input', () => {
   model.setSceneDim(activeSceneId, value);
   elements.dimValue.textContent = String(value);
   renderPreview();
+  saveProject();
 });
 
 elements.playToggle.addEventListener('click', () => setPlaying(!playing));
@@ -811,7 +816,7 @@ function loadProject() {
       }
     }
     model.setFit(doc.fit);
-    model.setFontIndex(doc.fontIndex);
+    model.setFontIndex(doc.fontIndex === 0xff ? null : doc.fontIndex);
     model.setPageOrder(doc.pageOrder);
     model.setRowOrder(doc.quickRowOrder, doc.quickRows || MAX_QUICK_ROWS);
     doc.sceneBg?.forEach((value, i) => { model.sceneBg[i] = value; });
@@ -819,6 +824,7 @@ function loadProject() {
     if (doc.activeScene && SCENE_BY_ID.has(doc.activeScene)) {
       activeSceneId = doc.activeScene;
     }
+    document.body.dataset.restored = 'ok';
     return true;
   } catch (error) {
     console.warn('restore failed', error);

@@ -80,12 +80,23 @@ try {
         -RedirectStandardOutput "$work\reload.txt" -RedirectStandardError "$work\reload-err.txt" `
         -NoNewWindow -Wait -PassThru
     $reloadDom = Get-Content "$work\reload.txt" -Raw
+    # Counting assets is not enough: the list is built even when loadProject()
+    # threw. Require the explicit restore marker AND that the seeded assignment
+    # survived, and fail loudly if the page logged a restore error.
     $assets = [regex]::Match($reloadDom, 'data-assets="([0-9]+)"')
     if (-not $assets.Success) { throw "reload did not report an asset count" }
     if ([int]$assets.Groups[1].Value -lt 1) {
         throw "project was not restored after reload (assets=0)"
     }
-    Write-Host "persistence passed: restored $($assets.Groups[1].Value) asset(s)"
+    if ($reloadDom -notmatch 'data-restored="ok"') {
+        $err = Get-Content "$work\reload-err.txt" -Raw
+        throw "loadProject did not report success. Chrome said:`n$err"
+    }
+    $bg = [regex]::Match($reloadDom, 'data-device-bg="([0-9]+)"')
+    if (-not $bg.Success -or $bg.Groups[1].Value -eq '255') {
+        throw "the seeded background assignment was lost (device bg=$($bg.Groups[1].Value))"
+    }
+    Write-Host "persistence passed: $($assets.Groups[1].Value) asset(s), device bg $($bg.Groups[1].Value)"
 } finally {
     Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }
