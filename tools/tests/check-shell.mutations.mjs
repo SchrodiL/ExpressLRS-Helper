@@ -170,6 +170,54 @@ const cases = [
             write(root, 'vendor/codec.wasm', '\0asm');
         },
     },
+    {
+        name: 'a .webm nothing precaches',
+        apply: (root) => {
+            write(root, 'media/clip.webm', 'fake');
+        },
+    },
+    {
+        name: 'a .csv nothing precaches',
+        apply: (root) => {
+            write(root, 'data/table.csv', 'a,b\n1,2\n');
+        },
+    },
+    {
+        name: 'a .glb nothing precaches',
+        apply: (root) => {
+            write(root, 'models/thing.glb', 'glTF');
+        },
+    },
+    {
+        name: 'new Worker() from a variable',
+        apply: (root) => {
+            append(root, 'js/app.js', "\nconst W = 'https://cdn.example.com/w.js';\nnew Worker(W);\n");
+        },
+    },
+    {
+        name: 'new Audio() to a remote origin',
+        apply: (root) => {
+            append(root, 'js/app.js', "\nnew Audio('https://cdn.example.com/a.mp3');\n");
+        },
+    },
+    {
+        name: 'navigator.sendBeacon to a remote origin',
+        apply: (root) => {
+            append(root, 'js/app.js', "\nnavigator.sendBeacon('https://cdn.example.com/beacon', 'x');\n");
+        },
+    },
+    {
+        name: 'remote base interpolated into a template literal',
+        apply: (root) => {
+            append(root, 'js/app.js', "\nconst H = 'https://cdn.example.com';\nfetch(`${H}/x.js`);\n");
+        },
+    },
+    {
+        name: 'CSS image-set() to a remote origin',
+        apply: (root) => {
+            append(root, 'style.css', '\nbody { background: image-set("https://cdn.example.com/bg.png" 1x); }\n');
+        },
+    },
 
     // --- manifest ---------------------------------------------------------
     {
@@ -185,6 +233,24 @@ const cases = [
         apply: (root) => {
             const manifest = JSON.parse(read(root, 'manifest.webmanifest'));
             manifest.start_url = '/other-app/';
+            write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
+        },
+    },
+    {
+        name: 'absolute start_url with no scope declared',
+        apply: (root) => {
+            const manifest = JSON.parse(read(root, 'manifest.webmanifest'));
+            delete manifest.scope;
+            manifest.start_url = '/other-app/';
+            write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
+        },
+    },
+    {
+        name: 'start_url that only shares a string prefix with scope',
+        apply: (root) => {
+            const manifest = JSON.parse(read(root, 'manifest.webmanifest'));
+            manifest.scope = '/ExpressLRS-Helper';
+            manifest.start_url = '../ExpressLRS-HelperEvil/';
             write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
         },
     },

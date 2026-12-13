@@ -201,27 +201,35 @@ try {
     pass(`four cached assets served: ${hits.map((h) => h.status).join(',')}`);
 
     /*
-     * The write must actually land. This is what waitUntil exists to guarantee,
-     * but be honest about the limit: on localhost the write finishes so fast that
-     * it would land even without the extension, so this assertion cannot prove
-     * waitUntil is doing the work. It catches the opposite failure -- a write
-     * that never happens at all -- and the code keeps waitUntil for slow networks
-     * where the worker really can be killed mid-write.
+     * The write must actually land. Use a URL that install did NOT precache, or
+     * this assertion is vacuous: matching a precached file would pass even for a
+     * worker that never writes the cache at all.
+     *
+     * Be honest about the limit: on localhost the write finishes so fast that it
+     * would land even without waitUntil, so this cannot prove the extension is
+     * doing the work. It catches the opposite failure -- a write that never
+     * happens -- and the code keeps waitUntil for slow networks where the worker
+     * really can be killed mid-write.
      *
      * The browser rule, measured directly: waitUntil is legal while the event is
      * being dispatched, including synchronously inside the respondWith handler,
      * and throws InvalidStateError once a turn of the event loop has passed. The
      * worker calls it before respondWith, so it is always in time.
      */
+    const uncachedUrl = './style.css?refresh-probe=1';
     const stored = await evaluate(sessionId, `(async () => {
+      const url = '${uncachedUrl}';
+      const first = await fetch(url);
+      await new Promise((r) => setTimeout(r, 400));
       const cache = await caches.open('elrs-theme-v1');
-      const hit = await cache.match('./js/rle.js');
-      return hit ? { status: hit.status, bytes: (await hit.text()).length } : null;
+      const hit = await cache.match(url);
+      return { status: first.status, cached: !!hit, bytes: hit ? (await hit.text()).length : 0 };
     })()`);
-    if (!stored || stored.status !== 200 || stored.bytes === 0) {
-        fail(`the cache entry is missing or empty, so the refresh write never happened: ${JSON.stringify(stored)}`);
+    if (stored.status !== 200) fail(`the probe request failed: ${stored.status}`);
+    if (!stored.cached || stored.bytes === 0) {
+        fail(`the refresh did not store a non-precached URL, so the write never happened: ${JSON.stringify(stored)}`);
     }
-    pass(`the refresh write landed (js/rle.js cached, ${stored.bytes} bytes)`);
+    pass(`the refresh write landed (${uncachedUrl} cached, ${stored.bytes} bytes)`);
 
     await sleep(1200);
     const stateErrors = workerLogs.filter((line) => /InvalidStateError|already finished|no extend lifetime/i.test(line));

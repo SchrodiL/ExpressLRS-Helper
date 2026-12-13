@@ -87,10 +87,13 @@ if (!existsSync(swPath)) {
 const NOT_SHIPPED = new Set(['package.json', 'README.md']);
 const isDocumentation = (file) => /(^|\/)LICENSE[^/]*$/i.test(file) || /\.md$/i.test(file);
 
-// Anything a browser can be told to load at runtime. Extension-based rules are
-// a trap: a data file or a wasm module fetched by the app is just as loadable as
-// a .js module, and the previous rule silently ignored both.
-const LOADABLE = /\.(?:js|mjs|cjs|css|html|htm|webmanifest|json|txt|wasm|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|otf|mp3|ogg|wav|bin)$/i;
+// Anything a browser can be told to load at runtime. An allowlist is a trap: it
+// silently ignores every new type, so the rule is inverted below -- anything that
+// is not clearly source/tooling must be precached or explicitly exempted.
+const LOADABLE = /\.(?:js|mjs|cjs|css|html?|webmanifest|json|txt|wasm|map|xml|csv|png|jpe?g|gif|svg|webp|avif|bmp|apng|ico|woff2?|ttf|otf|mp[34]|m4a|ogg|wav|webm|mp4|bin|dat|glb|glsl|frag)$/i;
+
+// Source and tooling that a browser never loads as an asset.
+const NOT_AN_ASSET = /\.(?:md|map\.json)$/i;
 
 const cachedSet = new Set(
     listed.map((entry) => entry.replace(/^\.\//, '')).filter((entry) => entry !== ''),
@@ -101,6 +104,7 @@ if (listed.includes('./')) cachedSet.add('index.html');
 const loadable = allFiles.filter((file) => {
     if (NOT_SHIPPED.has(file)) return false;
     if (isDocumentation(file)) return false;
+    if (NOT_AN_ASSET.test(file)) return false;
     if (file === 'sw.js') return false; // the worker is fetched by the browser, not precached
     return LOADABLE.test(file);
 });
@@ -125,9 +129,11 @@ const REMOTE_PATTERNS = [
     /\bimport\s*\(\s*["'`](?:https?:)?\/\//i,
     /\bimportScripts\s*\(\s*["'`](?:https?:)?\/\//i,
     /\bfetch\s*\(\s*["'`](?:https?:)?\/\//i,
-    /\bnew\s+(?:Worker|SharedWorker|EventSource|WebSocket)\s*\(\s*["'`](?:https?:)?\/\//i,
+    /\bnew\s+(?:Worker|SharedWorker|EventSource|WebSocket|Audio|Image)\s*\(\s*["'`](?:https?:)?\/\//i,
+    /\bnavigator\s*\.\s*(?:sendBeacon|serviceWorker\s*\.\s*register)\s*\(\s*["'`](?:https?:)?\/\//i,
     /\bnew\s+XMLHttpRequest\b[\s\S]{0,200}?\.open\s*\([^)]*(?:https?:)?\/\//i,
     /url\(\s*["']?(?:https?:)?\/\//i,
+    /\bimage-set\s*\([^)]*(?:https?:)?\/\//i,
     /@import\s+(?:url\()?\s*["']?(?:https?:)?\/\//i,
     /^\s*["'](?:https?:)?\/\/[^"']*["']\s*,?\s*$/m, // a bare URL in a list, e.g. SHELL
 ];
@@ -155,11 +161,17 @@ for (const file of allFiles) {
 for (const file of allFiles) {
     if (!/\.(js|mjs)$/i.test(file) || file.startsWith('vendor/')) continue;
     const text = readFileSync(join(dir, file), 'utf8');
-    const declared = [...text.matchAll(/(?:const|let|var)\s+(\w+)\s*=\s*["'`]https?:\/\//g)].map((m) => m[1]);
+    const declared = [...text.matchAll(/(?:const|let|var)\s+(\w+)\s*=\s*["'`](?:https?:)?\/\//g)].map((m) => m[1]);
     for (const name of declared) {
-        const used = new RegExp(`(?:fetch|importScripts|import)\\s*\\(\\s*${name}\\b`);
+        // Any use of the variable as a load target, not just fetch/import.
+        const used = new RegExp(`(?:fetch|importScripts|import|Worker|SharedWorker|EventSource|WebSocket|Audio|Image|sendBeacon|register)\\s*\\(\\s*${name}\\b`);
         if (used.test(text)) {
             remoteLoads.push(`${file}: builds a remote URL in "${name}" and loads it`);
+        }
+        // A remote base interpolated into a template literal is the same thing.
+        const interpolated = new RegExp(`\\$\\{\\s*${name}\\s*\\}`);
+        if (interpolated.test(text)) {
+            remoteLoads.push(`${file}: interpolates the remote base "${name}" into a URL`);
         }
     }
 }
@@ -192,12 +204,16 @@ if (!existsSync(manifestPath)) {
         // start_url must resolve inside scope, or an installed launch escapes the
         // worker's control and loses the offline shell. Compare resolved URLs:
         // string prefixing let '../', './other/' and absolute foreign URLs pass.
-        if (manifest.start_url !== undefined && manifest.scope !== undefined) {
+        //
+        // A manifest may legally omit scope, in which case the implicit scope is
+        // the manifest's own directory. Skipping the check in that case would
+        // let an absolute start_url escape unnoticed.
+        if (manifest.start_url !== undefined) {
             const base = 'https://app.invalid/ExpressLRS-Helper/';
             let start = null;
             let scope = null;
             try {
-                scope = new URL(manifest.scope, base).href;
+                scope = new URL(manifest.scope ?? './', base).href;
                 start = new URL(manifest.start_url, base).href;
             } catch {
                 fail(`manifest start_url/scope are not valid URLs (${manifest.start_url} / ${manifest.scope})`);
@@ -205,8 +221,12 @@ if (!existsSync(manifestPath)) {
             if (start && scope) {
                 // A foreign origin is always an escape, even if the path matches.
                 const sameOrigin = new URL(start).origin === new URL(scope).origin;
-                if (!sameOrigin || !start.startsWith(scope)) {
-                    fail(`start_url "${manifest.start_url}" resolves outside scope "${manifest.scope}"`);
+                // Compare on a path boundary: with scope "/app", a raw prefix test
+                // would accept "/appEvil/".
+                const scopeWithSlash = scope.endsWith('/') ? scope : `${scope}/`;
+                const insideScope = start === scope || start.startsWith(scopeWithSlash);
+                if (!sameOrigin || !insideScope) {
+                    fail(`start_url "${manifest.start_url}" resolves outside scope "${manifest.scope ?? '(implicit)'}"`);
                 }
             }
         }
