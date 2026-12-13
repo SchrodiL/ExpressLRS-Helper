@@ -343,6 +343,18 @@ try {
     if (!offline.fallbackHidden) fail('the boot fallback was shown offline, so the modules failed');
     pass(`offline render: ${offline.cards} page thumbnails, fallback hidden`);
 
+    /* --- 5a. the installed app's real start_url works offline ----------- */
+    // An installed app opens start_url ("."), i.e. the directory URL, not
+    // /index.html. That is a different navigation and a different cache lookup,
+    // so it has to be tested on its own.
+    const startUrl = await evaluate(sessionId, `new URL('${origin}/').href`);
+    await navigate(sessionId, startUrl);
+    const fromRoot = await evaluate(sessionId, PROBE);
+    if (!fromRoot.ready) fail('the editor did not boot offline from the installed start_url (directory URL)');
+    if (fromRoot.cards === 0) fail('the installed start_url rendered no page thumbnails offline');
+    if (!fromRoot.fallbackHidden) fail('the boot fallback was shown when launching from start_url offline');
+    pass(`offline launch from start_url: ${fromRoot.cards} page thumbnails`);
+
     /* --- 5b. the two vendored libraries load offline -------------------- */
     // The whole point of vendoring them was offline flashing and TTF baking, so
     // check the modules actually import with the network gone, not just that

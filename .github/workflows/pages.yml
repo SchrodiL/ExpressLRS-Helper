@@ -36,34 +36,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Fails the job if a module the service worker precaches is missing, so a
-      # renamed file cannot silently produce a half-cached offline app.
-      - name: Check the precache list matches the files on disk
-        working-directory: tools/simulator
-        run: |
-          node -e '
-            const fs = require("fs");
-            const src = fs.readFileSync("sw.js", "utf8");
-            const block = src.slice(src.indexOf("const SHELL = ["), src.indexOf("];"));
-            const listed = [...block.matchAll(/'"'"'\.\/([^'"'"']+)'"'"'/g)].map((m) => m[1]).filter(Boolean);
-            const missing = listed.filter((p) => p !== "" && !fs.existsSync(p));
-            if (missing.length) {
-              console.error("precached but missing:", missing);
-              process.exit(1);
-            }
-            console.log(`precache list ok: ${listed.length} entries`);
-          '
-
-      - name: Check no shell file loads a remote URL
-        working-directory: tools/simulator
-        run: |
-          if grep -rn --include='*.html' --include='*.js' --include='*.webmanifest' \
-               -E '(src|href)="https?://|from '"'"'https?://' . \
-               | grep -v 'vendor/'; then
-            echo "::error::a shell file still loads a remote URL; the app would break offline"
-            exit 1
-          fi
-          echo "no remote shell dependencies"
+      # Fails the job if a module the service worker precaches is missing, if a
+      # new module is not precached, if any shell file loads a remote URL, or if
+      # the manifest stops being installable. All four break the offline promise
+      # without breaking the online page, so they cannot be caught by hand.
+      - name: Check the installable shell
+        run: node tools/tests/check-shell.mjs tools/simulator
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

@@ -2,7 +2,6 @@
   "name": "ELRS Helper Theme Editor",
   "short_name": "ELRS Theme",
   "description": "Backgrounds, scene assignments and page order for the ELRS Helper V2, with direct flashing over WebSerial.",
-  "id": "/ExpressLRS-Helper/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

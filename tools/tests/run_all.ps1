@@ -28,7 +28,12 @@ powershell -File (Join-Path $root "tools\tests\golden\run_golden.ps1")
 if ($LASTEXITCODE -ne 0) { throw "golden render failed" }
 
 # The editor ships as an installable app, so "works with no network" is a
-# release requirement, not a nicety. Needs a Chromium browser; skipped without.
+# release requirement, not a nicety.
+Write-Host "`n=== installable shell static checks ==="
+node (Join-Path $root "tools\tests\check-shell.mjs") (Join-Path $root "tools\simulator")
+if ($LASTEXITCODE -ne 0) { throw "the installable shell is broken (precache, remote URL or manifest)" }
+
+# Needs a Chromium browser; skipped without one.
 Write-Host "`n=== offline installable shell ==="
 $chrome = @(
     'C:\Program Files\Google\Chrome\Application\chrome.exe',
