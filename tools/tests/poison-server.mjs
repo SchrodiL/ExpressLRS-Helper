@@ -17,6 +17,9 @@ import { join, extname, normalize } from 'node:path';
 
 const [root, portArg, mode = 'ok'] = process.argv.slice(2);
 const port = Number(portArg || 8841);
+// A different origin, so the redirect is cross-origin: that is the only way the
+// `type === 'basic'` half of the cache guard can be exercised.
+const PORTAL_ORIGIN = `http://localhost:${port}`;
 
 const TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -37,6 +40,33 @@ createServer(async (request, response) => {
         });
         response.end('<h1>500 Internal Server Error</h1>');
         return;
+    }
+
+    if (mode === 'redirect') {
+        /*
+         * A captive portal, done the way one actually behaves: the response is
+         * a cross-origin 200. A same-origin 302 is followed transparently and
+         * arrives as `basic`, so it cannot exercise the type check at all --
+         * that is why this redirects to a different origin.
+         */
+        const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+        // The portal page itself, reached on the foreign origin.
+        if (path.endsWith('captive-login.html')) {
+            response.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'max-age=600',
+            });
+            response.end('<h1>Sign in to the network</h1>');
+            return;
+        }
+        if (path.endsWith('/') || path.endsWith('index.html')) {
+            response.writeHead(302, {
+                Location: `${PORTAL_ORIGIN}/captive-login.html`,
+                'Cache-Control': 'max-age=600',
+            });
+            response.end();
+            return;
+        }
     }
 
     let path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);

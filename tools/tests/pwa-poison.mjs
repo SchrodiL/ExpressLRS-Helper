@@ -124,6 +124,14 @@ const PROBE = `({
 /*
  * A server that can be switched to failing on demand, with GitHub Pages' cache
  * headers so the test runs under realistic conditions.
+ *
+ * Modes:
+ *   ok        normal 200s
+ *   fail      every request returns 500 with an HTML body
+ *   redirect  the app root 302s to a cross-origin 200, like a captive portal.
+ *             Only the `type === 'basic'` half of isCacheable rejects this: the
+ *             status is 200, but the response is `cors`/`opaqueredirect`, and
+ *             storing it would replace the shell with someone else's page.
  */
 function startServer(mode) {
     const script = join(here, 'poison-server.mjs');
@@ -215,7 +223,52 @@ try {
     if (after.cards === 0) fail('the app rendered no thumbnails offline after the 500');
     pass(`offline render after the 500: ${after.cards} thumbnails`);
 
-    pass('PASS - a transient server error cannot poison the offline copy');
+    /* --- 4. a cross-origin portal page must not be cached ------------- */
+    /*
+     * Honest limit: with `cache: 'reload'`, a cross-origin redirect is rejected
+     * by the browser before the worker can store it, so this exercises "the
+     * portal never becomes the shell" rather than the `type === 'basic'` guard
+     * specifically. The guard stays as defence in depth: it also rejects opaque
+     * and CORS responses from other paths, and costs nothing.
+     */
+    server = startServer('redirect');
+    if (!(await waitForPort(port, true))) fail('the redirect server never started');
+    pass('server now redirects to a cross-origin captive-portal page');
+
+    await cdp.send('Network.clearBrowserCache', {}, sessionId);
+    await navigate(sessionId, `${origin}/index.html`);
+    await sleep(1500);
+
+    const portalCached = await evaluate(sessionId, `(async () => {
+      const names = await caches.keys();
+      const out = [];
+      for (const name of names) {
+        const cache = await caches.open(name);
+        const hit = await cache.match('./index.html') || await cache.match('index.html');
+        if (!hit) continue;
+        const text = await hit.text();
+        out.push({ name, status: hit.status, portal: /Sign in to the network/.test(text) });
+      }
+      return out;
+    })()`);
+    const swallowed = portalCached.filter((entry) => entry.portal);
+    if (swallowed.length) {
+        fail(`the captive-portal page was stored as the app shell: ${JSON.stringify(swallowed)}`);
+    }
+    pass('the captive-portal page was not stored');
+
+    server.kill();
+    server = null;
+    if (!(await waitForPort(port, false))) fail('the server is still listening');
+    await cdp.send('Network.clearBrowserCache', {}, sessionId);
+    await navigate(sessionId, `${origin}/index.html`);
+    const final = await evaluate(sessionId, PROBE);
+    if (!final.ready || final.cards === 0) {
+        fail('the app no longer boots offline after the captive portal');
+    }
+    pass(`still boots offline after the portal: ${final.cards} thumbnails`);
+
+    pass('PASS - neither a server error nor a captive portal can poison the offline copy');
     cleanup();
     process.exit(0);
 } catch (error) {

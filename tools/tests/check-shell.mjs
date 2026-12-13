@@ -82,8 +82,15 @@ if (!existsSync(swPath)) {
 
 /* --------------------------- 2. everything loadable is actually precached */
 
-// Test-only and tooling files that the app never loads at runtime.
+// Test-only and tooling files that the app never loads at runtime. Licenses are
+// documentation: they must ship in the repo, but nothing fetches them.
 const NOT_SHIPPED = new Set(['package.json', 'README.md']);
+const isDocumentation = (file) => /(^|\/)LICENSE[^/]*$/i.test(file) || /\.md$/i.test(file);
+
+// Anything a browser can be told to load at runtime. Extension-based rules are
+// a trap: a data file or a wasm module fetched by the app is just as loadable as
+// a .js module, and the previous rule silently ignored both.
+const LOADABLE = /\.(?:js|mjs|cjs|css|html|htm|webmanifest|json|txt|wasm|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|otf|mp3|ogg|wav|bin)$/i;
 
 const cachedSet = new Set(
     listed.map((entry) => entry.replace(/^\.\//, '')).filter((entry) => entry !== ''),
@@ -93,8 +100,9 @@ if (listed.includes('./')) cachedSet.add('index.html');
 
 const loadable = allFiles.filter((file) => {
     if (NOT_SHIPPED.has(file)) return false;
+    if (isDocumentation(file)) return false;
     if (file === 'sw.js') return false; // the worker is fetched by the browser, not precached
-    return /\.(js|mjs|css|html|webmanifest|png|svg|woff2?|ttf|otf)$/i.test(file);
+    return LOADABLE.test(file);
 });
 
 const uncached = loadable.filter((file) => !cachedSet.has(file));
@@ -109,17 +117,19 @@ if (uncached.length) {
 /* ------------------------------------------------ 3. no remote dependencies */
 
 // Ways a browser can pull something from another origin. Applied line by line so
-// comments can be excluded without losing the rest of the file.
+// comments can be excluded without losing the rest of the file. Protocol-
+// relative URLs ("//cdn.example.com/x.js") are remote too and are easy to miss.
 const REMOTE_PATTERNS = [
-    /\b(?:src|href|srcset|poster|data)\s*=\s*["'][^"']*https?:\/\//i,
-    /\bimport\s+[^;]*?from\s*["']https?:\/\//i,
-    /\bimport\s*\(\s*["'`]https?:\/\//i,
-    /\bimportScripts\s*\(\s*["'`]https?:\/\//i,
-    /\bfetch\s*\(\s*["'`]https?:\/\//i,
-    /\bnew\s+XMLHttpRequest\b[\s\S]{0,200}?\.open\s*\([^)]*https?:\/\//i,
-    /url\(\s*["']?https?:\/\//i,
-    /@import\s+(?:url\()?\s*["']?https?:\/\//i,
-    /^\s*["']https?:\/\/[^"']*["']\s*,?\s*$/m, // a bare URL in a list, e.g. SHELL
+    /\b(?:src|href|srcset|poster|data|action|formaction)\s*=\s*["'][^"']*(?:https?:)?\/\//i,
+    /\bimport\s+[^;]*?from\s*["'](?:https?:)?\/\//i,
+    /\bimport\s*\(\s*["'`](?:https?:)?\/\//i,
+    /\bimportScripts\s*\(\s*["'`](?:https?:)?\/\//i,
+    /\bfetch\s*\(\s*["'`](?:https?:)?\/\//i,
+    /\bnew\s+(?:Worker|SharedWorker|EventSource|WebSocket)\s*\(\s*["'`](?:https?:)?\/\//i,
+    /\bnew\s+XMLHttpRequest\b[\s\S]{0,200}?\.open\s*\([^)]*(?:https?:)?\/\//i,
+    /url\(\s*["']?(?:https?:)?\/\//i,
+    /@import\s+(?:url\()?\s*["']?(?:https?:)?\/\//i,
+    /^\s*["'](?:https?:)?\/\/[^"']*["']\s*,?\s*$/m, // a bare URL in a list, e.g. SHELL
 ];
 
 const isComment = (line) => /^\s*(\/\/|\*|\/\*)/.test(line);
@@ -179,19 +189,25 @@ if (!existsSync(manifestPath)) {
         }
         if (manifest.start_url === undefined) fail('manifest has no start_url');
 
-        // start_url must stay inside scope, or an installed launch escapes the
-        // worker's control and loses the offline shell. Both are usually './',
-        // which strips to '' and means "the folder this manifest sits in".
+        // start_url must resolve inside scope, or an installed launch escapes the
+        // worker's control and loses the offline shell. Compare resolved URLs:
+        // string prefixing let '../', './other/' and absolute foreign URLs pass.
         if (manifest.start_url !== undefined && manifest.scope !== undefined) {
-            const strip = (value) => String(value).replace(/^\.\//, '');
-            const start = strip(manifest.start_url);
-            const scope = strip(manifest.scope);
-            const escapes = scope === ''
-                // scope is the app root: any absolute path leaves it
-                ? start.startsWith('/')
-                : !start.startsWith(scope);
-            if (escapes) {
-                fail(`start_url "${manifest.start_url}" is outside scope "${manifest.scope}"`);
+            const base = 'https://app.invalid/ExpressLRS-Helper/';
+            let start = null;
+            let scope = null;
+            try {
+                scope = new URL(manifest.scope, base).href;
+                start = new URL(manifest.start_url, base).href;
+            } catch {
+                fail(`manifest start_url/scope are not valid URLs (${manifest.start_url} / ${manifest.scope})`);
+            }
+            if (start && scope) {
+                // A foreign origin is always an escape, even if the path matches.
+                const sameOrigin = new URL(start).origin === new URL(scope).origin;
+                if (!sameOrigin || !start.startsWith(scope)) {
+                    fail(`start_url "${manifest.start_url}" resolves outside scope "${manifest.scope}"`);
+                }
             }
         }
 

@@ -9,7 +9,7 @@
  * Usage: node check-shell.mutations.mjs
  */
 
-import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -21,7 +21,11 @@ const source = join(repoRoot, 'tools', 'simulator');
 const checker = join(here, 'check-shell.mjs');
 
 const read = (root, file) => readFileSync(join(root, file), 'utf8');
-const write = (root, file, text) => writeFileSync(join(root, file), text);
+const write = (root, file, text) => {
+    const full = join(root, file);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, text);
+};
 
 /** Remove one entry from the SHELL array in sw.js. */
 function dropFromPrecache(root, entry) {
@@ -136,6 +140,36 @@ const cases = [
             append(root, 'js/app.js', '\nconst u = `https://cdn.example.com/${1}`;\nfetch(u);\n');
         },
     },
+    {
+        name: 'protocol-relative script tag',
+        apply: (root) => {
+            append(root, 'index.html', '<script src="//cdn.example.com/x.js"></script>\n');
+        },
+    },
+    {
+        name: 'remote URL passed to new Worker()',
+        apply: (root) => {
+            append(root, 'js/app.js', "\nnew Worker('https://cdn.example.com/w.js');\n");
+        },
+    },
+    {
+        name: 'protocol-relative url() in CSS',
+        apply: (root) => {
+            append(root, 'style.css', '\nbody { background: url(//cdn.example.com/bg.png); }\n');
+        },
+    },
+    {
+        name: 'a fetched .json data file nothing precaches',
+        apply: (root) => {
+            write(root, 'data/strings.json', '{"hello":"world"}\n');
+        },
+    },
+    {
+        name: 'a wasm module nothing precaches',
+        apply: (root) => {
+            write(root, 'vendor/codec.wasm', '\0asm');
+        },
+    },
 
     // --- manifest ---------------------------------------------------------
     {
@@ -151,6 +185,30 @@ const cases = [
         apply: (root) => {
             const manifest = JSON.parse(read(root, 'manifest.webmanifest'));
             manifest.start_url = '/other-app/';
+            write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
+        },
+    },
+    {
+        name: 'start_url escaping scope with ../',
+        apply: (root) => {
+            const manifest = JSON.parse(read(root, 'manifest.webmanifest'));
+            manifest.start_url = '../';
+            write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
+        },
+    },
+    {
+        name: 'start_url on a foreign origin',
+        apply: (root) => {
+            const manifest = JSON.parse(read(root, 'manifest.webmanifest'));
+            manifest.start_url = 'https://evil.example.com/';
+            write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
+        },
+    },
+    {
+        name: 'start_url two levels up',
+        apply: (root) => {
+            const manifest = JSON.parse(read(root, 'manifest.webmanifest'));
+            manifest.start_url = '../../elsewhere/';
             write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
         },
     },

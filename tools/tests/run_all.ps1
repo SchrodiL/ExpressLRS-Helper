@@ -78,6 +78,12 @@ if ($chrome) {
     node (Join-Path $root "tools\tests\pwa-cache-isolation.mjs") $chrome (Join-Path $root "tools\simulator") 8851
     if ($LASTEXITCODE -ne 0) { throw "cache cleanup damages other apps on the same origin" }
 
+    # Worker internals the page-level tests cannot see: a dropped cache write,
+    # and a 404 rewritten as "offline".
+    Write-Host "`n=== offline shell worker behaviour ==="
+    node (Join-Path $root "tools\tests\pwa-worker-behaviour.mjs") $chrome (Join-Path $root "tools\simulator") 8901
+    if ($LASTEXITCODE -ne 0) { throw "the service worker misbehaves internally" }
+
     # A deploy has to reach index.html, not just the modules.
     Write-Host "`n=== offline shell html freshness ==="
     node (Join-Path $root "tools\tests\html-freshness-control.mjs") $chrome (Join-Path $root "tools\simulator") 8881

@@ -12,15 +12,20 @@
  *
  * Navigation deliberately uses the same policy as the modules. If the HTML were
  * network-first while modules were cache-first, a deploy could pair a new module
- * with an old index.html for ten minutes (GitHub Pages sends max-age=600), which
- * is a worse failure than one launch of lag.
+ * with an old index.html (GitHub Pages sends max-age=600), which is a worse
+ * failure than one launch of lag.
  *
- * Two rules keep the cache trustworthy:
+ * Three rules keep the cache trustworthy:
  *   - only a successful, same-origin, basic response is stored. Caching a 5xx or
  *     a captive-portal page would overwrite a good offline copy with garbage and
  *     leave an installed user with no way back;
- *   - every background refresh is tied to event.waitUntil, so the worker is not
- *     killed before the write lands.
+ *   - the background refresh is started synchronously and handed to
+ *     event.waitUntil before respondWith, so the worker is not killed before the
+ *     write lands. Calling waitUntil later throws InvalidStateError once
+ *     respondWith has settled, which silently drops the write;
+ *   - a failed request is reported as what it was. A same-origin 404 is passed
+ *     through, not rewritten as "offline"; only a real network failure falls
+ *     back to the cached shell.
  *
  * Bump CACHE_NAME when the precache *list* changes (files added or removed).
  * Changed file contents need no bump: the background refresh replaces them on
@@ -31,7 +36,13 @@ const CACHE_NAME = 'elrs-theme-v1';
 // CacheStorage is shared by every app on the origin (schrodil.github.io hosts
 // all of the owner's Pages sites), so cleanup must only ever touch our own
 // caches. Deleting everything else would silently wipe a sibling app's data.
+// Constraint on future names: no sibling app may use a cache named
+// `elrs-theme-*`, or its cache would be collected here.
 const CACHE_PREFIX = 'elrs-theme-';
+
+// Absolute, so it resolves correctly when the app is served from a subpath
+// (GitHub Pages serves this at /ExpressLRS-Helper/).
+const SCOPE_URL = new URL('./', self.location).href;
 
 const SHELL = [
   './',
@@ -87,6 +98,25 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+/** The cached document, by absolute URL so a subpath deployment resolves it. */
+function matchShell() {
+  return caches.match(new URL('index.html', SCOPE_URL).href, { ignoreSearch: true });
+}
+
+/**
+ * Is this navigation one the shell can actually serve?
+ *
+ * index.html uses relative URLs (js/, style.css), so serving it for a deep path
+ * would resolve those one level too deep and produce a blank page. Only the app
+ * root and index.html itself get the shell; anything else is a genuine 404 and
+ * must stay one.
+ */
+function shellCanAnswer(request) {
+  const path = new URL(request.url).pathname;
+  const scopePath = new URL(SCOPE_URL).pathname;
+  return path === scopePath || path === `${scopePath}index.html`;
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
 
@@ -96,39 +126,43 @@ self.addEventListener('fetch', (event) => {
   // Only the editor's own origin is ours to handle.
   if (url.origin !== self.location.origin) return;
 
+  // cache: 'reload' bypasses Chrome's HTTP cache. Without it the refresh is
+  // answered from the disk cache and re-stores the *old* bytes, so a deploy
+  // would never reach an installed client (GitHub Pages sends max-age=600).
+  const refresh = fetch(request, { cache: 'reload' })
+    .then((response) => {
+      if (!isCacheable(response)) return response;
+      const copy = response.clone();
+      return caches
+        .open(CACHE_NAME)
+        .then((cache) => cache.put(request, copy))
+        .then(() => response);
+    })
+    // A network failure is not an error here: the cached copy answers.
+    .catch(() => null);
+
+  // Started synchronously above and extended here, while the event is still
+  // being dispatched. waitUntil after respondWith settles throws
+  // InvalidStateError, which is why the write used to be silently dropped.
+  event.waitUntil(
+    refresh.then(
+      () => {},
+      () => {},
+    ),
+  );
+
   event.respondWith(
     caches.match(request).then((hit) => {
-      // cache: 'reload' bypasses Chrome's HTTP cache. Without it the refresh can
-      // be answered from the disk cache and re-store the *old* bytes, so a deploy
-      // would never reach an installed client (GitHub Pages sends max-age=600).
-      const refresh = fetch(request, { cache: 'reload' })
-        .then((response) => {
-          if (isCacheable(response)) {
-            const copy = response.clone();
-            // waitUntil keeps the worker alive until the write lands; without it
-            // a slow write is silently dropped when the response settles.
-            event.waitUntil(
-              caches
-                .open(CACHE_NAME)
-                .then((cache) => cache.put(request, copy))
-                // A quota error must not surface as an unhandled rejection.
-                .catch(() => {}),
-            );
-          }
-          return response;
-        })
-        .catch(() => null);
-
       if (hit) return hit;
 
       return refresh.then((response) => {
-        if (response && response.ok) return response;
-        // Nothing cached and the network is gone (or answered with an error).
-        // For a navigation, fall back to the app shell so the editor still
-        // opens; otherwise fail plainly instead of handing back an error page
-        // that would be cached and shown as the app.
-        if (request.mode === 'navigate') {
-          return caches.match('./index.html').then((shell) => shell || offlineResponse());
+        // Pass a real response through untouched, including 404 and 500: the
+        // caller asked for it and a truthful status beats a fabricated one.
+        if (response) return response;
+
+        // The network is gone. Serve the shell only where it can actually work.
+        if (request.mode === 'navigate' && shellCanAnswer(request)) {
+          return matchShell().then((shell) => shell || offlineResponse());
         }
         return offlineResponse();
       });
