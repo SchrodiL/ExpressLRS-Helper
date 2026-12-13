@@ -1,4 +1,4 @@
-# ELRS Helper 主题编辑器（浏览器）
+# ELRS Helper 主题编辑器（可安装网页）
 
 给 V2 板做背景图、字体和菜单顺序，实时预览，然后直接烧进设备。
 不需要安装任何东西，不需要 ESP-IDF。
@@ -6,7 +6,14 @@
 - 目标固件：`main/v2/`（ESP32-C3 + ST7789 240×135）
 - 主题素材存在独立的 `assets` 分区（`0x360000`，640 KB），**换主题不需要重编译固件**
 
-## 运行
+## 安装（推荐）
+
+打开 <https://schrodil.github.io/ExpressLRS-Helper/>，点右下角 **安装**，浏览器会把它装成本地应用。
+装好之后**完全离线可用**：所有代码、字体烘焙库和烧写库都在应用自己的缓存里，断网照样能导入素材和烧写。
+
+从桌面或开始菜单启动即可，不再需要起本地服务。
+
+## 本地运行（改代码时）
 
 浏览器不允许从 `file://` 加载 ES 模块，所以要起一个本地静态服务（任选其一）：
 
@@ -122,7 +129,7 @@ ESP32-C3 的 USB-Serial-JTAG 能自动进下载模式，正常情况**不需要*
 ## 测试
 
 ```powershell
-# 全部 host 检查：固件逻辑 + 编辑器单测 + 跨语言互通 + 黄金图
+# 全部 host 检查：固件逻辑 + 编辑器单测 + 跨语言互通 + 黄金图 + 离线可用性
 powershell -File tools/tests/run_all.ps1
 
 # 浏览器端到端（需要 Chrome + Python）
@@ -132,6 +139,21 @@ powershell -File tools/tests/browser-smoke.ps1
 其中**跨语言互通测试**最关键：Node 用浏览器端代码打包一个容器，再让真实的 `v2_assets.c` / `v2_theme.c` / `v2_image.c` / `v2_font.c` 解析它。两边各自的单测都过、但字节理解不一致的情况，只有这个测试能抓到。
 
 **黄金图测试**把同一份绘制脚本分别喂给真实的 `v2_display.c`（host 编译）和编辑器的 `raster.js`，逐字节比较 240×135 帧缓冲。
+
+**离线测试**（`tools/tests/pwa-offline.mjs`）走 DevTools 协议：加载页面、等服务线程激活、逐个核对缓存条目，然后**关掉服务器并清空 HTTP 缓存**再重新打开。它必须真的能从缓存启动才算通过——否则"可安装"只是个空承诺。
+
+## 发布
+
+推送到 `main` 且改动落在 `tools/simulator/**` 时，`.github/workflows/pages.yml` 会把该目录发布到 GitHub Pages。
+
+工作流有两条前置检查，任何一条失败都不会发布：
+
+1. `sw.js` 的预缓存清单里每个文件都必须存在（防止改名后出现"半个离线应用"）
+2. 页面和脚本不得引用任何远程 URL（否则断网即废）
+
+**首次发布前需要仓库所有者在 Settings → Pages 里把 Source 设为 "GitHub Actions"**，否则工作流会因 Pages 未启用而失败。
+
+改动 `tools/simulator` 下任何文件后，请把 `sw.js` 里的 `CACHE_NAME` 加一（如 `elrs-theme-v2`），否则老用户会继续用缓存的旧版本。
 
 ## 已知限制
 

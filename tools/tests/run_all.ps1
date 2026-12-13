@@ -27,4 +27,21 @@ Write-Host "`n=== golden framebuffer ==="
 powershell -File (Join-Path $root "tools\tests\golden\run_golden.ps1")
 if ($LASTEXITCODE -ne 0) { throw "golden render failed" }
 
+# The editor ships as an installable app, so "works with no network" is a
+# release requirement, not a nicety. Needs a Chromium browser; skipped without.
+Write-Host "`n=== offline installable shell ==="
+$chrome = @(
+    'C:\Program Files\Google\Chrome\Application\chrome.exe',
+    'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
+    'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+    'C:\Program Files\Microsoft\Edge\Application\msedge.exe'
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($chrome) {
+    node (Join-Path $root "tools\tests\pwa-offline.mjs") $chrome (Join-Path $root "tools\simulator") 8797
+    if ($LASTEXITCODE -ne 0) { throw "the installable shell does not work offline" }
+} else {
+    Write-Host "pwa: skipped (no Chrome or Edge)"
+}
+
 Write-Host "`nAll host checks passed."

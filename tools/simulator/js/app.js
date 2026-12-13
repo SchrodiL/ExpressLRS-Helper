@@ -892,3 +892,49 @@ if (!params.has('selftest') && !params.has('seed')) {
     refreshAll();
   });
 }
+
+/* ------------------------------------------------------------ offline shell */
+/*
+ * The editor is meant to be installed and then used with no network, so the
+ * service worker caches every module and both vendored libraries on first run.
+ * Registration is skipped for the self test and seed probes: those run in a
+ * throwaway profile and must not leave a cache behind.
+ */
+if ('serviceWorker' in navigator && !params.has('selftest') && !params.has('seed')) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js').catch((error) => {
+      console.warn('offline cache unavailable', error);
+    });
+  });
+}
+
+/*
+ * Install prompt. Chrome fires beforeinstallprompt only when the app is
+ * installable and not already installed, so the button stays hidden in the
+ * browser-tab case and in a standalone window.
+ */
+let installEvent = null;
+const installBtn = byId('installBtn');
+
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  installEvent = event;
+  if (installBtn) installBtn.hidden = false;
+});
+
+if (installBtn) {
+  installBtn.addEventListener('click', async () => {
+    if (!installEvent) return;
+    installEvent.prompt();
+    const choice = await installEvent.userChoice;
+    installEvent = null;
+    installBtn.hidden = true;
+    if (choice.outcome === 'accepted') showToast(t('installed'));
+  });
+}
+
+window.addEventListener('appinstalled', () => {
+  installEvent = null;
+  if (installBtn) installBtn.hidden = true;
+  showToast(t('installed'));
+});

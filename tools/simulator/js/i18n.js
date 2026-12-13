@@ -54,6 +54,8 @@ const DICTIONARIES = {
     rowOrderOnlyQuick: 'Select a quick page to reorder its rows.',
     flash: 'Flash',
     language: 'Language',
+    install: 'Install',
+    installed: 'Installed. The editor now works offline.',
     notImplemented: 'Not implemented yet',
     overBudget: 'Over capacity: shrink or remove backgrounds before flashing.',
 
@@ -141,6 +143,8 @@ const DICTIONARIES = {
     kindAnim: '动画',
     kindFont: '字体',
     flashHint: '点击“烧写”后选择串口，需要 Chrome 或 Edge。',
+    install: '安装',
+    installed: '已安装，此后可离线使用。',
     flashDone: '素材已写入，设备正在重启。',
     flashFailed: '烧写失败',
     imported: '已导入 {name}',

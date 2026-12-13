@@ -5,13 +5,15 @@
 // already running firmware with this partition table therefore needs no
 // recompile, only this write and a reset.
 //
-// esptool-js is loaded from a CDN as a single ES module (its dependencies are
-// inlined), so there is no build step and no bundled copy to keep in sync.
+// esptool-js is vendored (Apache-2.0, see vendor/LICENSE-esptool-js.txt) rather
+// than fetched from a CDN: the editor is installable and must keep flashing
+// with no network at all. The bundle is a single ES module with its
+// dependencies inlined, so the static import below needs no build step.
+
+import { ESPLoader, Transport } from '../vendor/esptool-js-0.7.1.js';
 
 export const ASSETS_ADDRESS = 0x360000;
 export const ASSETS_CAPACITY = 0xa0000;
-// Pinned: unpkg's "latest" can change under us and break flashing.
-export const ESPTOOL_URL = 'https://unpkg.com/esptool-js@0.7.1/bundle.js';
 
 /** Throw a readable error when the payload cannot fit the partition. */
 export function assertFits(bytes) {
@@ -47,12 +49,10 @@ export async function flashAssets(bytes, { onProgress, onLog } = {}) {
     const fileArray = buildFlashRequest(bytes);
 
     if (!('serial' in navigator)) {
-        throw new Error('WebSerial is unavailable; use Chrome or Edge over http://localhost');
+        throw new Error('WebSerial is unavailable; use Chrome or Edge, and serve the page over https or localhost');
     }
 
     const log = (line) => { if (onLog) onLog(String(line)); };
-    const mod = await import(ESPTOOL_URL);
-    const { ESPLoader, Transport } = mod;
 
     const port = await navigator.serial.requestPort();
     const transport = new Transport(port, true);

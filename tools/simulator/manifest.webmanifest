@@ -1,0 +1,33 @@
+{
+  "name": "ELRS Helper Theme Editor",
+  "short_name": "ELRS Theme",
+  "description": "Backgrounds, scene assignments and page order for the ELRS Helper V2, with direct flashing over WebSerial.",
+  "id": "/ExpressLRS-Helper/",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#0b0d12",
+  "theme_color": "#0d0d11",
+  "categories": ["utilities", "developer"],
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
