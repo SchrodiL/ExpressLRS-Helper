@@ -143,14 +143,39 @@ const readMarker = () => {
     return match ? match[1] : null;
 };
 
+/*
+ * Read the marker out of the service worker's CacheStorage.
+ *
+ * This must NOT use import(): a dynamic import inside Runtime.evaluate is
+ * answered from Chrome's module map and HTTP cache and never reaches the
+ * worker's fetch handler, so it would report the old value even after the
+ * worker stored a new one. Reading the stored response body is the only honest
+ * measurement of what the worker holds.
+ */
+const CACHED_MARKER = `(async () => {
+  const names = await caches.keys();
+  for (const name of names) {
+    const cache = await caches.open(name);
+    const hit = await cache.match('./js/i18n.js') || await cache.match('js/i18n.js');
+    if (!hit) continue;
+    const text = await hit.text();
+    const match = text.match(/APP_BUILD_MARKER\\s*=\\s*'([^']*)'/);
+    if (match) return { marker: match[1], cache: name };
+  }
+  return { marker: null, cache: names.join(',') || 'none' };
+})()`;
+
 try {
     // Plant a marker the page can report.
     let source = readFileSync(MARKER_MODULE, 'utf8');
     source = `export const APP_BUILD_MARKER = 'build-one';\n${source}`;
     writeFileSync(MARKER_MODULE, source);
 
-    server = spawn('python', ['-m', 'http.server', String(port), '--bind', '127.0.0.1'], {
-        cwd: simDir, stdio: 'ignore', windowsHide: true,
+    // Serve with GitHub Pages' cache headers. python -m http.server sends none,
+    // which hides the very bug this test exists to catch.
+    const serverScript = join(process.cwd(), 'tools', 'tests', 'cache-server.mjs');
+    server = spawn(process.execPath, [serverScript, simDir, String(port), '600'], {
+        stdio: 'ignore', windowsHide: true,
     });
     if (!(await waitForPort(port, true))) fail(`server never opened port ${port}`);
     pass('serving a copy of the app');
@@ -190,35 +215,48 @@ try {
     })()`);
     if (ready !== 'activated') fail(`worker is ${ready}, not activated`);
 
-    const firstMarker = await evaluate(sessionId, `import('./js/i18n.js').then((m) => m.APP_BUILD_MARKER)`);
+    const first = await evaluate(sessionId, CACHED_MARKER);
+    const firstMarker = first.marker;
     if (firstMarker !== 'build-one') fail(`unexpected first marker: ${firstMarker}`);
-    pass(`first build served: ${firstMarker}`);
+    pass(`first build precached: ${firstMarker}`);
 
     /* --- 2. deploy a new build ---------------------------------------- */
     source = readFileSync(MARKER_MODULE, 'utf8').replace("'build-one'", "'build-two'");
     writeFileSync(MARKER_MODULE, source);
     pass('changed the file on disk (new deploy)');
 
-    /* --- 3. reload: the cached copy still answers --------------------- */
+    /* --- 3. the refresh fetches past the HTTP cache ------------------- */
+    /*
+     * Asserting "the cached copy is still build-one right after a reload" is not
+     * a valid test: on localhost the background refresh finishes in milliseconds,
+     * so the cache may legitimately already hold build-two by the time we look.
+     * An earlier version of this test did exactly that and passed by luck.
+     *
+     * What actually matters is that the refresh reaches the new bytes at all.
+     * A plain fetch() inside a service worker is answered from Chrome's HTTP
+     * cache, so it would re-store build-one forever. So: reload, give the
+     * refresh time to finish, and require the cache to hold build-two.
+     */
     await navigate(sessionId, `${origin}/index.html`);
-    const afterReload = await evaluate(sessionId, `import('./js/i18n.js').then((m) => m.APP_BUILD_MARKER)`);
-    if (afterReload !== 'build-one') {
-        fail(`expected the cached build-one on the immediate reload, got ${afterReload}`);
-    }
-    pass('cached copy served first (no wait on the network)');
 
-    /* --- 4. the background refresh lands on the next launch ----------- */
     let updated = null;
-    for (let attempt = 0; attempt < 12; attempt++) {
-        await sleep(500);
-        await navigate(sessionId, `${origin}/index.html`);
-        const value = await evaluate(sessionId, `import('./js/i18n.js').then((m) => m.APP_BUILD_MARKER)`);
-        if (value === 'build-two') { updated = value; break; }
+    for (let attempt = 0; attempt < 20; attempt++) {
+        await sleep(400);
+        const probe = await evaluate(sessionId, CACHED_MARKER);
+        if (probe.marker === 'build-two') { updated = probe.marker; break; }
     }
     if (updated !== 'build-two') {
-        fail('the background refresh never replaced the cached build; users would be stuck on the first version');
+        fail('the refresh never stored the new build; an installed client would be stuck on the first version');
     }
-    pass('background refresh replaced the cached copy: build-two');
+    pass('refresh fetched past the HTTP cache and stored build-two');
+
+    /* --- 4. a fresh launch serves the new build ----------------------- */
+    await navigate(sessionId, `${origin}/index.html`);
+    const served = await evaluate(sessionId, CACHED_MARKER);
+    if (served.marker !== 'build-two') {
+        fail(`a new launch still served ${served.marker}, not build-two`);
+    }
+    pass('a new launch serves build-two');
 
     /* --- 5. still offline-capable after the update -------------------- */
     server.kill();

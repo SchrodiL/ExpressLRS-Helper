@@ -82,10 +82,11 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      // cache: 'reload' bypasses Chrome's HTTP cache. Without it the refresh can
-      // be answered from the disk cache and re-store the *old* file, so a deploy
-      // would never reach an installed client.
-      fetch(request, { cache: 'reload' })
+      // Navigation stays network-first so a new index.html is picked up at once,
+      // but it must NOT pass cache: 'reload'. Chrome revalidates a navigation on
+      // its own, and forcing a reload would make every launch wait on the
+      // network, which defeats the offline-first behaviour below.
+      fetch(request)
         .then((response) => {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));

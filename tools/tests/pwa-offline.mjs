@@ -177,8 +177,10 @@ const PROBE = `({
 
 try {
     // A private profile, so a leftover registration cannot make this pass.
-    server = spawn('python', ['-m', 'http.server', String(port), '--bind', '127.0.0.1'], {
-        cwd: simDir,
+    // GitHub Pages sends Cache-Control: max-age=600; python -m http.server sends
+    // none. Serving the same headers here keeps the offline result honest.
+    const serverScript = join(process.cwd(), 'tools', 'tests', 'cache-server.mjs');
+    server = spawn(process.execPath, [serverScript, simDir, String(port), '600'], {
         stdio: 'ignore',
         windowsHide: true,
     });
