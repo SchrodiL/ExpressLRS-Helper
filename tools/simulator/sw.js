@@ -8,12 +8,16 @@
  * Strategy:
  *   - precache the whole shell on install, so the first run after install is
  *     already offline-capable;
- *   - serve cache-first for shell assets (they are versioned by CACHE_NAME);
- *   - network-first only for navigation, falling back to the cached index so a
+ *   - stale-while-revalidate for shell assets: serve the cached copy
+ *     immediately, fetch a fresh one in the background and store it. The user
+ *     never waits on the network, and a new deploy lands on the next launch
+ *     without anyone having to remember to bump a version by hand;
+ *   - network-first for navigation, falling back to the cached index so a
  *     launch with no network still opens the editor.
  *
- * Bump CACHE_NAME whenever a shell file changes. The old cache is dropped on
- * activate, so users get the new build on their next launch.
+ * Bump CACHE_NAME when the precache *list* changes (files added or removed).
+ * Changed file contents need no bump, because stale-while-revalidate replaces
+ * them on the following launch.
  */
 
 const CACHE_NAME = 'elrs-theme-v1';
@@ -78,7 +82,10 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      // cache: 'reload' bypasses Chrome's HTTP cache. Without it the refresh can
+      // be answered from the disk cache and re-store the *old* file, so a deploy
+      // would never reach an installed client.
+      fetch(request, { cache: 'reload' })
         .then((response) => {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
@@ -91,12 +98,24 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith(
     caches.match(request).then((hit) => {
+      // Refresh in the background whether or not there was a hit: the cached
+      // copy answers this request, and the next launch gets the new build.
+      const refresh = fetch(request, { cache: 'reload' })
+        .then((response) => {
+          if (response && response.status === 200 && response.type === 'basic') {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() => null);
+
       if (hit) return hit;
-      return fetch(request).then((response) => {
-        if (!response || response.status !== 200 || response.type !== 'basic') return response;
-        const copy = response.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-        return response;
+      return refresh.then((response) => {
+        if (response) return response;
+        // Nothing cached and the network is gone: a clear failure beats a
+        // confusing half-rendered page.
+        return new Response('offline and not cached', { status: 504, statusText: 'Offline' });
       });
     }),
   );

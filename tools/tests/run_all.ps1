@@ -45,6 +45,23 @@ $chrome = @(
 if ($chrome) {
     node (Join-Path $root "tools\tests\pwa-offline.mjs") $chrome (Join-Path $root "tools\simulator") 8797
     if ($LASTEXITCODE -ne 0) { throw "the installable shell does not work offline" }
+
+    # GitHub Pages serves a project site from /<repo>/, so relative paths and the
+    # service worker scope have to be exercised from a subdirectory as well. A
+    # root-only test would pass while the real deployment is broken.
+    Write-Host "`n=== offline installable shell (GitHub Pages subpath) ==="
+    $stage = Join-Path $env:TEMP 'elrs-pages-sim'
+    Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force (Join-Path $stage 'ExpressLRS-Helper') | Out-Null
+    Copy-Item -Recurse (Join-Path $root "tools\simulator\*") (Join-Path $stage 'ExpressLRS-Helper')
+    node (Join-Path $root "tools\tests\pwa-offline.mjs") $chrome $stage 8803 "/ExpressLRS-Helper/"
+    if ($LASTEXITCODE -ne 0) { throw "the shell is broken when served from a GitHub Pages subpath" }
+
+    # Serving a stale build forever is as bad as not working offline: prove a
+    # deploy actually reaches an installed client.
+    Write-Host "`n=== offline shell update ==="
+    node (Join-Path $root "tools\tests\pwa-update.mjs") $chrome (Join-Path $root "tools\simulator") 8805
+    if ($LASTEXITCODE -ne 0) { throw "an installed client would never receive a new build" }
 } else {
     Write-Host "pwa: skipped (no Chrome or Edge)"
 }

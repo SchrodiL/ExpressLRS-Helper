@@ -23,14 +23,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 
-const [chromePath, simDir, portArg] = process.argv.slice(2);
+const [chromePath, simDir, portArg, basePathArg] = process.argv.slice(2);
 if (!chromePath || !simDir) {
-    console.error('usage: node pwa-offline.mjs <chrome> <simulator dir> [port]');
+    console.error('usage: node pwa-offline.mjs <chrome> <simulator dir> [port] [base path]');
     process.exit(2);
 }
 
 const port = Number(portArg || 8797);
 const origin = `http://127.0.0.1:${port}`;
+// GitHub Pages serves a project site from /<repo>/, not from the origin root, so
+// every URL below is built from this prefix. Testing only the root would miss
+// broken relative paths and a service worker scoped to the wrong directory.
+const basePath = (basePathArg || '/').replace(/\/*$/, '/');
+const appUrl = `${origin}${basePath}`;
 const profile = mkdtempSync(join(tmpdir(), 'elrs-pwa-'));
 
 const fail = (message) => {
@@ -178,7 +183,7 @@ try {
         windowsHide: true,
     });
     if (!(await waitForPort(port, true))) fail(`the test server never opened port ${port}`);
-    pass(`serving ${simDir} on ${origin}`);
+    pass(`serving ${simDir} at ${appUrl}`);
 
     chrome = spawn(chromePath, [
         '--headless=new',
@@ -224,7 +229,7 @@ try {
     });
 
     /* --- 1. first visit: register and precache ------------------------- */
-    await navigate(sessionId, `${origin}/index.html`);
+    await navigate(sessionId, `${appUrl}index.html`);
     const online = await evaluate(sessionId, PROBE);
     if (!online.ready || online.cards === 0) {
         fail(`the editor did not render online (ready=${online.ready}, cards=${online.cards})`);
@@ -336,7 +341,7 @@ try {
     pass('http cache cleared; only the service worker copy remains');
 
     /* --- 5. reload with the origin unreachable -------------------------- */
-    await navigate(sessionId, `${origin}/index.html`);
+    await navigate(sessionId, `${appUrl}index.html`);
     const offline = await evaluate(sessionId, PROBE);
     if (!offline.ready) fail('the editor module did not boot offline');
     if (offline.cards === 0) fail('the editor rendered no page thumbnails offline');
@@ -347,7 +352,7 @@ try {
     // An installed app opens start_url ("."), i.e. the directory URL, not
     // /index.html. That is a different navigation and a different cache lookup,
     // so it has to be tested on its own.
-    const startUrl = await evaluate(sessionId, `new URL('${origin}/').href`);
+    const startUrl = await evaluate(sessionId, `new URL('${appUrl}').href`);
     await navigate(sessionId, startUrl);
     const fromRoot = await evaluate(sessionId, PROBE);
     if (!fromRoot.ready) fail('the editor did not boot offline from the installed start_url (directory URL)');
