@@ -20,7 +20,8 @@
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 
 const [chromePath, simDir, portArg, basePathArg] = process.argv.slice(2);
@@ -179,7 +180,7 @@ try {
     // A private profile, so a leftover registration cannot make this pass.
     // GitHub Pages sends Cache-Control: max-age=600; python -m http.server sends
     // none. Serving the same headers here keeps the offline result honest.
-    const serverScript = join(process.cwd(), 'tools', 'tests', 'cache-server.mjs');
+    const serverScript = join(dirname(fileURLToPath(import.meta.url)), 'cache-server.mjs');
     server = spawn(process.execPath, [serverScript, simDir, String(port), '600'], {
         stdio: 'ignore',
         windowsHide: true,

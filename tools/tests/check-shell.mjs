@@ -1,13 +1,21 @@
 /*
  * Static checks for the installable shell.
  *
- * These run in CI before deploy and in run_all.ps1 locally, because both
- * failure modes are silent otherwise:
+ * These run in CI before deploy and in run_all.ps1 locally, because every
+ * failure mode here is silent: the app still works online, and only a user with
+ * no network finds out.
  *
- *   1. a file listed in the service worker's precache list no longer exists,
- *      which produces an app that installs but has holes offline;
- *   2. a shell file loads something from a remote origin, which makes the
- *      "works offline" promise false the moment the network is gone.
+ *   1. every file in the service worker's precache list exists;
+ *   2. every shipped file that the app can load is in that list -- a module or
+ *      stylesheet that nothing caches works online and breaks offline;
+ *   3. nothing loads from a remote origin, in any of the ways a browser can:
+ *      src/href, ES imports, fetch(), XHR, CSS url() and @import, srcset, and a
+ *      URL built into a variable and then fetched;
+ *   4. the manifest is installable and its icons exist.
+ *
+ * An earlier version of this file only walked .js files outside vendor/ and
+ * only matched src=/href=, so it passed while a dropped stylesheet, a dropped
+ * icon, an uncached vendor module and five kinds of remote load all shipped.
  *
  * Usage: node check-shell.mjs <simulator dir>
  */
@@ -16,116 +24,194 @@ import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
 const dir = process.argv[2] || '.';
-
 const problems = [];
+const note = (message) => console.log(`check-shell: ${message}`);
+const fail = (message) => problems.push(message);
 
-/* ------------------------------------------------ 1. precache completeness */
+/* ------------------------------------------------------------ file walking */
 
-const swPath = join(dir, 'sw.js');
-if (!existsSync(swPath)) {
-    problems.push('sw.js is missing');
-} else {
-    const source = readFileSync(swPath, 'utf8');
-    const start = source.indexOf('const SHELL = [');
-    const end = source.indexOf('];', start);
-    if (start < 0 || end < 0) {
-        problems.push('sw.js has no SHELL array to check');
-    } else {
-        const block = source.slice(start, end);
-        const listed = [...block.matchAll(/'\.\/([^']*)'/g)].map((match) => match[1]);
-        if (listed.length === 0) {
-            problems.push('the SHELL array is empty, so nothing would be cached');
-        }
-        const missing = listed.filter((entry) => entry !== '' && !existsSync(join(dir, entry)));
-        if (missing.length) {
-            problems.push(`precached but missing on disk: ${missing.join(', ')}`);
-        }
-        // The reverse direction matters too: a new module that nothing caches
-        // would work online and fail offline.
-        const cached = new Set(listed.map((entry) => entry.replace(/\\/g, '/')));
-        const uncached = [];
-        const walk = (folder) => {
-            for (const name of readdirSync(folder)) {
-                const full = join(folder, name);
-                const rel = relative(dir, full).split(sep).join('/');
-                if (statSync(full).isDirectory()) {
-                    if (name === 'test' || name === 'node_modules' || name === 'icons') continue;
-                    walk(full);
-                    continue;
-                }
-                if (!name.endsWith('.js')) continue;
-                if (rel === 'sw.js') continue;
-                if (rel.startsWith('vendor/')) continue;
-                if (!cached.has(rel)) uncached.push(rel);
-            }
-        };
-        walk(dir);
-        if (uncached.length) {
-            problems.push(`scripts missing from the precache list: ${uncached.join(', ')}`);
-        }
-        console.log(`check-shell: precache list has ${listed.length} entries, all present`);
-    }
-}
+const SKIP_DIRS = new Set(['node_modules', 'test', '.git']);
 
-/* ------------------------------------------------- 2. no remote dependencies */
-
-const scanExtensions = ['.html', '.js', '.webmanifest', '.css'];
-const remotePattern = /(?:src|href)\s*=\s*["']https?:\/\/|from\s+["']https?:\/\/|import\s*\(\s*["']https?:\/\//;
-
-const offenders = [];
-const scan = (folder) => {
+/** Every shipped file, relative to dir, posix separators. */
+function walk(folder, out = []) {
     for (const name of readdirSync(folder)) {
         const full = join(folder, name);
         const rel = relative(dir, full).split(sep).join('/');
         if (statSync(full).isDirectory()) {
-            // vendor/ is the vendored copies themselves; test/ never ships.
-            if (name === 'vendor' || name === 'test' || name === 'node_modules') continue;
-            scan(full);
+            if (SKIP_DIRS.has(name)) continue;
+            walk(full, out);
             continue;
         }
-        if (!scanExtensions.some((ext) => name.endsWith(ext))) continue;
-        if (rel === 'sw.js') continue;
-        const text = readFileSync(full, 'utf8');
-        const lines = text.split(/\r?\n/);
-        lines.forEach((line, index) => {
-            // A comment mentioning a URL is fine; a load is not.
-            if (!remotePattern.test(line)) return;
-            if (/^\s*(\/\/|\*|\/\*)/.test(line)) return;
-            offenders.push(`${rel}:${index + 1}: ${line.trim()}`);
-        });
+        out.push(rel);
     }
-};
-scan(dir);
-if (offenders.length) {
-    problems.push(`remote loads break offline use:\n    ${offenders.join('\n    ')}`);
-} else {
-    console.log('check-shell: no remote shell dependencies');
+    return out;
 }
 
-/* ------------------------------------------------------------ 3. manifest */
+const allFiles = walk(dir);
+
+/* ------------------------------------------------ 1. precache list is real */
+
+const swPath = join(dir, 'sw.js');
+let listed = [];
+let swSource = '';
+
+if (!existsSync(swPath)) {
+    fail('sw.js is missing');
+} else {
+    swSource = readFileSync(swPath, 'utf8');
+    const start = swSource.indexOf('const SHELL = [');
+    const end = swSource.indexOf('];', start);
+    if (start < 0 || end < 0) {
+        fail('sw.js has no SHELL array to check');
+    } else {
+        const block = swSource.slice(start, end);
+        listed = [...block.matchAll(/'([^']+)'/g)]
+            .map((match) => match[1])
+            .filter((entry) => entry !== '');
+        if (listed.length === 0) fail('the SHELL array is empty, so nothing would be cached');
+
+        const missing = listed.filter((entry) => {
+            const clean = entry.replace(/^\.\//, '');
+            if (clean === '') return !existsSync(dir); // './' means the folder itself
+            return !existsSync(join(dir, clean));
+        });
+        if (missing.length) fail(`precached but missing on disk: ${missing.join(', ')}`);
+        note(`precache list has ${listed.length} entries, all present`);
+    }
+}
+
+/* --------------------------- 2. everything loadable is actually precached */
+
+// Test-only and tooling files that the app never loads at runtime.
+const NOT_SHIPPED = new Set(['package.json', 'README.md']);
+
+const cachedSet = new Set(
+    listed.map((entry) => entry.replace(/^\.\//, '')).filter((entry) => entry !== ''),
+);
+// './' covers the folder itself, i.e. index.html served for the directory URL.
+if (listed.includes('./')) cachedSet.add('index.html');
+
+const loadable = allFiles.filter((file) => {
+    if (NOT_SHIPPED.has(file)) return false;
+    if (file === 'sw.js') return false; // the worker is fetched by the browser, not precached
+    return /\.(js|mjs|css|html|webmanifest|png|svg|woff2?|ttf|otf)$/i.test(file);
+});
+
+const uncached = loadable.filter((file) => !cachedSet.has(file));
+if (uncached.length) {
+    fail(
+        `shipped but not precached, so they would be missing offline: ${uncached.join(', ')}`,
+    );
+} else {
+    note(`all ${loadable.length} shipped assets are precached`);
+}
+
+/* ------------------------------------------------ 3. no remote dependencies */
+
+// Ways a browser can pull something from another origin. Applied line by line so
+// comments can be excluded without losing the rest of the file.
+const REMOTE_PATTERNS = [
+    /\b(?:src|href|srcset|poster|data)\s*=\s*["'][^"']*https?:\/\//i,
+    /\bimport\s+[^;]*?from\s*["']https?:\/\//i,
+    /\bimport\s*\(\s*["'`]https?:\/\//i,
+    /\bimportScripts\s*\(\s*["'`]https?:\/\//i,
+    /\bfetch\s*\(\s*["'`]https?:\/\//i,
+    /\bnew\s+XMLHttpRequest\b[\s\S]{0,200}?\.open\s*\([^)]*https?:\/\//i,
+    /url\(\s*["']?https?:\/\//i,
+    /@import\s+(?:url\()?\s*["']?https?:\/\//i,
+    /^\s*["']https?:\/\/[^"']*["']\s*,?\s*$/m, // a bare URL in a list, e.g. SHELL
+];
+
+const isComment = (line) => /^\s*(\/\/|\*|\/\*)/.test(line);
+
+const remoteLoads = [];
+for (const file of allFiles) {
+    if (!/\.(js|mjs|css|html|webmanifest)$/i.test(file)) continue;
+    // Vendored third-party code is checked separately below: it legitimately
+    // contains URLs in comments and in license strings.
+    const isVendor = file.startsWith('vendor/');
+    const text = readFileSync(join(dir, file), 'utf8');
+    text.split(/\r?\n/).forEach((line, index) => {
+        if (isComment(line)) return;
+        const hit = REMOTE_PATTERNS.some((pattern) => pattern.test(line));
+        if (!hit) return;
+        if (isVendor && /^\s*(?:\/\/|\*)/.test(line)) return;
+        remoteLoads.push(`${file}:${index + 1}: ${line.trim().slice(0, 120)}`);
+    });
+}
+
+// A URL assembled from a variable still means a remote load. This is the one
+// case a per-line scan cannot see, so look for the shape explicitly.
+for (const file of allFiles) {
+    if (!/\.(js|mjs)$/i.test(file) || file.startsWith('vendor/')) continue;
+    const text = readFileSync(join(dir, file), 'utf8');
+    const declared = [...text.matchAll(/(?:const|let|var)\s+(\w+)\s*=\s*["'`]https?:\/\//g)].map((m) => m[1]);
+    for (const name of declared) {
+        const used = new RegExp(`(?:fetch|importScripts|import)\\s*\\(\\s*${name}\\b`);
+        if (used.test(text)) {
+            remoteLoads.push(`${file}: builds a remote URL in "${name}" and loads it`);
+        }
+    }
+}
+
+if (remoteLoads.length) {
+    fail(`remote loads break offline use:\n    ${remoteLoads.join('\n    ')}`);
+} else {
+    note('no remote shell dependencies');
+}
+
+/* ------------------------------------------------------------ 4. manifest */
 
 const manifestPath = join(dir, 'manifest.webmanifest');
 if (!existsSync(manifestPath)) {
-    problems.push('manifest.webmanifest is missing');
+    fail('manifest.webmanifest is missing');
 } else {
-    let manifest;
+    let manifest = null;
     try {
         manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
     } catch (error) {
-        problems.push(`manifest is not valid JSON: ${error.message}`);
+        fail(`manifest is not valid JSON: ${error.message}`);
     }
     if (manifest) {
+        if (!manifest.name) fail('manifest has no name');
         if (manifest.display !== 'standalone') {
-            problems.push(`manifest display is "${manifest.display}", so the app is not installable`);
+            fail(`manifest display is "${manifest.display}", so the app is not installable`);
         }
-        const sizes = (manifest.icons || []).map((icon) => icon.sizes);
-        if (!sizes.includes('192x192')) problems.push('manifest has no 192x192 icon');
-        if (!sizes.includes('512x512')) problems.push('manifest has no 512x512 icon');
-        for (const icon of manifest.icons || []) {
-            if (!existsSync(join(dir, icon.src))) problems.push(`manifest icon missing: ${icon.src}`);
+        if (manifest.start_url === undefined) fail('manifest has no start_url');
+
+        // start_url must stay inside scope, or an installed launch escapes the
+        // worker's control and loses the offline shell. Both are usually './',
+        // which strips to '' and means "the folder this manifest sits in".
+        if (manifest.start_url !== undefined && manifest.scope !== undefined) {
+            const strip = (value) => String(value).replace(/^\.\//, '');
+            const start = strip(manifest.start_url);
+            const scope = strip(manifest.scope);
+            const escapes = scope === ''
+                // scope is the app root: any absolute path leaves it
+                ? start.startsWith('/')
+                : !start.startsWith(scope);
+            if (escapes) {
+                fail(`start_url "${manifest.start_url}" is outside scope "${manifest.scope}"`);
+            }
         }
-        if (manifest.start_url === undefined) problems.push('manifest has no start_url');
-        console.log(`check-shell: manifest ok ("${manifest.name}", ${(manifest.icons || []).length} icons)`);
+
+        const icons = manifest.icons || [];
+        const sizes = icons.map((icon) => icon.sizes);
+        if (!sizes.includes('192x192')) fail('manifest has no 192x192 icon');
+        if (!sizes.includes('512x512')) fail('manifest has no 512x512 icon');
+        if (icons.length === 0) fail('manifest declares no icons');
+        for (const icon of icons) {
+            if (!icon.src) {
+                fail('manifest has an icon with no src');
+                continue;
+            }
+            if (/^https?:\/\//i.test(icon.src)) {
+                fail(`manifest icon is remote, so it would not load offline: ${icon.src}`);
+                continue;
+            }
+            if (!existsSync(join(dir, icon.src))) fail(`manifest icon missing: ${icon.src}`);
+        }
+        note(`manifest ok ("${manifest.name}", ${icons.length} icons)`);
     }
 }
 
@@ -135,4 +221,4 @@ if (problems.length) {
     for (const problem of problems) console.error(`check-shell: FAIL ${problem}`);
     process.exit(1);
 }
-console.log('check-shell: PASS');
+note('PASS');

@@ -142,6 +142,17 @@ powershell -File tools/tests/browser-smoke.ps1
 
 **离线测试**（`tools/tests/pwa-offline.mjs`）走 DevTools 协议：加载页面、等服务线程激活、逐个核对缓存条目，然后**关掉服务器并清空 HTTP 缓存**再重新打开。它必须真的能从缓存启动才算通过——否则"可安装"只是个空承诺。
 
+配套的三个测试各自守住一种"通过了但其实坏了"的情形：
+
+| 测试 | 守住什么 |
+|---|---|
+| `pwa-update.mjs` | 部署后已安装的客户端真能拿到新版本（读 CacheStorage 里的实际字节，不是读浏览器缓存） |
+| `pwa-poison.mjs` | 服务器临时 5xx 不会覆盖掉好的离线副本 |
+| `pwa-cache-isolation.mjs` | 清理缓存时不误删同源下其它应用的数据 |
+| `html-freshness-control.mjs` | 部署能到达 `index.html` 本身，不只是 JS 模块；带"无服务工作线程"的对照 |
+
+`check-shell.mjs` 是静态检查，`check-shell.mutations.mjs` 证明它确实会拒绝坏情况（20 个变异样本，缺文件、漏预缓存、七种远程加载、清单非法）。
+
 ## 发布
 
 推送到 `main` 且改动落在 `tools/simulator/**` 时，`.github/workflows/pages.yml` 会把该目录发布到 GitHub Pages。
@@ -151,9 +162,9 @@ powershell -File tools/tests/browser-smoke.ps1
 1. `sw.js` 的预缓存清单里每个文件都必须存在（防止改名后出现"半个离线应用"）
 2. 页面和脚本不得引用任何远程 URL（否则断网即废）
 
-**首次发布前需要仓库所有者在 Settings → Pages 里把 Source 设为 "GitHub Actions"**，否则工作流会因 Pages 未启用而失败。
+**首次发布前需要仓库所有者在 Settings → Pages 里把 Source 设为 "GitHub Actions"**，否则工作流会因 Pages 未启用而失败（`configure-pages` 默认不会自动开启，而自动开启需要一个有 Pages 写权限的 PAT，不能用 `GITHUB_TOKEN`）。
 
-改动 `tools/simulator` 下任何文件后，请把 `sw.js` 里的 `CACHE_NAME` 加一（如 `elrs-theme-v2`），否则老用户会继续用缓存的旧版本。
+改动 `tools/simulator` 下的**文件内容**不需要动 `CACHE_NAME`——服务工作线程用 stale-while-revalidate，下次启动会自动换成新内容。只有**增删了被预缓存的文件**（改了 `sw.js` 里的 `SHELL` 列表）才需要把 `CACHE_NAME` 加一，因为旧缓存里会残留已删除的条目。
 
 ## 已知限制
 

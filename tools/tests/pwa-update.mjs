@@ -17,7 +17,8 @@
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 
 const [chromePath, simDirArg, portArg] = process.argv.slice(2);
@@ -137,11 +138,7 @@ async function navigate(sessionId, url) {
 /* The marker is read from a shipped module so this measures what the worker
  * actually serves, not a value invented by the test page. */
 const MARKER_MODULE = join(simDir, 'js', 'i18n.js');
-const readMarker = () => {
-    const source = readFileSync(MARKER_MODULE, 'utf8');
-    const match = source.match(/APP_BUILD_MARKER\s*=\s*'([^']*)'/);
-    return match ? match[1] : null;
-};
+
 
 /*
  * Read the marker out of the service worker's CacheStorage.
@@ -173,7 +170,7 @@ try {
 
     // Serve with GitHub Pages' cache headers. python -m http.server sends none,
     // which hides the very bug this test exists to catch.
-    const serverScript = join(process.cwd(), 'tools', 'tests', 'cache-server.mjs');
+    const serverScript = join(dirname(fileURLToPath(import.meta.url)), 'cache-server.mjs');
     server = spawn(process.execPath, [serverScript, simDir, String(port), '600'], {
         stdio: 'ignore', windowsHide: true,
     });

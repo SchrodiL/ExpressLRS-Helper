@@ -33,6 +33,11 @@ Write-Host "`n=== installable shell static checks ==="
 node (Join-Path $root "tools\tests\check-shell.mjs") (Join-Path $root "tools\simulator")
 if ($LASTEXITCODE -ne 0) { throw "the installable shell is broken (precache, remote URL or manifest)" }
 
+# A static check is worth only what it rejects: prove every mutation is caught.
+Write-Host "`n=== installable shell mutation tests ==="
+node (Join-Path $root "tools\tests\check-shell.mutations.mjs")
+if ($LASTEXITCODE -ne 0) { throw "check-shell.mjs does not catch a known-bad shell" }
+
 # Needs a Chromium browser; skipped without one.
 Write-Host "`n=== offline installable shell ==="
 $chrome = @(
@@ -62,6 +67,21 @@ if ($chrome) {
     Write-Host "`n=== offline shell update ==="
     node (Join-Path $root "tools\tests\pwa-update.mjs") $chrome (Join-Path $root "tools\simulator") 8805
     if ($LASTEXITCODE -ne 0) { throw "an installed client would never receive a new build" }
+
+    # A transient 5xx must not overwrite the good offline copy.
+    Write-Host "`n=== offline shell cache poisoning ==="
+    node (Join-Path $root "tools\tests\pwa-poison.mjs") $chrome (Join-Path $root "tools\simulator") 8841
+    if ($LASTEXITCODE -ne 0) { throw "a server error can poison the offline copy" }
+
+    # CacheStorage is per-origin; cleanup must not delete a sibling app's data.
+    Write-Host "`n=== offline shell cache isolation ==="
+    node (Join-Path $root "tools\tests\pwa-cache-isolation.mjs") $chrome (Join-Path $root "tools\simulator") 8851
+    if ($LASTEXITCODE -ne 0) { throw "cache cleanup damages other apps on the same origin" }
+
+    # A deploy has to reach index.html, not just the modules.
+    Write-Host "`n=== offline shell html freshness ==="
+    node (Join-Path $root "tools\tests\html-freshness-control.mjs") $chrome (Join-Path $root "tools\simulator") 8881
+    if ($LASTEXITCODE -ne 0) { throw "a deploy does not reach index.html" }
 } else {
     Write-Host "pwa: skipped (no Chrome or Edge)"
 }
