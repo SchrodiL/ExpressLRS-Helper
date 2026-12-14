@@ -77,11 +77,6 @@ static void dns_task(void *arg)
 		uint16_t qtype = (uint16_t)((buf[i + 1] << 8) | buf[i + 2]);
 		uint16_t qclass = (uint16_t)((buf[i + 3] << 8) | buf[i + 4]);
 		int len = i + 5;
-		uint32_t from = ntohl(src.sin_addr.s_addr);
-		ESP_LOGD(TAG, "dns query from %u.%u.%u.%u type %u",
-		         (unsigned)(from >> 24), (unsigned)((from >> 16) & 0xFF),
-		         (unsigned)((from >> 8) & 0xFF), (unsigned)(from & 0xFF),
-		         qtype);
 		bool answer = (qtype == 1 && qclass == 1);
 
 		buf[2] = (uint8_t)(0x84 | (buf[2] & 0x01)); /* QR + AA, copy RD */

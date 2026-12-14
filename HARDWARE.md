@@ -90,8 +90,10 @@ ESP-IDF 的 “Build, Flash and Monitor”（UART），不要点 OpenOCD/JTAG �
 `libusb_bulk_write error: LIBUSB_ERROR_IO` 是 JTAG 通道失败，不影响 esptool 烧录。
 
 4. 刷完拔掉 IO9 的短接线，重新上电。固件默认带 USB-Serial-JTAG 二级控制台
-   （`CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y`），同一个 COM 口可以看日志，
-   之后再次烧录也不需要再短 IO9（除非固件没跑起来）。
+   （`CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y`），但开机默认**不输出任何日志**
+   （bootloader 日志关闭，应用默认日志级别 NONE）。在同一个 COM 口发送 `read` 加回车后
+   才打开日志，发送 `stop` 加回车或拔掉 USB 会关闭。之后再次烧录也不需要再短 IO9
+   （除非固件没跑起来）。
 
 没有 H1 时也可以飞线：UART0 = GPIO20(RX0, U1 第 21 脚) / GPIO21(TX0, 第 22 脚)，
 配 3.3 V USB-UART，IO9 拉低上电即可。下一版 PCB 建议把 IO9 引出成 BOOT 测试点，
@@ -138,16 +140,9 @@ FPC1：8P / 0.5 mm / 4 线 SPI，ST7789V 240×135。
 （C3 的 ADC 在 12 dB 衰减下低端非线性明显，所以实测值不等于理想分压值；
 以上是 2026-12 在实物上测到的中心值，`s_cal` 已按这个更新。）
 
-方向是初判。标定方法：串口（USB-JTAG 控制台）每 100 ms 实时打印一行当前值，
-形如 `I (xx) key: raw=738 -> UP`；五个方向各按一次记下 raw，把
-[main/v2/v2_key.c](main/v2/v2_key.c) 里 `s_cal` 的 center 换成实测值（判定为“离哪个中心最近就是哪个”，raw > 3300 视为空闲）。标定完把
-标定完成后把 `V2_KEY_LOG_ADC` 设回 0（默认值），回到正常按键驱动。
-
-启动时还会打一行接线自检（内部下拉探针）：
-`key: probe idle=4095 pulldn=2700 float=4095`。
-- `pulldn` 明显低于 `idle`（约 2700）：GPIO2 确实连着 R3/BUTN，MCU 侧正常；
-- `pulldn` 仍是 4095：GPIO2 没接到按键网络，查 R3、U1 第 4 脚、BUTN 走线；
-- `idle` 接近 0：BUTN 被短到 GND（开关公共脚或焊盘问题）。
+方向是初判。判定规则是“离哪个中心最近就是哪个”，raw > 3300 视为空闲；
+串口不输出 ADC 数据，如需重新标定，临时在 `v2_key_poll()` 里打印 `val`，
+再把 [main/v2/v2_key.c](main/v2/v2_key.c) 里 `s_cal` 的 center 换成实测值。
 
 ### 旁路 / 主机开关（SW3）
 

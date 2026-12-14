@@ -1,6 +1,5 @@
 #include "crsf_driver.h"
 
-#include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -25,18 +24,6 @@ static uint32_t crsf_get_period_ms_for_baud(uint32_t baudrate)
 		if (baudrate == CRSF_BAUDRATE_TABLE[i]) return CRSF_PERIOD_TABLE[i];
 	}
 	return 20;
-}
-
-// Align with ELRS Lua: fieldTimeout = time + (deviceIsELRS_TX and 50 or 500)
-// getTime() unit is 10ms => ELRS=500ms, non-ELRS=5000ms.
-static uint32_t crsf_get_param_field_timeout_ms(bool device_known, bool is_elrs)
-{
-	if (device_known) {
-		return is_elrs ? CRSF_PARAM_FIELD_TIMEOUT_MS_ELRS
-		               : CRSF_PARAM_FIELD_TIMEOUT_MS_TBS;
-	}
-	// Before device identity is known, default to ELRS cadence.
-	return CRSF_PARAM_FIELD_TIMEOUT_MS_ELRS;
 }
 
 #define CRSF_ADDRESS_SOURCE_RADIO 0xEA
@@ -98,6 +85,10 @@ typedef struct {
 	uint8_t param_retry_count;
 	TickType_t param_last_request_tick;
 	uint16_t pending_param_count;
+	uint16_t param_resp_count;     // 0x2B responses seen during the current load
+	uint16_t param_timeout_count;  // fields skipped after retries
+	uint8_t param_auto_retries;    // automatic reload attempts after partial loads
+	TickType_t param_retry_due;    // 0 = none; reload deadline
 	bool initial_query_initialized;
 	uint32_t current_baudrate;
 	uint8_t baudrate_index;
@@ -367,35 +358,11 @@ static bool crsf_is_valid_header(uint8_t b)
 
 typedef struct {
 	char device_name[32];
-	char protocol[16];
-	uint8_t protocol_raw[4];
 	uint8_t fldcnt;
-	uint32_t serial_number;
 	uint8_t fw_major;
 	uint8_t fw_minor;
 	uint8_t fw_revision;
 } crsf_device_info_t;
-
-static void crsf_format_protocol(const uint8_t raw[4], char out[16])
-{
-	if (memcmp(raw, "ELRS", 4) == 0) {
-		out[0] = 'E';
-		out[1] = 'L';
-		out[2] = 'R';
-		out[3] = 'S';
-		out[4] = '\0';
-		return;
-	}
-
-	const uint32_t serial =
-		((uint32_t)raw[0] << 24) |
-		((uint32_t)raw[1] << 16) |
-		((uint32_t)raw[2] << 8) |
-		((uint32_t)raw[3]);
-
-	// 按用户需求：非 ELRS 统一显示为 TBS + 序列号
-	(void)snprintf(out, 16, "TBS:%08lX", (unsigned long)serial);
-}
 
 static bool crsf_parse_device_info(const uint8_t *frame,
 						   size_t frame_len,
@@ -417,21 +384,11 @@ static bool crsf_parse_device_info(const uint8_t *frame,
 
 	memset(info, 0, sizeof(*info));
 	memcpy(info->device_name, &frame[5], name_size);
-	memcpy(info->protocol_raw, &frame[5 + name_size], 4U);
-	crsf_format_protocol(info->protocol_raw, info->protocol);
-	
-	// 序列号按大端解析，避免平台字节序差异
-	info->serial_number =
-		((uint32_t)info->protocol_raw[0] << 24) |
-		((uint32_t)info->protocol_raw[1] << 16) |
-		((uint32_t)info->protocol_raw[2] << 8) |
-		((uint32_t)info->protocol_raw[3]);
-	
+
 	// Extract fldcnt from offset + 12 (following EdgeTX pattern)
 	const size_t offset = 5 + name_size;
 	if (offset + 12 < frame_len) {
 		info->fldcnt = frame[offset + 12];
-		ESP_LOGD(TAG, "fldcnt raw byte at offset %u: 0x%02X (%u)", offset + 12, info->fldcnt, info->fldcnt);
 	} else {
 		ESP_LOGW(TAG, "fldcnt not available: offset+12=%u, frame_len=%u", offset + 12, (unsigned)frame_len);
 	}
@@ -457,20 +414,15 @@ static void crsf_parse_device_info_to_status(const uint8_t *frame, size_t frame_
 	crsf_discovered_device_t *device = crsf_get_or_add_discovered_device(device_id);
 	if (device) {
 		memcpy(device->device_name, info.device_name, sizeof(device->device_name));
-		memcpy(device->protocol, info.protocol, sizeof(device->protocol));
 		device->fldcnt = info.fldcnt;
-		device->serial_number = info.serial_number;
 		device->fw_major = info.fw_major;
 		device->fw_minor = info.fw_minor;
 		device->fw_revision = info.fw_revision;
-		// ELRS 判断仅用于能力分支，protocol 显示始终使用模块原始回传
-		device->is_elrs = (memcmp(info.protocol_raw, "ELRS", 4) == 0);
 	}
 
 	// Only update current status for the main module (device_id == 0xEE)
 	if (device_id == CRSF_ADDRESS_DEST_MODULE) {
 		memcpy(g_status.device_name, info.device_name, sizeof(g_status.device_name));
-		memcpy(g_status.protocol, info.protocol, sizeof(g_status.protocol));
 		g_status.fw_major = info.fw_major;
 		g_status.fw_minor = info.fw_minor;
 		g_status.fw_revision = info.fw_revision;
@@ -734,6 +686,7 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 					const uint8_t device_id = frame[4];
 					const uint8_t field_id = frame[5];
 					const uint8_t chunks_remain = frame[6];
+					g_runtime.param_resp_count++;
 					if (g_runtime.param_load_enabled && g_runtime.param_waiting_response &&
 						device_id == CRSF_ADDRESS_DEST_MODULE &&
 						field_id == g_runtime.param_request_field_id) {
@@ -761,13 +714,6 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 			portENTER_CRITICAL(&g_status_lock);
 			g_monitor.crc_errors++;
 			portEXIT_CRITICAL(&g_status_lock);
-			ESP_LOGD(TAG,
-					 "RX CRC fail: hdr=0x%02X len=%u type=0x%02X calc=0x%02X rx=0x%02X",
-					 frame[0],
-					 (unsigned)payload_len,
-					 frame[2],
-					 crc_calc,
-					 crc_rx);
 		}
 
 		accum_start += frame_len;
@@ -796,7 +742,6 @@ static void crsf_reset_link_runtime_state(void)
 	g_status.query_completed = false;
 	g_status.device_info_ready = false;
 	memset(g_status.device_name, 0, sizeof(g_status.device_name));
-	memset(g_status.protocol, 0, sizeof(g_status.protocol));
 	g_status.fw_major = 0;
 	g_status.fw_minor = 0;
 	g_status.fw_revision = 0;
@@ -818,6 +763,9 @@ static void crsf_reset_link_runtime_state(void)
 	g_runtime.param_retry_count = 0;
 	g_runtime.param_last_request_tick = 0;
 	g_runtime.pending_param_count = 0;
+	g_runtime.param_resp_count = 0;
+	g_runtime.param_retry_due = 0;
+	g_runtime.param_auto_retries = 0;
 	crsf_clear_discovered_devices();
 	crsf_params_init();
 }
@@ -884,7 +832,6 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 				g_status.query_completed = false;
 				g_status.device_info_ready = false;
 				memset(g_status.device_name, 0, sizeof(g_status.device_name));
-				memset(g_status.protocol, 0, sizeof(g_status.protocol));
 				g_status.fw_major = 0;
 				g_status.fw_minor = 0;
 				g_status.fw_revision = 0;
@@ -908,7 +855,6 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 				// slate (a refresh of the same module keeps its cache instead).
 				crsf_params_reset_device(CRSF_ADDRESS_DEST_MODULE);
 				crsf_push_event(CRSF_EVT_DISCONNECTED, 0);
-				ESP_LOGD(TAG, "TX disconnected");
 			}
 			return;
 		}
@@ -918,7 +864,6 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 			// （model ID 已在 init 或断连后的首次循环中发送）
 			g_runtime.module_alive = true;
 			crsf_push_event(CRSF_EVT_CONNECTED, 0);
-			ESP_LOGD(TAG, "TX connected");
 		}
 	}
 }
@@ -953,13 +898,26 @@ static void crsf_send_query_ping_step(const crsf_status_t *status,
 	}
 }
 
-static void crsf_param_finish_load(const char *reason)
+static void crsf_param_finish_load(const char *reason, uint8_t code)
 {
 	if (!g_runtime.param_load_enabled && !g_runtime.param_waiting_response) {
 		return;
 	}
 	ESP_LOGI(TAG, "Parameter load finished (%s): last field=%u",
 			 reason, (unsigned)g_runtime.param_request_field_id);
+	// A cold module can accept the first parameter read before its endpoint is
+	// ready; retry a partially answered load a couple of times instead of
+	// leaving the handset stuck with no settings until a manual reload.
+	if (code == 1 &&
+		(g_runtime.param_timeout_count > 0 || g_runtime.param_resp_count == 0) &&
+		g_runtime.param_auto_retries < 3) {
+		g_runtime.param_auto_retries++;
+		g_runtime.param_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+		ESP_LOGI(TAG, "Parameter load incomplete, auto-retry %u scheduled",
+				 (unsigned)g_runtime.param_auto_retries);
+	} else if (code == 1) {
+		g_runtime.param_auto_retries = 0;
+	}
 	g_runtime.param_load_enabled = false;
 	g_runtime.param_waiting_response = false;
 	g_runtime.param_request_chunk = 0;
@@ -986,6 +944,12 @@ static bool crsf_start_param_load_now(TickType_t now, const char *reason)
 	g_runtime.param_waiting_response = false;
 	g_runtime.param_retry_count = 0;
 	g_runtime.param_last_request_tick = now;
+	g_runtime.param_resp_count = 0;
+	g_runtime.param_timeout_count = 0;
+	g_runtime.param_retry_due = 0;
+	if (strcmp(reason, "manual-trigger") == 0) {
+		g_runtime.param_auto_retries = 0;
+	}
 
 	ESP_LOGI(TAG, "Starting parameter load (%s): fields 0..%u query_completed=%d",
 			 reason, (unsigned)g_runtime.pending_param_count,
@@ -1001,13 +965,9 @@ static void crsf_param_timeout_check(TickType_t now)
 		return;
 	}
 
-	// 查询当前目标模块是否已识别为 ELRS，动态选择超时（对齐 EdgeTX Lua）
-	const crsf_discovered_device_t *active_dev =
-		crsf_get_discovered_device_by_id(CRSF_ADDRESS_DEST_MODULE);
-	const bool dev_known = (active_dev != NULL && active_dev->device_name[0] != '\0');
-	const bool dev_is_elrs = dev_known && active_dev->is_elrs;
-	const TickType_t timeout = pdMS_TO_TICKS(
-		crsf_get_param_field_timeout_ms(dev_known, dev_is_elrs));
+	// ELRS modules answer within 500 ms (EdgeTX Lua: 50 x 10 ms); this
+	// helper only supports ELRS modules.
+	const TickType_t timeout = pdMS_TO_TICKS(CRSF_PARAM_FIELD_TIMEOUT_MS);
 	if ((now - g_runtime.param_last_request_tick) < timeout) {
 		return;
 	}
@@ -1020,6 +980,7 @@ static void crsf_param_timeout_check(TickType_t now)
 		ESP_LOGW(TAG, "Param field %u unanswered after %u tries, skipping",
 				 (unsigned)g_runtime.param_request_field_id,
 				 (unsigned)g_runtime.param_retry_count);
+		g_runtime.param_timeout_count++;
 		g_runtime.param_retry_count = 0;
 		g_runtime.param_request_chunk = 0;
 		if (g_runtime.param_request_field_id < 0xFFU) {
@@ -1049,12 +1010,12 @@ static size_t crsf_param_try_build_frame(uint8_t *out, TickType_t now)
 	}
 
 	if (g_runtime.param_request_field_id > g_runtime.pending_param_count) {
-		crsf_param_finish_load("all fields requested");
+		crsf_param_finish_load("all fields requested", 1);
 		return 0;
 	}
 
 	if (g_runtime.param_request_field_id >= CRSF_PARAM_MAX) {
-		crsf_param_finish_load("field limit reached");
+		crsf_param_finish_load("field limit reached", 2);
 		return 0;
 	}
 
@@ -1476,6 +1437,13 @@ void crsf_driver_run_tx_step(TickType_t now)
 
 	const crsf_status_t *status = crsf_driver_get_status();
 	crsf_handle_module_alive_state(now, &g_runtime.soft_init);
+
+	if (!listen_only && !g_runtime.param_load_enabled &&
+		g_runtime.param_retry_due != 0 &&
+		(int32_t)(now - g_runtime.param_retry_due) >= 0) {
+		g_runtime.param_retry_due = 0;
+		crsf_start_param_load_now(now, "auto-retry");
+	}
 
 	// 参数状态机：仅做超时处理；启动只允许手动触发（上键）
 	crsf_param_timeout_check(now);

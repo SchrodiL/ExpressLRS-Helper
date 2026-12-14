@@ -109,7 +109,6 @@ void crsf_params_end_load(void);
 void crsf_params_handle_response(const uint8_t *frame, size_t frame_len);
 const crsf_param_field_t *crsf_params_get_field(uint8_t device_id, uint8_t field_id);
 const crsf_param_device_t *crsf_params_get_device(uint8_t device_id);
-void crsf_params_print_device(uint8_t device_id);
 
 // Thread-safe-ish copies for the UI task (fields are small and written only
 // during load / write echo, so a snapshot may briefly straddle an update).

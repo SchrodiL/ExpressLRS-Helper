@@ -21,6 +21,5 @@
 #define CRSF_MODULE_ALIVE_TIMEOUT_MS 500
 
 // Parameter request behavior
-#define CRSF_PARAM_FIELD_TIMEOUT_MS_ELRS 500   // ELRS 模块 (对齐 EdgeTX Lua: 50×10ms)
-#define CRSF_PARAM_FIELD_TIMEOUT_MS_TBS  5000  // TBS/非ELRS 模块 (对齐 EdgeTX Lua: 500×10ms)
+#define CRSF_PARAM_FIELD_TIMEOUT_MS      500   // ELRS 应答超时 (对齐 EdgeTX Lua: 50×10ms)
 #define CRSF_PARAM_MAX_RETRIES           3     // 无应答重试次数，超过后跳过该字段

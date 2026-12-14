@@ -248,27 +248,38 @@ static void slide_begin(int axis, int dir)
 #define DISS_COLS ((LCD_H_RES + DISS_TILE - 1) / DISS_TILE)
 #define DISS_ROWS ((LCD_V_RES + DISS_TILE - 1) / DISS_TILE)
 
-// The model page ripples out from the centre of the device page's white
-// model box (x 150..239, full height) on entry, and contracts back into it
-// on exit, instead of peeling in from an edge. The per-tile stage is fixed,
-// so it is baked once when the transition starts - a sqrtf per tile per
-// frame would be far too slow on the C3.
+// Pages can ripple out from a caller-chosen point - the model page from the
+// centre of the device page's white model box, the profile slot page from
+// the slot card it was opened from - instead of peeling in from an edge.
+// The per-tile stage is fixed, so it is baked once when the transition
+// starts; a sqrtf per tile per frame would be far too slow on the C3. The
+// radius is measured so the rings fill the panel from any centre.
 #define RIPPLE_CX 195
 #define RIPPLE_CY 67
-#define RIPPLE_MAX 205   // farthest tile centre from that point, in px
 
 static uint8_t s_rip_stage[DISS_ROWS][DISS_COLS];
 
-static void ripple_table_build(void)
+static void ripple_table_build(int cx0, int cy0)
 {
+    int maxd2 = 0;
     for (int ty = 0; ty < DISS_ROWS; ty++) {
         for (int tx = 0; tx < DISS_COLS; tx++) {
-            const int cx = tx * DISS_TILE + DISS_TILE / 2;
-            const int cy = ty * DISS_TILE + DISS_TILE / 2;
-            const int dx = cx - RIPPLE_CX;
-            const int dy = cy - RIPPLE_CY;
+            const int dx = tx * DISS_TILE + DISS_TILE / 2 - cx0;
+            const int dy = ty * DISS_TILE + DISS_TILE / 2 - cy0;
+            const int d2 = dx * dx + dy * dy;
+            if (d2 > maxd2) {
+                maxd2 = d2;
+            }
+        }
+    }
+    const int maxd = (int)(sqrtf((float)maxd2) + 0.5f);
+    const int span = maxd > 0 ? maxd : 1;
+    for (int ty = 0; ty < DISS_ROWS; ty++) {
+        for (int tx = 0; tx < DISS_COLS; tx++) {
+            const int dx = tx * DISS_TILE + DISS_TILE / 2 - cx0;
+            const int dy = ty * DISS_TILE + DISS_TILE / 2 - cy0;
             const int dist = (int)(sqrtf((float)(dx * dx + dy * dy)) + 0.5f);
-            int stage = dist * V2_UI_DISSOLVE_STEPS / RIPPLE_MAX;
+            int stage = dist * V2_UI_DISSOLVE_STEPS / span;
             if (stage >= V2_UI_DISSOLVE_STEPS) {
                 stage = V2_UI_DISSOLVE_STEPS - 1;
             }
@@ -366,14 +377,20 @@ static void scene_slide(scene_t target, int axis, int dir)
     slide_begin(axis, dir);
 }
 
-// The model settings page ripples in from the centre of the device page's
-// white model box and contracts back into it on the way out; the frontier
-// keeps the usual orange peel either way.
-static void scene_ripple(scene_t target, int dir)
+// Radial reveal around an arbitrary point; the frontier keeps the usual
+// orange peel on the way in and out.
+static void scene_ripple_at(scene_t target, int dir, int cx, int cy)
 {
     scene_slide(target, 0, dir);
     s.slide_ripple = true;
-    ripple_table_build();
+    ripple_table_build(cx, cy);
+}
+
+// The model settings page ripples in from the centre of the device page's
+// white model box and contracts back into it on the way out.
+static void scene_ripple(scene_t target, int dir)
+{
+    scene_ripple_at(target, dir, RIPPLE_CX, RIPPLE_CY);
 }
 
 static void schedule_param_refresh(void)
@@ -512,22 +529,6 @@ static void menu_add(uint8_t id, const char *name)
     s.menu_names[s.menu_n][sizeof(s.menu_names[0]) - 1] = '\0';
     s.menu_n++;
 }
-
-#if V2_UI_DUMP_PARAMS
-static void dump_param_tree(void)
-{
-    const uint8_t count = crsf_params_get_count(MODULE_ID);
-    for (uint8_t id = 0; id <= count && id < CRSF_PARAM_MAX; id++) {
-        crsf_param_field_t f;
-        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
-            continue;
-        }
-        ESP_LOGI(TAG, "P%02u par=%02u t=%02u hid=%d name=%s opts=%s val=%lu",
-                 id, f.parent, field_type(&f), f.hidden, f.name, f.values,
-                 (unsigned long)f.value);
-    }
-}
-#endif
 
 static void rebuild_menu(void)
 {
@@ -1008,17 +1009,21 @@ static void refresh_rf_info(void)
 #endif
 
 #if V2_ANT_MODE_OVERRIDE
-    if (V2_ANT_MODE_OVERRIDE >= 1 && V2_ANT_MODE_OVERRIDE <= 5) {
+    if (V2_ANT_MODE_OVERRIDE >= 1 && V2_ANT_MODE_OVERRIDE <= 3) {
         s.rf_ant = (uint8_t)(V2_ANT_MODE_OVERRIDE - 1);
     }
 #else
+    // Dual-antenna modules: Gemini/GemX keep their white/orange pair,
+    // Ant 1 / Ant 2 / Switch use the true-diversity mirror.
     if (crsf_params_is_loaded(MODULE_ID)) {
         const int16_t aid = find_param_by_name("ANTENNA MODE");
         if (aid >= 0) {
             crsf_param_field_t f;
+            // Gemini and GemX share the white/orange twin icon; Ant 1 / Ant 2
+            // / Switch are single-TX with true-diversity telemetry RX.
             if (crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)aid, &f) &&
                 name_contains(f.values, "GEMINI")) {
-                s.rf_ant = name_contains(s.status.device_name, "GEMX") ? 4 : 3;
+                s.rf_ant = 2;
             } else {
                 s.rf_ant = 1;
             }
@@ -1077,17 +1082,19 @@ static void icon_arcs(uint8_t g[ICON_H][ICON_W], int cx, int cy, int a0, int a1,
 
 static void icon_single(uint8_t g[ICON_H][ICON_W], int hi)
 {
+    // Artwork is shifted right inside the 32-px canvas: the mirrored left
+    // arcs of the diversity icons need x >= 0 or the left antenna is clipped.
     memset(g, 0, ICON_H * ICON_W);
-    for (int x = 4; x < 12; x++) {
+    for (int x = 14; x < 22; x++) {
         icon_set(g, x, 28, 1);
         icon_set(g, x, 29, 1);
     }
     for (int y = 16; y < 29; y++) {
-        icon_set(g, 7, y, 1);
-        icon_set(g, 8, y, 1);
+        icon_set(g, 17, y, 1);
+        icon_set(g, 18, y, 1);
     }
-    icon_ball(g, 8, 14, 1);
-    icon_arcs(g, 8, 14, 20, 80, 1, hi);
+    icon_ball(g, 18, 14, 1);
+    icon_arcs(g, 18, 14, 20, 80, 1, hi);
 }
 
 static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode, int hi)
@@ -1097,55 +1104,32 @@ static void icon_build(uint8_t g[ICON_H][ICON_W], uint8_t mode, int hi)
         return;
     }
 
-    if (mode == 1) {
-        // antenna diversity: mirrored ball + left-hand signal
-        icon_ball(g, 7, 14, 1);
-        icon_arcs(g, 6, 14, 100, 160, 1, hi);
-        return;
-    }
-
-    // true diversity: pixel mirror about x = 5.5, minus the two bridge pixels
+    // true diversity: pixel mirror about x = 15.5, minus the two bridge pixels
     uint8_t m[ICON_H][ICON_W];
     memcpy(m, g, sizeof(m));
     for (int y = 0; y < ICON_H; y++) {
         for (int x = 0; x < ICON_W; x++) {
             if (m[y][x]) {
-                icon_set(g, 11 - x, y, m[y][x]);
+                icon_set(g, 31 - x, y, m[y][x]);
             }
         }
     }
-    icon_set(g, 5, 14, 0);
-    icon_set(g, 6, 14, 0);
+    icon_set(g, 15, 14, 0);
+    icon_set(g, 16, 14, 0);
 
-    if (mode == 2) {
+    if (mode != 2) {
         return;
     }
 
     // Gemini: right antenna rod + ball in orange
     for (int y = 16; y <= 27; y++) {
-        icon_set(g, 7, y, 2);
-        icon_set(g, 8, y, 2);
+        icon_set(g, 17, y, 2);
+        icon_set(g, 18, y, 2);
     }
     for (int y = 11; y <= 17; y++) {
-        for (int x = 5; x <= 11; x++) {
-            if ((x - 8) * (x - 8) + (y - 14) * (y - 14) <= 4 && g[y][x] != 0) {
+        for (int x = 15; x <= 21; x++) {
+            if ((x - 18) * (x - 18) + (y - 14) * (y - 14) <= 4 && g[y][x] != 0) {
                 g[y][x] = 2;
-            }
-        }
-    }
-
-    if (mode == 4) {
-        // GemX: X over the rods, left half orange, right half white
-        for (int y = 14; y <= 24; y++) {
-            const int t = y - 14;
-            const int xs[2] = {t, 10 - t};
-            for (int k = 0; k < 2; k++) {
-                for (int dy = 0; dy <= 1; dy++) {
-                    for (int dx = 0; dx <= 1; dx++) {
-                        const int px = xs[k] + dx;
-                        icon_set(g, px, y + dy, (px <= 5) ? 2 : 1);
-                    }
-                }
             }
         }
     }
@@ -1759,8 +1743,17 @@ static void quick_row_value(int row, char *out, size_t n)
         case QK_RATE: {
             char *full = strstr(opt, " Full");
             if (full) {
-                full[1] = 'F';
-                full[2] = 0;
+                // "500Hz Full" -> "500HzF": no space, so the compact unit
+                // below still leaves the value at the common font scale.
+                full[0] = 'F';
+                full[1] = 0;
+            }
+            // "500Hz" -> "500~": '~' is the one-cell "Hz" ligature, so the
+            // rate row keeps the same value font scale as the other rows.
+            char *hz = strstr(opt, "Hz");
+            if (hz) {
+                hz[0] = '~';
+                memmove(hz + 1, hz + 2, strlen(hz + 2) + 1);
             }
             snprintf(out, n, "%s", opt);
             break;
@@ -1979,6 +1972,48 @@ static void stop_mode(void)
     }
 }
 
+// PACKET RATE's unit is pixel art rather than a font glyph: H in 3-px
+// strokes (rows 0-8), one blank row, then a Z whose staircase diagonal
+// actually reads as a Z (rows 10-20). 15 x 21 px, one character cell.
+static void quick_draw_rate_unit(int x, int y, v2_color_t c)
+{
+    v2_display_fill(x, y, 3, 9, c);           // H left stem
+    v2_display_fill(x + 12, y, 3, 9, c);      // H right stem
+    v2_display_fill(x, y + 3, 15, 3, c);      // H crossbar
+    v2_display_fill(x, y + 10, 15, 3, c);     // Z top bar
+    static const uint8_t zx[5] = {12, 9, 6, 3, 0};
+    for (int i = 0; i < 5; i++) {             // Z diagonal, 2-px thick
+        v2_display_fill(x + zx[i], y + 13 + i, 3, 2, c);
+    }
+    v2_display_fill(x, y + 18, 15, 3, c);     // Z bottom bar
+}
+
+// Value text carrying the '~' rate unit: the unit is drawn by hand, the
+// rest goes through the font. The unit still counts as one character cell,
+// so the width/layout code above needs no special case.
+static void quick_draw_value(int x, int y, int max_x, const char *val, int scale,
+                             v2_color_t c)
+{
+    const char *u = strchr(val, '~');
+    if (!u || scale != 3) {
+        v2_display_text_clip(x, y, max_x, val, scale, c);
+        return;
+    }
+    char head[24];
+    size_t n = (size_t)(u - val);
+    if (n >= sizeof(head)) {
+        n = sizeof(head) - 1;
+    }
+    memcpy(head, val, n);
+    head[n] = 0;
+    v2_display_text_clip(x, y, max_x, head, scale, c);
+    // text width drops the trailing spacing of the last glyph; add it back
+    // so the unit keeps a normal inter-character gap on its left side.
+    const int ux = x + v2_display_text_width(head, scale) + scale;
+    quick_draw_rate_unit(ux, y, c);
+    v2_display_text_clip(ux + 6 * scale, y, max_x, u + 1, scale, c);
+}
+
 // Crowded pages (VTX, WiFi, Backpack) scroll as a three-item carousel -
 // previous / selected / next - with the selected option to the right of its
 // label. The left rail has one tick per visible row, so the scale always
@@ -2089,8 +2124,8 @@ static void draw_quick_carousel(int rows)
     if (!inverted) {
         quick_fill_round(vx - 3 + vdx, vy - 3 + rdy, vw + 6, vh - 4, 4, V2_BG);
     }
-    v2_display_text_clip(vx + vdx, vy + rdy, 238, val, vscale,
-                         inverted ? V2_BG : V2_WHITE);
+    quick_draw_value(vx + vdx, vy + rdy, 238, val, vscale,
+                     inverted ? V2_BG : V2_WHITE);
 
     if (rows > 1) {
         quick_draw_label_wb(x_text, y_next + rdy, 232, quick_label(next), 4, 2,
@@ -3822,6 +3857,16 @@ static void profile_label(int x, int y, const char *text, v2_color_t color)
     }
 }
 
+// Centre of one of the PROFILE carousel cards: the ripple origin when its
+// slot page opens or closes.
+static void profile_slot_center(int slot, int *cx, int *cy)
+{
+    const int w = 78;   // card width in draw_profile()
+    const int gap = 3;
+    *cx = slot * (w + gap) + w / 2;
+    *cy = 4 + (LCD_V_RES - 8) / 2;
+}
+
 static void draw_profile(void)
 {
     v2_display_clear(V2_BG);
@@ -3866,22 +3911,81 @@ static void draw_profile(void)
     draw_toast();
 }
 
+// Device names can be longer than the header column: split into at most two
+// scale-2 lines, preferring a space near the middle so both lines read evenly.
+static void profile_wrap_name(const char *src, int max_w, char *l1, char *l2)
+{
+    const int len = (int)strlen(src);
+    const int max_chars = max_w > 2 ? (max_w + 2) / 12 : 0;   // scale-2 advance
+    int cut = len;
+    if (len > max_chars && max_chars > 0) {
+        cut = max_chars;
+        int best = -1;
+        int best_d = 0;
+        for (int i = 1; i < max_chars && i < len; i++) {
+            if (src[i] != ' ') {
+                continue;
+            }
+            const int d = i > len / 2 ? i - len / 2 : len / 2 - i;
+            if (best < 0 || d < best_d) {
+                best = i;
+                best_d = d;
+            }
+        }
+        if (best > 0) {
+            cut = best;
+        }
+    }
+    size_t n1 = (size_t)cut;
+    if (n1 >= PROFILE_DEVICE_LEN) {
+        n1 = PROFILE_DEVICE_LEN - 1;
+    }
+    memcpy(l1, src, n1);
+    l1[n1] = 0;
+    const char *rest = src + cut;
+    while (*rest == ' ') {
+        rest++;
+    }
+    snprintf(l2, PROFILE_DEVICE_LEN, "%s", rest);
+}
+
 static void draw_profile_slot(void)
 {
     v2_display_clear(V2_BG);
 
     const bool valid = s_prof_valid[s.profile_slot] != 0;
     if (valid) {
-        // source device name on the left, the saved model number on the right
+        // Device name and model number share one vertical centre line and
+        // span exactly the buttons' width: the name starts at the buttons'
+        // left edge, the number ends at their right edge.
         char num[8];
         snprintf(num, sizeof(num), "%u", (unsigned)s_prof_model[s.profile_slot]);
-        const int num_w = v2_display_text_width(num, 4);
-        v2_display_text_right(228, 8, num, 4, V2_ORANGE);
-        if (s_prof_dev[s.profile_slot][0]) {
-            const int name_max = 228 - num_w - 10;
-            if (name_max > 20) {
-                v2_display_text_clip(12, 15, name_max, s_prof_dev[s.profile_slot], 2,
-                                     V2_WHITE);
+        const int num_scale = 4;
+        const int num_w = v2_display_text_width(num, num_scale);
+        const int num_h = 7 * num_scale;
+
+        char l1[PROFILE_DEVICE_LEN];
+        char l2[PROFILE_DEVICE_LEN];
+        l1[0] = 0;
+        l2[0] = 0;
+        const int gap = 8;
+        const int name_x = 20;       // buttons start at x = 20
+        const int num_right = 220;   // ...and end at x = 220
+        const int name_max_w = num_right - name_x - num_w - gap;
+        if (s_prof_dev[s.profile_slot][0] && name_max_w > 20) {
+            profile_wrap_name(s_prof_dev[s.profile_slot], name_max_w, l1, l2);
+        }
+        const int name_h = l2[0] ? 14 + 3 + 14 : 14;
+        const int block_h = name_h > num_h ? name_h : num_h;
+        const int cy = 48 / 2;   // header band, above the two buttons
+        v2_display_text_right(num_right, cy - num_h / 2, num, num_scale,
+                              V2_ORANGE);
+        if (l1[0]) {
+            const int name_y = cy - block_h / 2 +
+                               (block_h > name_h ? (block_h - name_h) / 2 : 0);
+            v2_display_text(name_x, name_y, l1, 2, V2_WHITE);
+            if (l2[0]) {
+                v2_display_text(name_x, name_y + 17, l2, 2, V2_WHITE);
             }
         }
         const int by0 = 48;
@@ -3915,7 +4019,7 @@ static void draw_profile_slot(void)
         profile_button(20, 68, 200, 44, true, "SAVE", 3);
     }
 
-    v2_display_text(6, 127, "< BACK", 1, V2_G2);
+    v2_display_text(6, 127, "<BACK>", 1, V2_G2);
     draw_toast();
 }
 
@@ -3955,7 +4059,7 @@ static void draw_profile_confirm(void)
 
     profile_button(20, 82, 200, 34, true, "CONFIRM", 2);
 
-    v2_display_text(6, 127, "< BACK", 1, V2_G2);
+    v2_display_text(6, 127, "<BACK>", 1, V2_G2);
     draw_toast();
 }
 
@@ -4884,7 +4988,9 @@ static void handle_key(const v2_key_event_t *ev)
             s.profile_btn = 0;
             s.profile_btn_ms = 0;
             profiles_refresh_meta();
-            scene_slide(SC_PROFILE_SLOT, 1, 1);
+            int cx, cy;
+            profile_slot_center(s.profile_slot, &cx, &cy);
+            scene_ripple_at(SC_PROFILE_SLOT, 1, cx, cy);
         } else if (ev->key == V2_KEY_DOWN) {
             if (press) {
                 scene_slide(SC_DEVICE, 0, 1);
@@ -4901,8 +5007,12 @@ static void handle_key(const v2_key_event_t *ev)
                 s.profile_btn ^= 1;
                 s.profile_btn_ms = now_ms();
             }
-        } else if (ev->key == V2_KEY_LEFT && (press || longp)) {
-            scene_slide(SC_PROFILE, 1, -1);
+        } else if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) &&
+                   (press || longp)) {
+            // either side contracts back into the slot card it came from
+            int cx, cy;
+            profile_slot_center(s.profile_slot, &cx, &cy);
+            scene_ripple_at(SC_PROFILE, -1, cx, cy);
         } else if (ev->key == V2_KEY_CENTER && press) {
             s.profile_confirm = (valid && s.profile_btn == 1) ? 1 : 0;
             scene_slide(SC_PROFILE_CONFIRM, 1, 1);
@@ -5139,9 +5249,6 @@ static void poll_crsf(uint32_t now)
         s.params_loaded = true;
         s.load_requested = false;
         s.params_rev = crsf_params_get_revision();
-#if V2_UI_DUMP_PARAMS
-        dump_param_tree();
-#endif
         const int keep = s.menu_sel;
         rebuild_menu();
         if (s.menu_n > 0) {

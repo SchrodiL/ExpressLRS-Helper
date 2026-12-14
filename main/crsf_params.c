@@ -78,7 +78,6 @@ static size_t crsf_params_parse_string_at(const uint8_t *data, size_t offset, si
 										  char *out, size_t out_len);
 static size_t crsf_params_parse_raw_until_nul(const uint8_t *data, size_t offset, size_t max_len,
 									 char *out, size_t out_len);
-static const char *crsf_params_type_name(uint8_t type);
 static size_t crsf_params_parse_small_numeric_field(crsf_param_field_t *field,
 										const uint8_t *payload,
 										size_t offset,
@@ -111,7 +110,6 @@ static size_t crsf_params_parse_command_field(crsf_param_field_t *field,
 										const uint8_t *payload,
 										size_t offset,
 										size_t payload_len);
-static void crsf_params_print_field_value(const crsf_param_field_t *field);
 
 void crsf_params_init(void)
 {
@@ -676,40 +674,13 @@ static size_t crsf_params_parse_raw_until_nul(const uint8_t *data, size_t offset
 	return cursor + (cursor < max_len && data[cursor] == 0 ? 1 : 0);
 }
 
-static const char *crsf_params_type_name(uint8_t type)
-{
-	switch (type) {
-		case PARAM_FIELD_UINT8: return "uint8";
-		case PARAM_FIELD_INT8: return "int8";
-		case PARAM_FIELD_UINT16: return "uint16";
-		case PARAM_FIELD_INT16: return "int16";
-		case PARAM_FIELD_UINT32: return "uint32";
-		case PARAM_FIELD_INT32: return "int32";
-		case PARAM_FIELD_UINT64: return "uint64";
-		case PARAM_FIELD_INT64: return "int64";
-		case PARAM_FIELD_FLOAT: return "float";
-		case PARAM_FIELD_SELECT: return "select";
-		case PARAM_FIELD_STRING: return "string";
-		case PARAM_FIELD_FOLDER: return "folder";
-		case PARAM_FIELD_INFO: return "info";
-		case PARAM_FIELD_COMMAND: return "command";
-		case PARAM_FIELD_BACK: return "back";
-		case PARAM_FIELD_DEVICE: return "device";
-		case PARAM_FIELD_DEVICE_FOLDER: return "device_folder";
-		case PARAM_FIELD_OUT_OF_RANGE: return "out_of_range";
-		default: return "unknown";
-	}
-}
-
 void crsf_params_handle_response(const uint8_t *frame, size_t frame_len)
 {
 	if (!frame || frame_len < 9) {
-		ESP_LOGD(TAG, "Response frame too short: %u bytes", (unsigned)frame_len);
 		return;
 	}
 
 	if (frame[2] != CRSF_FRAMETYPE_PARAM_RESPONSE) {
-		ESP_LOGD(TAG, "Not a param response: type=0x%02X", frame[2]);
 		return;
 	}
 
@@ -975,192 +946,4 @@ void crsf_params_apply_write(uint8_t device_id, uint8_t field_id,
 	default:
 		break;
 	}
-}
-
-// Helper: Print SELECT options with semicolon separators
-static void crsf_params_print_select_options(const char *label, const char *options_str)
-{
-	if (!options_str || !options_str[0]) {
-		ESP_LOGI(TAG, "%s(none)", label);
-		return;
-	}
-	
-	// Convert semicolon separators to ',' for display
-	// Make a copy to avoid modifying the original
-	char display_str[256];
-	size_t dst = 0;
-	for (size_t src = 0; src < sizeof(display_str) - 1 && options_str[src]; src++) {
-		if (options_str[src] == 0x3B) {
-			// Replace semicolon with comma for readability
-			if (dst < sizeof(display_str) - 1) {
-				display_str[dst++] = ',';
-			}
-		} else {
-			if (dst < sizeof(display_str) - 1) {
-				display_str[dst++] = options_str[src];
-			}
-		}
-	}
-	display_str[dst] = 0;
-	
-	ESP_LOGI(TAG, "%s[%s]", label, display_str);
-}
-
-static void crsf_params_print_select_current(const crsf_param_field_t *field)
-{
-	char selected[64];
-	size_t selected_len = 0;
-	uint32_t current_index = 0;
-	uint32_t target_index = field->value;
-	const char *options = field->values;
-
-	selected[0] = 0;
-	for (size_t i = 0; options[i] != 0; i++) {
-		if (options[i] == ';') {
-			if (current_index == target_index) {
-				break;
-			}
-			current_index++;
-			selected_len = 0;
-			selected[0] = 0;
-			continue;
-		}
-		if (current_index == target_index && selected_len < sizeof(selected) - 1) {
-			selected[selected_len++] = options[i];
-			selected[selected_len] = 0;
-		}
-	}
-
-	if (selected[0]) {
-		ESP_LOGI(TAG, "       selection=%u [%s]", (unsigned)field->value, selected);
-	} else {
-		ESP_LOGI(TAG, "       selection=%u", (unsigned)field->value);
-	}
-}
-
-// Helper: Print string with binary data filtered
-static void crsf_params_print_string(const char *label, const char *str)
-{
-	if (!str || !str[0]) {
-		ESP_LOGI(TAG, "%s(empty)", label);
-		return;
-	}
-	
-	// Check if string contains non-printable characters
-	bool has_binary = false;
-	for (const char *p = str; *p; p++) {
-		unsigned char c = (unsigned char)*p;
-		if (c < 32 || c > 126) {
-			has_binary = true;
-			break;
-		}
-	}
-	
-	if (has_binary) {
-		ESP_LOGI(TAG, "%s[BINARY DATA - corrupted]", label);
-	} else {
-		ESP_LOGI(TAG, "%s[%s]", label, str);
-	}
-}
-
-static void crsf_params_print_field_value(const crsf_param_field_t *field)
-{
-	switch (field->type) {
-		case PARAM_FIELD_UINT8:
-		case PARAM_FIELD_INT8:
-		case PARAM_FIELD_UINT16:
-		case PARAM_FIELD_INT16: {
-			const char *unit = field->unit[0] ? field->unit : "";
-			ESP_LOGI(TAG, "       val=%ld min=%ld max=%ld default=%ld %s",
-					(long)field->value, (long)field->min, (long)field->max,
-					(long)field->default_val, unit);
-			break;
-		}
-
-		case PARAM_FIELD_UINT32:
-		case PARAM_FIELD_UINT64: {
-			const char *unit = field->unit[0] ? field->unit : "";
-			ESP_LOGI(TAG, "       val=%llu min=%llu max=%llu default=%llu %s",
-					(unsigned long long)field->value_u64,
-					(unsigned long long)field->min_u64,
-					(unsigned long long)field->max_u64,
-					(unsigned long long)field->default_u64,
-					unit);
-			break;
-		}
-
-		case PARAM_FIELD_INT32:
-		case PARAM_FIELD_INT64: {
-			const char *unit = field->unit[0] ? field->unit : "";
-			ESP_LOGI(TAG, "       val=%lld min=%lld max=%lld default=%lld %s",
-					(long long)field->value_i64,
-					(long long)field->min_i64,
-					(long long)field->max_i64,
-					(long long)field->default_i64,
-					unit);
-			break;
-		}
-
-		case PARAM_FIELD_FLOAT: {
-			const char *unit = field->unit[0] ? field->unit : "";
-			const int prec = field->decimals <= 3 ? (int)field->decimals : 3;
-			ESP_LOGI(TAG, "       val=%.*f min=%.*f max=%.*f default=%.*f decimals=%u step=%ld %s",
-					prec, (double)field->float_value,
-					prec, (double)field->float_min,
-					prec, (double)field->float_max,
-					prec, (double)field->float_default,
-					field->decimals, (long)field->step, unit);
-			break;
-		}
-
-		case PARAM_FIELD_SELECT:
-			crsf_params_print_select_current(field);
-			crsf_params_print_select_options("       options=", field->values[0] ? field->values : "(none)");
-			break;
-
-		case PARAM_FIELD_STRING:
-			crsf_params_print_string("       val=", field->string_value[0] ? field->string_value : "(empty)");
-			break;
-
-		case PARAM_FIELD_INFO:
-			crsf_params_print_string("       info=", field->info_value[0] ? field->info_value : "(empty)");
-			break;
-
-		case PARAM_FIELD_COMMAND:
-			ESP_LOGI(TAG, "       status=%u timeout=%u (10ms units)", field->command_status, field->command_timeout);
-			crsf_params_print_string("       info=", field->command_info[0] ? field->command_info : "(empty)");
-			break;
-
-		case PARAM_FIELD_FOLDER:
-		case PARAM_FIELD_BACK:
-		case PARAM_FIELD_DEVICE:
-		case PARAM_FIELD_DEVICE_FOLDER:
-		default:
-			break;
-	}
-}
-
-// Debug-print all loaded parameters for a device
-void crsf_params_print_device(uint8_t device_id)
-{
-	const crsf_param_device_t *device = crsf_params_get_device(device_id);
-	if (!device) {
-		ESP_LOGW(TAG, "Device 0x%02X not in cache", device_id);
-		return;
-	}
-
-	ESP_LOGI(TAG, "");
-	ESP_LOGI(TAG, "============================================");
-	ESP_LOGI(TAG, "  Device 0x%02X Parameters (loaded=%d)", device_id, device->loaded);
-	ESP_LOGI(TAG, "============================================");
-	
-	for (uint8_t i = 0; i < device->param_count && i < CRSF_PARAM_MAX; i++) {
-		const crsf_param_field_t *field = &device->params[i];
-		ESP_LOGI(TAG, "  [%2u] %s", i, field->name[0] ? field->name : "(unnamed)");
-		ESP_LOGI(TAG, "       type=%s parent=%u hidden=%d", crsf_params_type_name(field->type), field->parent, field->hidden);
-		crsf_params_print_field_value(field);
-	}
-	
-	ESP_LOGI(TAG, "============================================");
-	ESP_LOGI(TAG, "");
 }

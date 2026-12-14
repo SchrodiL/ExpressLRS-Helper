@@ -38,10 +38,6 @@
 // centres everything is mapped to the nearest one, no dead zones.
 #define V2_KEY_IDLE_ABOVE   3300
 #define V2_KEY_DEBOUNCE     3
-// 1 = stream the raw ADC on the console at 10 Hz (calibration aid).
-#define V2_KEY_LOG_ADC      1
-// 1 = start-up wiring probe (drives the pin); hardware debugging only.
-#define V2_KEY_PROBE        0
 #define V2_KEY_LONG_MS      800
 #define V2_KEY_REPEAT_MS    140
 #define V2_KEY_REPEAT_DELAY_MS 500
@@ -49,7 +45,7 @@
 // ---- Device page RF band / antenna overrides ----
 // 0 = infer from the module. RF band: 1=2.4G, 2=915M, 3=868M, 4=Dualband.
 #define V2_RF_BAND_OVERRIDE   0
-// 0 = infer. 1=Single, 2=Ant Div, 3=True Div, 4=Gemini, 5=GemX.
+// 0 = infer. 1=Single, 2=True Div, 3=Gemini (GemX shares it).
 #define V2_ANT_MODE_OVERRIDE  0
 // How often to ask the module for its ELRS status (0x2E) in master mode.
 #define V2_RX_STATUS_INTERVAL_MS 1000
@@ -77,9 +73,6 @@
 #define V2_UI_HISTORY_LEN    120
 #define V2_UI_HISTORY_MS     250
 #define V2_UI_STALE_MS       2000
-
-// 1 = dump the whole CRSF parameter tree on every load (debug).
-#define V2_UI_DUMP_PARAMS    0
 
 // Helper OTA hotspot: open after this long without an RF module and
 // without any key input; the QR page is locked while an upload runs.

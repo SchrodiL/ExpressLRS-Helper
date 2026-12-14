@@ -32,12 +32,9 @@ typedef struct {
 
 typedef struct {
 	bool active;
-	bool is_elrs;
 	uint8_t device_id;
 	uint8_t fldcnt;
-	uint32_t serial_number;
 	char device_name[32];
-	char protocol[16];
 	uint8_t fw_major;
 	uint8_t fw_minor;
 	uint8_t fw_revision;
@@ -48,7 +45,6 @@ typedef struct {
 	bool query_completed;
 	bool device_info_ready;
 	char device_name[32];
-	char protocol[16];
 	uint8_t fw_major;
 	uint8_t fw_minor;
 	uint8_t fw_revision;
