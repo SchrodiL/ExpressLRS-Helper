@@ -25,7 +25,7 @@ static const char *TAG = "theme";
 
 /* Built-in V2 layout: 4+16+25+25+8 = 78 bytes of fields, then six uint16
  * colours, no trailing padding. The browser packer must match this exactly. */
-_Static_assert(sizeof(v2_theme_cfg_t) == 90,
+_Static_assert(sizeof(v2_theme_cfg_t) == V2_THEME_BYTES_V1,
                "theme config must stay 90 bytes on the wire");
 /* V2_THEME_SCENE_COUNT is checked against the real enum in v2_ui.c, the only
  * file that can see scene_t. A check here would compare the macro with
@@ -33,11 +33,12 @@ _Static_assert(sizeof(v2_theme_cfg_t) == 90,
 
 static v2_theme_cfg_t s_cfg;
 static bool s_ready;
+static uint8_t s_ui_style;
 
 /* Host seam. The buffer is copied so the caller's array need not outlive the
  * call; without the copy a later v2_theme_init() would read a dead stack
- * frame if the caller forgot to reset the seam. */
-static uint8_t s_test_cfg[sizeof(v2_theme_cfg_t)];
+ * frame if the caller forgot to reset the seam. Sized for a v2 payload. */
+static uint8_t s_test_cfg[V2_THEME_BYTES_V2];
 static size_t s_test_len;
 
 /* Today's UI, byte for byte: the five main pages, no backgrounds, no dim,
@@ -45,7 +46,8 @@ static size_t s_test_len;
 static void install_defaults(void)
 {
     memset(&s_cfg, 0, sizeof(s_cfg));
-    s_cfg.version = 1;
+    s_cfg.version = V2_THEME_VERSION_V1;
+    s_ui_style = V2_THEME_UI_CLASSIC;
     s_cfg.page_count = 5;
     s_cfg.font_index = 0xFF;   /* built-in 5x7 */
 
@@ -72,16 +74,32 @@ static void install_defaults(void)
     s_cfg.color_text_dim = V2_G3;
 }
 
-/* Validate and install a payload. False leaves the caller's defaults intact. */
+/*
+ * Validate and install a payload. False leaves the caller's defaults intact.
+ *
+ * v1 is 90 bytes and has no style byte; v2 is 91 and its last byte selects the
+ * UI. Reading the style only for v2 is what keeps an old 90-byte payload
+ * rendering exactly as before.
+ */
 static bool apply_cfg(const uint8_t *payload, size_t len)
 {
-    if (payload == NULL || len < sizeof(v2_theme_cfg_t)) {
+    if (payload == NULL || len < V2_THEME_BYTES_V1) {
         return false;
     }
 
     v2_theme_cfg_t in;
     memcpy(&in, payload, sizeof(in));
-    if (in.version != 1) {
+
+    uint8_t style = V2_THEME_UI_CLASSIC;
+    if (in.version == V2_THEME_VERSION_V2) {
+        if (len < V2_THEME_BYTES_V2) {
+            return false;   /* claims v2 but the style byte is missing */
+        }
+        style = payload[V2_THEME_BYTES_V1];
+        if (style != V2_THEME_UI_CLASSIC && style != V2_THEME_UI_ELRS) {
+            return false;   /* unknown style: do not guess a layout */
+        }
+    } else if (in.version != V2_THEME_VERSION_V1) {
         return false;
     }
 
@@ -93,6 +111,7 @@ static bool apply_cfg(const uint8_t *payload, size_t len)
     }
 
     s_cfg = in;
+    s_ui_style = style;
     return true;
 }
 
@@ -206,12 +225,22 @@ v2_color_t v2_theme_color_text_dim(void)
     return s_cfg.color_text_dim;
 }
 
+uint8_t v2_theme_ui_style(void)
+{
+    return s_ui_style;
+}
+
 void v2_theme_test_set_cfg(const uint8_t *cfg, size_t len)
 {
-    if (cfg == NULL || len < sizeof(v2_theme_cfg_t)) {
+    if (cfg == NULL || len < V2_THEME_BYTES_V1) {
         s_test_len = 0;
         return;
     }
-    memcpy(s_test_cfg, cfg, sizeof(s_test_cfg));
-    s_test_len = len;
+    /*
+     * The seam buffer is one byte larger than the v1 struct so a v2 payload
+     * (struct + style byte) fits without truncating the style.
+     */
+    const size_t n = len < V2_THEME_BYTES_V2 ? len : V2_THEME_BYTES_V2;
+    memcpy(s_test_cfg, cfg, n);
+    s_test_len = n;
 }

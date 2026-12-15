@@ -199,11 +199,13 @@ export function createThemeModel(overrides = {}) {
     colors: { ...DEFAULT_COLORS, ...(overrides.colors ?? {}) },
     // 0xFF = built-in 5x7. Any other value is the V2_ASSET_FONT ordinal.
     fontIndex: Number.isInteger(overrides.fontIndex) ? overrides.fontIndex : 0xff,
+    // 0 = classic dark/orange layout, 1 = ELRS radio-tool layout.
+    uiStyle: Number.isInteger(overrides.uiStyle) ? overrides.uiStyle : 1,
   };
 
   function themeConfig() {
     return {
-      version: 1,
+      version: 2,
       pageCount: model.pageCount,
       quickRows: model.quickRows,
       pageOrder: model.pageOrder.slice(0, MAX_PAGE_ORDER),
@@ -212,6 +214,7 @@ export function createThemeModel(overrides = {}) {
       quickRowOrder: model.quickRowOrder.slice(0, MAX_QUICK_ROWS),
       fontIndex: model.fontIndex,
       colors: { ...model.colors },
+      uiStyle: model.uiStyle,
     };
   }
 

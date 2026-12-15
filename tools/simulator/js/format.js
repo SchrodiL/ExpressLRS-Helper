@@ -31,6 +31,9 @@ import {
 export { crc32 } from './bytes.js';
 export {
   THEME_BYTES,
+  THEME_BYTES_V1,
+  THEME_BYTES_V2,
+  UI_STYLE,
   packTheme,
   parseTheme,
 } from './theme-format.js';

@@ -218,6 +218,16 @@ int sim_key_code(const char *name);
 
 /* --------------------------------------------------------------- exports */
 
+/*
+ * Load the parameter fixture through the real parser. Returns the number of
+ * fields the cache accepted.
+ *
+ * Must run AFTER v2_ui_start(): that function memsets the UI state, so a
+ * parameter load before it would be thrown away. sim_boot() calls this in the
+ * right order; the export exists so a test can reload it.
+ */
+int load_params_fixture(void);
+
 __attribute__((export_name("sim_boot")))
 void sim_boot(void)
 {
@@ -256,6 +266,19 @@ void sim_boot(void)
     }
 
     v2_ui_start();
+
+    /*
+     * After the UI has initialised its state, which memset(&s) wipes. The
+     * firmware only resolves its name-matched rows (Rate, Power, Telem) once the
+     * parameter cache is loaded, so without this the device page shows "--".
+     */
+    load_params_fixture();
+    /*
+     * The device reaches this through the parameter-loaded event. With no event
+     * queue in the host, call it once so the name-matched rows (Rate, Power,
+     * Telem) resolve instead of showing "--".
+     */
+    v2_ui_refresh_dashboard();
 }
 
 /*
@@ -295,6 +318,10 @@ int sim_color_bg(void) { return v2_theme_color_bg(); }
 /* Which scene the firmware is showing, so the editor's page list can follow it. */
 __attribute__((export_name("sim_scene")))
 int sim_scene(void) { return (int)v2_ui_current_scene(); }
+
+/* The layout the firmware resolved from the theme (0 classic, 1 ELRS). */
+__attribute__((export_name("sim_ui_style")))
+int sim_ui_style(void) { return (int)v2_theme_ui_style(); }
 
 /* The rest of the palette, so a test can pin the defaults and prove a custom
  * theme reaches the UI instead of only being parsed. */

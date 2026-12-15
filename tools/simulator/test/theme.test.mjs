@@ -54,7 +54,8 @@ test('budget reports the 0xA0000 assets partition capacity', () => {
   assert.equal(CAPACITY, 0xa0000);
   assert.ok(budget.used > 0);
   assert.ok(budget.used < budget.capacity);
-  assert.deepEqual(budget.items[0], { name: 'theme', bytes: 90 });
+  assert.deepEqual(budget.items[0], { name: 'theme', bytes: THEME_BYTES });
+  assert.equal(THEME_BYTES, 91, 'the editor writes a v2 payload with the style byte');
 });
 
 test('addImage grows the budget and removeImage shrinks it again', () => {
@@ -159,7 +160,7 @@ test('buildContainer carries one THEME entry and one IMAGE entry per asset', () 
   const images = parsed.entries.filter((entry) => entry.type === ASSET_TYPE.IMAGE);
 
   assert.equal(themes.length, 1);
-  assert.equal(themes[0].data.length, 90);
+  assert.equal(themes[0].data.length, THEME_BYTES);
   assert.equal(images.length, model.assets.length);
   assert.equal(images.length, 2);
 
@@ -203,14 +204,14 @@ test('packed image payloads share one palette and decode to 240x135', () => {
   assert.ok(indices.some((value) => value > 0));
 });
 
-test('themeBytes is 90 bytes and parseTheme round-trips pageOrder', () => {
+test('themeBytes is a v2 payload and parseTheme round-trips pageOrder', () => {
   const model = createThemeModel();
   assert.deepEqual(model.pageOrder.slice(0, 6), [...DEFAULT_PAGE_ORDER]);
 
   model.setPageOrder([3, 2, 1, 0, 5, 4]);
   const bytes = model.themeBytes();
   assert.equal(bytes.length, THEME_BYTES);
-  assert.equal(bytes.length, 90);
+  assert.equal(bytes.length, 91);
 
   const parsed = parseTheme(bytes);
   assert.equal(parsed.pageCount, 6);

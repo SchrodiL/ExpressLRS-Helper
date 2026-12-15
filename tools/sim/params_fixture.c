@@ -170,9 +170,11 @@ static size_t build_field_frame(const sim_field_t *f, uint8_t *out)
 /*
  * Load the fixture through the real parser. Returns the number of fields the
  * cache accepted, so a test can assert all of them landed.
+ *
+ * Two callers: sim_boot(), which must run this after v2_ui_start (that function
+ * memsets the UI state), and the exported sim_load_params for tests.
  */
-__attribute__((export_name("sim_load_params")))
-int sim_load_params(void)
+int load_params_fixture(void)
 {
     crsf_params_init();
     crsf_params_start_load(MODULE_ID, FIELD_COUNT);
@@ -184,6 +186,12 @@ int sim_load_params(void)
     }
     crsf_params_end_load();
     return (int)crsf_params_get_count(MODULE_ID);
+}
+
+__attribute__((export_name("sim_load_params")))
+int sim_load_params(void)
+{
+    return load_params_fixture();
 }
 
 __attribute__((export_name("sim_params_loaded")))

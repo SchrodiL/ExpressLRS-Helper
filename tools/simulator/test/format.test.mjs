@@ -8,6 +8,9 @@ import {
   HEADER_BYTES,
   ENTRY_BYTES,
   THEME_BYTES,
+  THEME_BYTES_V1,
+  THEME_BYTES_V2,
+  UI_STYLE,
   crc32,
   packContainer,
   parseContainer,
@@ -150,7 +153,7 @@ test('parseContainer rejects bad magic and version', () => {
   assert.throws(() => parseContainer(badVersion), /version/i);
 });
 
-test('packTheme writes the 90-byte struct at the documented offsets', () => {
+test('packTheme writes the 90-byte v1 struct at the documented offsets', () => {
   const sceneBg = Array(25).fill(0xff);
   sceneBg[3] = 0x80 | 1; // animation-backed scene
   sceneBg[4] = 2; // static image index
@@ -158,6 +161,7 @@ test('packTheme writes the 90-byte struct at the documented offsets', () => {
   sceneDim[5] = 96;
 
   const cfg = {
+    version: 1,
     pageCount: 6,
     quickRows: 3,
     pageOrder: [2, 1, 0, 3, 4, 5],
@@ -175,7 +179,7 @@ test('packTheme writes the 90-byte struct at the documented offsets', () => {
   };
   const bytes = packTheme(cfg);
 
-  assert.equal(bytes.length, THEME_BYTES);
+  assert.equal(bytes.length, THEME_BYTES_V1);
   assert.equal(bytes.length, 90);
   assert.equal(bytes[0], 1);
   assert.equal(bytes[1], 6);
@@ -198,6 +202,7 @@ test('parseTheme returns the fields written by packTheme', () => {
   const sceneBg = Array(25).fill(0xff);
   sceneBg[0] = 0x80 | 7;
   const cfg = {
+    version: 1,
     pageCount: 6,
     quickRows: 8,
     pageOrder: [5, 4, 3, 2, 1, 0],
@@ -217,13 +222,22 @@ test('parseTheme returns the fields written by packTheme', () => {
   assert.deepEqual(parsed.sceneDim, Array(25).fill(32));
   assert.deepEqual(parsed.quickRowOrder, [0, 1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual(parsed.colors, { bg: 0, panel: 1, accent: 2, alert: 3, text: 4, textDim: 5 });
+  // A v1 payload has no style byte, so the parser reports the classic layout.
+  assert.equal(parsed.uiStyle, UI_STYLE.classic);
 });
 
 test('parseTheme rejects short and wrong-version payloads; fontIndex is accepted', () => {
   assert.throws(() => parseTheme(new Uint8Array(89)), /short/i);
 
-  const wrongVersion = packTheme({});
-  wrongVersion[0] = 2;
+  // Version 2 requires the trailing style byte, so a bare 90-byte payload that
+  // claims v2 is malformed rather than silently treated as classic.
+  const truncatedV2 = new Uint8Array(90);
+  truncatedV2[0] = 2;
+  assert.throws(() => parseTheme(truncatedV2), /style byte/i);
+
+  // An unknown version is rejected.
+  const wrongVersion = new Uint8Array(91);
+  wrongVersion[0] = 7;
   assert.throws(() => parseTheme(wrongVersion), /version/i);
 
   const withFont = packTheme({ fontIndex: 2 });
@@ -238,7 +252,10 @@ test('parseTheme rejects short and wrong-version payloads; fontIndex is accepted
 test('packContainer references the exported field sizes', () => {
   assert.equal(HEADER_BYTES, 28);
   assert.equal(ENTRY_BYTES, 40);
-  assert.equal(THEME_BYTES, 90);
+  // THEME_BYTES is what the editor writes by default: v2, struct plus style.
+  assert.equal(THEME_BYTES, THEME_BYTES_V2);
+  assert.equal(THEME_BYTES_V1, 90);
+  assert.equal(THEME_BYTES_V2, 91);
   assert.equal(ASSET_TYPE.ANIM, 3);
   assert.equal(ASSET_FORMAT.PAL4_RLE, 4);
 });

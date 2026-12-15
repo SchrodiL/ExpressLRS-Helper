@@ -17,3 +17,11 @@ void v2_ui_task(void *arg);
 /* The scene_t ordinal currently on screen (0 = splash, 5 = device, 7 = quick).
  * Lets a host mirror the device's page after a key press. */
 uint8_t v2_ui_current_scene(void);
+
+/*
+ * Re-resolve the dashboard's name-matched parameters (Rate, Power, Telem, Temp,
+ * Dynamic). The device reaches this through the parameter-loaded event; a host
+ * that injects a parameter tree directly has no event queue, so it calls this
+ * once after the cache is filled. No effect when the cache is empty.
+ */
+void v2_ui_refresh_dashboard(void);

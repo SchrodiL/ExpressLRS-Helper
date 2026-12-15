@@ -49,6 +49,7 @@ const elements = {
   assetCount: byId('assetCount'),
   emptyAssets: byId('emptyAssets'),
   bgSelect: byId('bgSelect'),
+  styleSelect: byId('styleSelect'),
   fitSelect: byId('fitSelect'),
   dimRange: byId('dimRange'),
   dimValue: byId('dimValue'),
@@ -435,6 +436,10 @@ function updateSceneHint() {
 function renderRightPanel() {
   const index = sceneIndexOf(activeSceneId);
 
+  if (elements.styleSelect) {
+    elements.styleSelect.value = String(model.uiStyle);
+  }
+
   elements.bgSelect.replaceChildren();
   elements.bgSelect.add(new Option(t('none'), String(NO_BG)));
   model.assets.forEach((asset, i) => {
@@ -741,6 +746,17 @@ elements.bgSelect.addEventListener('change', () => {
   renderPreview();
 });
 
+elements.styleSelect?.addEventListener('change', () => {
+  model.uiStyle = Number(elements.styleSelect.value);
+  saveProject();
+  /*
+   * The firmware parses its theme once at boot and v2_ui_start's memset cannot
+   * run again, so a layout change needs a fresh wasm instance rather than a
+   * redraw. Re-instantiating takes about a millisecond.
+   */
+  rebootSimulator();
+});
+
 elements.fitSelect.addEventListener('change', () => {
   model.setFit(elements.fitSelect.value);
   refreshAll();
@@ -753,6 +769,31 @@ elements.dimRange.addEventListener('input', () => {
   renderPreview();
   saveProject();
 });
+
+/*
+ * Throw away the wasm instance and boot a fresh one with the current theme.
+ * Needed after a layout change: the firmware reads the theme once at boot and
+ * cannot be reset in place (v2_ui_start's memset only runs once, and the
+ * background failure latch is permanent).
+ */
+async function rebootSimulator() {
+  if (simulatorState !== 'ready') return;
+  try {
+    const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
+    simulator = await Simulator.load(wasmUrl);
+    simulatorBooted = false;
+    simPage = -1;
+    activeSceneId = 'device';
+    renderMission();
+    renderRightPanel();
+    renderPreview();
+  } catch (error) {
+    simulatorState = 'failed';
+    simulatorError = error;
+    console.error('simulator reboot failed', error);
+    simStatus(t('simulatorUnavailable'));
+  }
+}
 
 document.querySelectorAll('.dpad').forEach((button) => {
   button.addEventListener('click', () => pressKey(button.dataset.key));

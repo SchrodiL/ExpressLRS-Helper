@@ -323,6 +323,14 @@ static bool s_bg_animating;       // an animation frame was painted last time
 
 static void draw_stredit(void);
 
+/*
+ * Forward declarations for the ELRS-style pages. They are defined before
+ * draw_device but use helpers declared further down, so the prototypes come
+ * first.
+ */
+static const char *quick_label(int row);
+static void quick_row_value(int row, char *out, size_t n);
+
 // ---------------------------------------------------------------- helpers
 
 static uint32_t now_ms(void)
@@ -1759,6 +1767,310 @@ static void format_baud(char *buf, size_t len, uint32_t baud)
     }
 }
 
+/*
+ * ============================ ELRS style =================================
+ *
+ * An optional look modelled on the official ExpressLRS radio tool: a header
+ * bar, a light page, dark labels on the left and values in accent-coloured
+ * chips on the right, with warnings in the alert colour.
+ *
+ * It is a separate draw path, not a variant of the classic one: the layout
+ * differs enough that sharing primitives would make both harder to read. Only
+ * draw_device, draw_quick and draw_model have it; the low-frequency settings
+ * pages keep the classic look, and v2_theme_ui_style() selects between them.
+ *
+ * Measured constraint that shapes every constant here: the built-in font
+ * advances 12 px per character at scale 1 (builtin_advance returns 2 * 6), so a
+ * 240 px row holds ~19 characters. The official layout is 480 px wide with a
+ * proportional font and does not fit; labels are kept short and the value
+ * column is capped.
+ */
+#define ELRS_HDR_H 19
+#define ELRS_ROW_H 15
+#define ELRS_ROW_TOP 22
+#define ELRS_LABEL_X 6
+#define ELRS_VALUE_RIGHT 232
+
+/* A hairline separator, dim enough to read as a rule rather than a border. */
+static void elrs_rule(int y)
+{
+    v2_display_hline(6, y, LCD_H_RES - 12, V2_G1);
+}
+
+static void elrs_header(const char *title, const char *right, bool live)
+{
+    v2_display_fill(0, 0, LCD_H_RES, ELRS_HDR_H, V2_PANEL);
+    int x = ELRS_LABEL_X;
+    if (live) {
+        /* a small "connected" pip, as the tool shows next to the device name */
+        v2_display_fill(x, 6, 7, 7, V2_GREEN);
+        x += 11;
+    }
+    v2_display_text(x, 3, title, 2, V2_WHITE);
+    if (right && right[0]) {
+        v2_display_text_right(234, 7, right, 1, V2_WHITE);
+    }
+}
+
+/*
+ * One list row. The selected row gets the tool's treatment: a tinted band and
+ * an outlined chip around the value. The chip is sized from the measured text
+ * width and clamped to the panel.
+ *
+ * A value wider than the column is drawn at scale 1 after dropping trailing
+ * characters, because the ring cannot shrink below the text and running past
+ * x=239 would clip the outline itself.
+ */
+static void elrs_row(int y, const char *label, const char *value, bool selected)
+{
+    if (selected) {
+        v2_display_fill(2, y - 1, LCD_H_RES - 4, ELRS_ROW_H - 1, V2_PANEL);
+    }
+    v2_display_text(ELRS_LABEL_X, y + 2, label, 1, selected ? V2_WHITE : V2_G3);
+
+    /*
+     * The value column starts where the label ends, so a long label cannot be
+     * overlapped by its value. 6 px of gap keeps them visually separate.
+     *
+     * The value is allowed to use everything from there to ELRS_VALUE_RIGHT.
+     * Shortening it earlier truncated "NORMAL" to "NORM", which reads as a
+     * different value; the ring still fits because it is clamped to 236.
+     */
+    const int label_w = v2_display_text_width(label, 1);
+    const int min_x = ELRS_LABEL_X + label_w + 6;
+
+    char text[24];
+    snprintf(text, sizeof(text), "%s", value);
+    const int room = ELRS_VALUE_RIGHT - min_x;
+    int max_chars = room / 12;
+    if (max_chars < 1) {
+        max_chars = 1;
+    }
+    if ((int)strlen(text) > max_chars) {
+        text[max_chars] = '\0';
+    }
+
+    const int vw = v2_display_text_width(text, 1);
+    const int vx = ELRS_VALUE_RIGHT - vw;
+    if (selected) {
+        int rx = vx - 4;
+        int rw = vw + 8;
+        if (rx < 2) {
+            rw += rx - 2;
+            rx = 2;
+        }
+        if (rx + rw > 236) {
+            rw = 236 - rx;
+        }
+        v2_display_fill(rx, y, rw, ELRS_ROW_H - 3, V2_ORANGE);
+        v2_display_fill(rx + 2, y + 2, rw - 4, ELRS_ROW_H - 7, V2_BG);
+        /* Drawn unclipped: the ring was sized to this exact text, and
+         * text_clip floors its character count, which would drop the last
+         * glyph of a value that just fits. */
+        v2_display_text(vx, y + 2, text, 1, V2_ORANGE);
+    } else {
+        v2_display_text(vx, y + 2, text, 1, V2_ORANGE);
+    }
+}
+
+/* Three outlined tiles along the bottom, captions centred by measurement. */
+static void elrs_tiles(const char *a, const char *b, const char *c)
+{
+    const int y = 106;
+    const int h = 26;
+    const int w = 74;
+    static const int xs[3] = { 4, 83, 162 };
+    const char *labels[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        v2_display_fill(xs[i], y, w, h, V2_BG);
+        v2_display_rect(xs[i], y, w, h, V2_ORANGE);
+        /*
+         * Measure, then centre, and shrink to scale 1 only if it fits. A tile is
+         * 74 px and a character is 12 px, so 6 characters (70 px) is the limit;
+         * text_clip would silently truncate to "TX..." instead.
+         */
+        int tw = v2_display_text_width(labels[i], 1);
+        if (tw > w - 4) {
+            /* Too wide for this tile: shorten rather than overflow the border. */
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%.6s", labels[i]);
+            tw = v2_display_text_width(buf, 1);
+            int tx = xs[i] + (w - tw) / 2;
+            if (tx < xs[i] + 2) tx = xs[i] + 2;
+            v2_display_text(tx, y + 9, buf, 1, V2_ORANGE);
+        } else {
+            int tx = xs[i] + (w - tw) / 2;
+            v2_display_text(tx, y + 9, labels[i], 1, V2_ORANGE);
+        }
+    }
+}
+
+/* Short, fixed captions for the six quick pages, in the tool's idiom. */
+static const char *elrs_quick_tag(int page)
+{
+    switch (page) {
+    case 0: return "RF LINK";
+    case 1: return "RF POWER";
+    case 2: return "RF MODE";
+    case 3: return "VTX";
+    case 4: return "WIFI/BLE";
+    case 5: return "BACKPACK";
+    default: return "RF";
+    }
+}
+
+/*
+ * Device page: the tool's "configuration" screen. Device name and link state
+ * in the header, the settings that matter at a glance as rows, model id in the
+ * tile strip so it stays reachable.
+ *
+ * No antenna icon here: the classic page draws one, and it would overlap the
+ * Antenna row this layout puts in the same place.
+ */
+static void draw_device_elrs(void)
+{
+    clear_page();
+    const bool ok = s.status.connected;
+
+    char right[24];
+    if (ok) {
+        snprintf(right, sizeof(right), "%s", s.rf_band);
+    } else {
+        strcpy(right, "NO LINK");
+    }
+    const char *name = (ok && s.status.device_name[0]) ? s.status.device_name : "NO MODULE";
+    /* The header is 19 px tall and holds scale 2 text; a long name is clipped
+     * by the same rule the classic page uses. */
+    char head[24];
+    snprintf(head, sizeof(head), "%.10s", name);
+    elrs_header(head, right, ok);
+
+    char rate[24] = "--";
+    char power[24] = "--";
+    char tlm[24] = "--";
+    char ant[24] = "--";
+    crsf_param_field_t f;
+    if (param_get(s.id_rate, &f)) param_value_text(&f, rate, sizeof(rate));
+    if (param_get(s.id_power, &f)) param_value_text(&f, power, sizeof(power));
+    if (param_get(s.id_tlm, &f)) param_value_text(&f, tlm, sizeof(tlm));
+    if (s.rf_ant < 5) {
+        static const char *const ants[] = { "Single", "AntDiv", "TrueDiv", "Gemini", "GemX" };
+        strcpy(ant, ants[s.rf_ant]);
+    }
+
+    elrs_row(ELRS_ROW_TOP, "Rate", rate, true);
+    elrs_rule(ELRS_ROW_TOP + ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + ELRS_ROW_H, "Power", power, false);
+    elrs_rule(ELRS_ROW_TOP + 2 * ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + 2 * ELRS_ROW_H, "Telem", tlm, false);
+    elrs_rule(ELRS_ROW_TOP + 3 * ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + 3 * ELRS_ROW_H, "Antenna", ant, false);
+
+    /* Model id as a tile, so it is visible without opening the model page. */
+    char model[8];
+    if (ok) {
+        snprintf(model, sizeof(model), "%02u", (unsigned)(crsf_driver_get_model_id() % 64));
+    } else {
+        strcpy(model, "--");
+    }
+    elrs_tiles("TX Power", "VTX", model);
+    draw_toast();
+}
+
+/*
+ * Quick page: the tool's per-category settings page. The three rows are the
+ * same ones the classic carousel shows, plus the selected value repeated large
+ * underneath, which is how the tool presents the control being changed.
+ */
+static void draw_quick_elrs(void)
+{
+    clear_page();
+    const int rows = s.quick_rows;
+    if (rows <= 0) {
+        s.hatch_w = 0;
+        elrs_header(elrs_quick_tag(s.quick_page), "", false);
+        draw_toast();
+        return;
+    }
+
+    char right[16];
+    snprintf(right, sizeof(right), "%d/%d", s.quick_page + 1, 6);
+    elrs_header(elrs_quick_tag(s.quick_page), right, false);
+
+    const int sel = s.quick_sel >= 0 && s.quick_sel < rows ? s.quick_sel : 0;
+
+    /* Up to three rows fit above the hero block; the selected row is always
+     * kept in the visible window, because a 135 px panel cannot scroll. */
+    const int visible = rows < 3 ? rows : 3;
+    int first = sel - 1;
+    if (first < 0) first = 0;
+    if (first + visible > rows) first = rows - visible;
+
+    for (int i = 0; i < visible; i++) {
+        const int row = first + i;
+        char val[24];
+        const int8_t keep = s.quick_sel;
+        s.quick_sel = (int8_t)row;   /* quick_row_value reads the selection */
+        quick_row_value(row, val, sizeof(val));
+        s.quick_sel = keep;
+        const int y = ELRS_ROW_TOP + i * ELRS_ROW_H;
+        elrs_row(y, quick_label(row), val, row == sel);
+        if (i + 1 < visible) {
+            elrs_rule(y + ELRS_ROW_H - 1);
+        }
+    }
+
+    /*
+     * Hero block: the selected control, repeated large. Sized to its content:
+     * a fixed 46 px box left the value floating in empty space for short values
+     * like "Off", and clipped tall ones.
+     */
+    char big[24];
+    quick_row_value(sel, big, sizeof(big));
+
+    int scale = 4;
+    while (scale > 2 && v2_display_text_width(big, scale) > LCD_H_RES - 28) {
+        scale--;
+    }
+    const int text_h = 7 * scale;
+    const int hy = 84;
+    const int box_h = text_h + 20;
+    v2_display_fill(6, hy, LCD_H_RES - 12, box_h, V2_BG);
+    v2_display_rect(6, hy, LCD_H_RES - 12, box_h, V2_G1);
+    v2_display_text(10, hy + 4, quick_label(sel), 1, V2_G3);
+    v2_display_text(10, hy + 14, big, scale, V2_ORANGE);
+
+    v2_display_text_right(234, 124, "<PAGE>", 1, V2_G4);
+    draw_toast();
+}
+
+/*
+ * Model page: two rows (id and match) in the same idiom, with the id shown
+ * large because that is the value being changed most often.
+ */
+static void draw_model_elrs(void)
+{
+    clear_page();
+    elrs_header("Model", "", s.status.connected);
+
+    char id[8];
+    snprintf(id, sizeof(id), "%02u", (unsigned)s.model_sel);
+    const bool id_sel = s.model_row == 0;
+
+    elrs_row(ELRS_ROW_TOP + 6, "ID", id, id_sel);
+    elrs_rule(ELRS_ROW_TOP + 6 + ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + 6 + ELRS_ROW_H, "Match", s.mm_opt ? "ON" : "OFF", !id_sel);
+
+    /* The id repeated large, as the tool shows the field under edit. */
+    v2_display_fill(6, 66, LCD_H_RES - 12, 52, V2_BG);
+    v2_display_rect(6, 66, LCD_H_RES - 12, 52, id_sel ? V2_ORANGE : V2_G1);
+    v2_display_text(12, 70, "MODEL ID", 1, V2_G3);
+    v2_display_text(12, 82, id, 5, id_sel ? V2_ORANGE : V2_WHITE);
+
+    elrs_tiles(id_sel ? "ID" : "Match", "Send", "Back");
+    draw_toast();
+}
+
 // Split a device name into at most max_lines rows of max_chars characters.
 static int wrap_name(const char *name, int max_chars, char out[][24], int max_lines)
 {
@@ -1807,6 +2119,10 @@ static int wrap_name(const char *name, int max_chars, char out[][24], int max_li
 
 static void draw_device(void)
 {
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_device_elrs();
+        return;
+    }
     clear_page();
     const bool module_ok = s.status.connected;
 
@@ -2775,6 +3091,10 @@ static void draw_quick_carousel(int rows)
 
 static void draw_quick(void)
 {
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_quick_elrs();
+        return;
+    }
     clear_page();
     // orange rule down the left edge: 6 px in, 4 px clear top and bottom,
     // 1 px wide
@@ -2836,6 +3156,10 @@ static void model_row_value(int row, char *out, size_t len)
 
 static void draw_model(void)
 {
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_model_elrs();
+        return;
+    }
     clear_page();
     // orange rule down the left edge, as on the settings pages
     v2_display_fill(6, 4, 1, LCD_V_RES - 8, V2_ORANGE);
@@ -6020,8 +6344,12 @@ void v2_ui_task(void *arg)
             s.toast[0] != '\0' && !time_due(now, s.toast_until);
         const bool hatch_flow = hatch_edit && s.hatch_w > 0 && !toast_up &&
                                 !s.slide_active && !val_anim && !row_anim;
+        // The antenna arc sweep is part of the classic device page. The ELRS
+        // layout has no icon there, so running the sweep would paint one on top
+        // of its Antenna row.
         const bool ant_flow =
-            s.scene == SC_DEVICE && s.status.connected && !s.slide_active;
+            s.scene == SC_DEVICE && s.status.connected && !s.slide_active &&
+            v2_theme_ui_style() != V2_THEME_UI_ELRS;
         // the gamepad stick dot glides between random targets
         const bool pad_flow =
             s.scene == SC_BLE && !s.slide_active && !toast_up &&
@@ -6164,6 +6492,17 @@ void v2_ui_task(void *arg)
 uint8_t v2_ui_current_scene(void)
 {
     return (uint8_t)s.scene;
+}
+
+void v2_ui_refresh_dashboard(void)
+{
+    if (!crsf_params_is_loaded(MODULE_ID)) {
+        return;
+    }
+    dashboard_scan();
+    quick_find_params();
+    model_find_match();
+    refresh_rf_info();
 }
 
 void v2_ui_start(void)

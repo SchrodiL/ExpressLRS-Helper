@@ -29,6 +29,9 @@ const DICTIONARIES = {
     simulatorUnavailable: 'Device simulation unavailable; showing the static preview',
 
     appearance: 'Scene background',
+    uiStyle: 'Layout',
+    styleElrs: 'ELRS radio tool',
+    styleClassic: 'Classic dark',
     assign: 'Background',
     none: 'None',
     fit: 'Fit',
@@ -110,6 +113,9 @@ const DICTIONARIES = {
     simulatorUnavailable: '设备模拟不可用，显示静态预览',
 
     appearance: '场景背景',
+    uiStyle: '布局',
+    styleElrs: 'ELRS 官方风格',
+    styleClassic: '经典深色',
     assign: '背景',
     none: '无',
     fit: '适配',

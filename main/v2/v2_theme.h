@@ -33,13 +33,31 @@ typedef uint16_t v2_color_t;
 #define V2_THEME_NO_BG 0xFF
 
 /*
+ * Payload versions. v1 is the 90-byte struct below. v2 appends one byte at
+ * offset 90 holding the UI style, so the whole v1 prefix stays byte-identical
+ * and an old firmware reading a v2 payload rejects it on version (falling back
+ * to its built-in defaults) rather than rendering something wrong.
+ */
+#define V2_THEME_VERSION_V1 1
+#define V2_THEME_VERSION_V2 2
+#define V2_THEME_BYTES_V1 90
+#define V2_THEME_BYTES_V2 91
+
+/* UI style byte in a v2 payload. */
+#define V2_THEME_UI_CLASSIC 0  /* the original dark/orange layout */
+#define V2_THEME_UI_ELRS 1     /* ELRS radio-tool look: header bar, list rows */
+
+/*
  * Wire layout shared with the browser packer (Task 10). Every field is a
  * uint8/uint16 with no implicit padding (the fourth byte, formerly reserved, now
  * carries the font index), so the
  * in-memory layout is the wire layout on ESP32-C3 and on the host.
+ *
+ * This is the v1 payload (90 bytes). A v2 payload is this struct followed by
+ * one ui_style byte (total 91); see V2_THEME_BYTES_V2.
  */
 typedef struct {
-    uint8_t  version;        /* must be 1 */
+    uint8_t  version;        /* V2_THEME_VERSION_V1 or _V2 */
     uint8_t  page_count;     /* <= V2_THEME_MAX_PAGES */
     uint8_t  quick_rows;     /* <= V2_THEME_MAX_QUICK */
     uint8_t  font_index;     /* V2_ASSET_FONT ordinal, 0xFF = built-in */
@@ -78,6 +96,10 @@ v2_color_t v2_theme_color_accent(void);
 v2_color_t v2_theme_color_alert(void);
 v2_color_t v2_theme_color_text(void);
 v2_color_t v2_theme_color_text_dim(void);
+
+/* V2_THEME_UI_CLASSIC when the payload did not carry a style (v1, or no
+ * theme). The UI picks its draw path from this. */
+uint8_t v2_theme_ui_style(void);
 
 /* Test seam: supply a payload instead of a real asset. Pass NULL to clear. */
 void v2_theme_test_set_cfg(const uint8_t *cfg, size_t len);

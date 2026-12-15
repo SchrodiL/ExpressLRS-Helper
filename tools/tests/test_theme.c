@@ -178,4 +178,67 @@ void test_theme(void)
     }
 
     v2_theme_test_set_cfg(NULL, 0);
+    v2_theme_init();
+
+    /* ---- v2 payload: the v1 prefix plus a style byte -------------------- */
+    /*
+     * The point of v2 is that the 90-byte prefix is unchanged: a v1 reader sees
+     * the same bytes it always did, and only the version byte says "look one
+     * byte further". These cases pin that contract.
+     */
+    {
+        uint8_t v2blob[V2_THEME_BYTES_V2];
+        v2_theme_cfg_t v2cfg;
+        memset(&v2cfg, 0, sizeof(v2cfg));
+        v2cfg.version = V2_THEME_VERSION_V2;
+        v2cfg.page_count = 3;
+        v2cfg.page_order[0] = 5;
+        v2cfg.page_order[1] = 6;
+        v2cfg.page_order[2] = 7;
+        v2cfg.color_accent = 0x1234;
+        memcpy(v2blob, &v2cfg, sizeof(v2cfg));
+        v2blob[V2_THEME_BYTES_V1] = V2_THEME_UI_ELRS;
+
+        v2_theme_test_set_cfg(v2blob, V2_THEME_BYTES_V2);
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_ELRS);
+        TEST_ASSERT(v2_theme_page_count() == 3);
+        TEST_ASSERT(v2_theme_page_at(0) == 5);
+        TEST_ASSERT(v2_theme_color_accent() == 0x1234);
+
+        /* same payload with the classic style byte */
+        v2blob[V2_THEME_BYTES_V1] = V2_THEME_UI_CLASSIC;
+        v2_theme_test_set_cfg(v2blob, V2_THEME_BYTES_V2);
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
+
+        /* v2 that is one byte short (no style) is rejected */
+        v2_theme_test_set_cfg(v2blob, V2_THEME_BYTES_V1);
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == false);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
+        TEST_ASSERT(v2_theme_page_count() == 5);
+
+        /* an unknown style is rejected rather than guessed */
+        memcpy(v2blob, &v2cfg, sizeof(v2cfg));
+        v2blob[V2_THEME_BYTES_V1] = 0x7F;
+        v2_theme_test_set_cfg(v2blob, V2_THEME_BYTES_V2);
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == false);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
+
+        /* a v1 payload never picks up a style, even if a byte follows it */
+        memcpy(v2blob, &v2cfg, sizeof(v2cfg));
+        v2blob[0] = V2_THEME_VERSION_V1;
+        v2blob[V2_THEME_BYTES_V1] = V2_THEME_UI_ELRS;
+        v2_theme_test_set_cfg(v2blob, V2_THEME_BYTES_V2);
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
+        TEST_ASSERT(v2_theme_page_count() == 3);
+    }
+
+    v2_theme_test_set_cfg(NULL, 0);
 }
