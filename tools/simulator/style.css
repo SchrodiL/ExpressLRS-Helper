@@ -151,12 +151,24 @@ h2 {
 .panel.center {
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  /*
+   * Not justify-content: center. The panel holds the canvas plus the page grid,
+   * and on a short window the content is taller than the panel; centring then
+   * pushes the top of the canvas above the viewport, where it is clipped and
+   * cannot be scrolled back.
+   *
+   * The column is a flex stack so the canvas shrinks when space runs out and the
+   * page grid keeps its size: a visible thumbnail strip matters more than a
+   * larger preview, and scrolling the panel would hide the thumbnails entirely.
+   */
+  justify-content: flex-start;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   background: transparent;
   border: 0;
   padding: 6px;
+  overflow: hidden;
+  min-height: 0;
 }
 
 .block + .block {
@@ -284,15 +296,29 @@ h2 {
   border-radius: 6px;
   box-shadow: 0 18px 50px rgb(0 0 0 / 45%);
   padding: 6px;
-  /* 974 - 2 border - 12 padding = 960 content px, exactly 4x the panel. */
-  width: min(100%, 974px);
+  /*
+   * The panel is 240x135 (16:9). Drive the size from whichever axis is tighter:
+   * the viewport height (leaving room for header, controls and thumbnails) and
+   * the centre column's width. aspect-ratio keeps the box in proportion, and
+   * flex:0 0 auto stops the column from shrinking it further - shrinking was
+   * what made the preview smaller than the thumbnails it was previewing.
+   *
+   * The width term subtracts the two side panels (270 + 330 + gaps) as a
+   * percentage of the viewport rather than a fixed 700px, so a narrow window
+   * does not collapse the preview to thumbnail size.
+   */
+  height: min(48vh, calc((100% - 8px) * 9 / 16));
+  width: auto;
+  aspect-ratio: 16 / 9;
+  max-width: 100%;
+  flex: 0 0 auto;
 }
 
 #preview {
   display: block;
   width: 100%;
-  height: auto;
-  aspect-ratio: 16 / 9;
+  height: 100%;
+  object-fit: contain;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   border-radius: 3px;
@@ -577,7 +603,18 @@ h2 {
  * drags a page itself to reorder it, and clicks one to preview it.
  */
 .mission-block {
-  margin-top: 18px;
+  margin-top: 0;
+  /*
+   * Fixed share of the panel: the thumbnail strip must stay visible when the
+   * window is short, so it does not shrink and the canvas above it does.
+   * Scrolling inside the block keeps all seven cards reachable.
+   */
+  flex: 0 0 auto;
+  width: min(100%, 974px);
+  max-height: 46vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
 }
 
 .mission-grid {
