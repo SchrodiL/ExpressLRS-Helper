@@ -288,6 +288,23 @@ int sim_page_at(int i) { return v2_theme_page_at((uint8_t)i); }
 __attribute__((export_name("sim_color_bg")))
 int sim_color_bg(void) { return v2_theme_color_bg(); }
 
+/* The rest of the palette, so a test can pin the defaults and prove a custom
+ * theme reaches the UI instead of only being parsed. */
+__attribute__((export_name("sim_theme_color_panel")))
+int sim_theme_color_panel(void) { return v2_theme_color_panel(); }
+
+__attribute__((export_name("sim_theme_color_accent")))
+int sim_theme_color_accent(void) { return v2_theme_color_accent(); }
+
+__attribute__((export_name("sim_theme_color_alert")))
+int sim_theme_color_alert(void) { return v2_theme_color_alert(); }
+
+__attribute__((export_name("sim_theme_color_text")))
+int sim_theme_color_text(void) { return v2_theme_color_text(); }
+
+__attribute__((export_name("sim_theme_color_text_dim")))
+int sim_theme_color_text_dim(void) { return v2_theme_color_text_dim(); }
+
 /* Run the real UI loop from t=0 to t=ms. Restarts the task, so call once. */
 /*
  * Advance the virtual clock to `ms`. v2_ui_task() resumes from wherever the

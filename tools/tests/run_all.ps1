@@ -30,7 +30,9 @@ if ($LASTEXITCODE -ne 0) { throw "golden render failed" }
 # The simulator runs the real firmware UI compiled to wasm. These tests drive
 # it: boot, keys, animation, stack discipline, and the CRSF parameter fixture.
 Write-Host "`n=== device simulator (real firmware in wasm) ==="
-node --test (Join-Path $root "tools\sim\test\sim.test.mjs")
+node --test (Join-Path $root "tools\sim\test\sim.test.mjs") `
+            (Join-Path $root "tools\sim\test\editor-simulator.test.mjs") `
+            (Join-Path $root "tools\sim\test\theme-palette.test.mjs")
 if ($LASTEXITCODE -ne 0) { throw "the wasm simulator misbehaves" }
 
 # The editor ships as an installable app, so "works with no network" is a

@@ -25,6 +25,8 @@ const DICTIONARIES = {
     pause: 'Pause',
     playing: 'Playing the quick carousel',
     paused: 'Preview paused',
+    simulatorReady: 'Live device simulation',
+    simulatorUnavailable: 'Device simulation unavailable; showing the static preview',
 
     appearance: 'Scene background',
     assign: 'Background',
@@ -104,6 +106,8 @@ const DICTIONARIES = {
     pause: '暂停',
     playing: '正在轮播快捷页面',
     paused: '预览已暂停',
+    simulatorReady: '实时设备模拟',
+    simulatorUnavailable: '设备模拟不可用，显示静态预览',
 
     appearance: '场景背景',
     assign: '背景',

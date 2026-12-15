@@ -8,6 +8,7 @@
 
 import { SCENES, drawScene } from './scenes.js';
 import { createRaster } from './raster.js';
+import { Simulator, paintPanel } from './simulator.js';
 import {
   FIT_MODES,
   NO_BG,
@@ -70,6 +71,42 @@ const FIT_LABEL = {
 
 const model = createThemeModel();
 const raster = createRaster(PANEL_W, PANEL_H);
+
+/*
+ * The device simulator runs the real firmware UI compiled to wasm. It owns the
+ * main preview; the Mission Control thumbnails keep using the JS raster because
+ * seven extra wasm instances would cost more than the thumbnails are worth.
+ *
+ * If the wasm cannot load, the preview falls back to the old static renderer
+ * rather than going blank: a preview that disagrees with the device is worse
+ * than no preview, but a broken editor is worse than both, and the fallback is
+ * visible in the status line.
+ */
+let simulator = null;
+let simulatorState = 'loading';   // loading | ready | failed
+let simulatorError = null;
+// The page the simulator is showing, in quick-page terms: -1 is the device page.
+let simPage = -1;
+
+function simStatus(text) {
+  if (elements.playStatus) elements.playStatus.textContent = text;
+}
+
+async function initSimulator() {
+  try {
+    simulator = await Simulator.load('vendor/ui.wasm');
+    simulator.boot(model.buildContainer());
+    simulatorState = 'ready';
+    simStatus(t('simulatorReady'));
+    renderPreview();
+  } catch (error) {
+    simulatorState = 'failed';
+    simulatorError = error;
+    console.error('simulator unavailable, falling back to the static preview', error);
+    simStatus(t('simulatorUnavailable'));
+    renderPreview();
+  }
+}
 const ctx = elements.canvas.getContext('2d', { alpha: false });
 const SCENE_BY_ID = new Map(SCENES.map((scene) => [scene.id, scene]));
 
@@ -123,6 +160,89 @@ function currentAnimFrame(entry) {
 }
 
 function renderPreview() {
+  if (simulatorState === 'ready' && simulator) {
+    renderSimulator();
+    return;
+  }
+  renderStaticPreview();
+}
+
+/*
+ * Drive the real firmware to the page the editor has selected, then paint the
+ * panel. The scene id maps to a quick page index; the device page is the home
+ * screen the firmware boots into.
+ */
+function renderSimulator() {
+  const targetPage = sceneIdToSimPage(activeSceneId);
+  try {
+    // Rebuild from a clean boot whenever the theme changed or the page is not
+    // reachable by stepping, because the firmware latches state (a failed
+    // scene_bg stays failed) and v2_ui_start only runs once.
+    if (simulator.pageCount !== model.pageOrder.slice(0, QUICK_PAGE_COUNT).length) {
+      simulator.boot(model.buildContainer());
+      simPage = -1;
+    }
+    if (targetPage !== simPage) {
+      simPage = navigateToPage(targetPage);
+    }
+    simulator.step(simulator.now + 16);
+    paintPanel(elements.canvas, simulator.readPanel());
+  } catch (error) {
+    simulatorState = 'failed';
+    simulatorError = error;
+    console.error('simulator step failed, falling back to the static preview', error);
+    simStatus(t('simulatorUnavailable'));
+    renderStaticPreview();
+  }
+}
+
+function sceneIdToSimPage(sceneId) {
+  if (sceneId === 'device') return -1;
+  if (sceneId.startsWith('quick')) {
+    const index = Number(sceneId.slice('quick'.length));
+    return Number.isFinite(index) ? index : -1;
+  }
+  // Pages the simulator cannot reach (model, binding, profile) show the device
+  // page: pretending otherwise would misrepresent the device.
+  return -1;
+}
+
+/*
+ * Step the firmware until it is showing `target`. Returns the page actually
+ * reached, so a failed navigation does not retry every frame.
+ */
+function navigateToPage(target) {
+  // LEFT/RIGHT walk the quick carousel; one press per step, with a short settle
+  // so the 200 ms dissolve finishes before the next press lands.
+  const SETTLE = 260;
+  let current = simPage;
+  let guard = 0;
+
+  if (target < 0) {
+    // Any page walks back to the device with a long LEFT, or by pressing LEFT
+    // once past the first page. Simplest reliable route: repeat LEFT.
+    while (current >= 0 && guard++ < 12) {
+      simulator.press('left', simulator.now + 20);
+      simulator.step(simulator.now + SETTLE);
+      current -= 1;
+      if (current < 0) break;
+    }
+    return current;
+  }
+
+  while (current !== target && guard++ < 12) {
+    const key = current < target ? 'right' : 'left';
+    simulator.press(key, simulator.now + 20);
+    simulator.step(simulator.now + SETTLE);
+    current += (key === 'right' ? 1 : -1);
+    if (current < -1) current = -1;
+    if (current > 8) break;
+  }
+  return current;
+}
+
+/* The pre-simulator renderer, kept as the fallback and for the thumbnails. */
+function renderStaticPreview() {
   const resolved = model.assetForBackground(model.sceneBgFor(activeSceneId));
   const dim = model.sceneDimFor(activeSceneId);
 
@@ -691,6 +811,10 @@ document.querySelectorAll('.lang-btn').forEach((button) => {
 refreshAll();
 // Signals the classic file:// fallback in index.html that modules did load.
 window.__themeEditorReady = true;
+
+// The simulator loads asynchronously and takes over the preview when ready; the
+// static renderer covers the gap, so the editor is never blank.
+initSimulator();
 
 
 /* ------------------------------------------------------------ persistence */

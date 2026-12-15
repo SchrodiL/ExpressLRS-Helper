@@ -32,6 +32,55 @@
 #include "v2_key.h"
 #include "v2_theme.h"
 
+/*
+ * The theme owns the palette, but this file historically painted with the
+ * constants from v2_display.h. Re-point the palette macros at the theme
+ * accessors so every existing call site keeps its name and gains theme
+ * support. v2_display.h still defines the stock values, which v2_theme.c
+ * installs as its defaults, so an absent theme renders exactly as before.
+ *
+ * G1/G2/G4 have no theme slot: they are the hairline separators and secondary
+ * text, derived from the text-dim colour so they follow the palette instead of
+ * fighting it. GREEN is a one-off "success" colour and is not in the palette.
+ *
+ * Everything here is a function call in a value position. That is safe because
+ * no colour macro appears in a static initialiser, a case label, sizeof, or the
+ * address-of operator anywhere in this file (checked exhaustively).
+ */
+#undef V2_BG
+#undef V2_PANEL
+#undef V2_WHITE
+#undef V2_ORANGE
+#undef V2_RED
+#undef V2_G3
+#undef V2_G1
+#undef V2_G2
+#undef V2_G4
+#define V2_BG      v2_theme_color_bg()
+#define V2_PANEL   v2_theme_color_panel()
+#define V2_WHITE   v2_theme_color_text()
+#define V2_ORANGE  v2_theme_color_accent()
+#define V2_RED     v2_theme_color_alert()
+#define V2_G3      v2_theme_color_text_dim()
+
+/*
+ * Dimmed derivations of the theme's dim text colour, in 5/6/5 channels. The
+ * ratios are the stock values against the stock G3, rounded to eighths so the
+ * default palette reproduces (26,26,32) / (60,60,70) / (76,76,88) closely; the
+ * golden framebuffer test is what pins that.
+ */
+static v2_color_t theme_dim(int num, int den)
+{
+    const v2_color_t c = v2_theme_color_text_dim();
+    const unsigned r = (unsigned)((c >> 11) & 0x1Fu) * (unsigned)num / (unsigned)den;
+    const unsigned g = (unsigned)((c >> 5) & 0x3Fu) * (unsigned)num / (unsigned)den;
+    const unsigned b = (unsigned)(c & 0x1Fu) * (unsigned)num / (unsigned)den;
+    return (v2_color_t)((r << 11) | (g << 5) | b);
+}
+#define V2_G1      theme_dim(52, 256)
+#define V2_G2      theme_dim(120, 256)
+#define V2_G4      theme_dim(152, 256)
+
 static const char *TAG = "ui";
 
 #define MODULE_ID 0xEE

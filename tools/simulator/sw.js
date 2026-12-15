@@ -63,6 +63,7 @@ const SHELL = [
   './js/rle.js',
   './js/scenes.js',
   './js/script-runner.js',
+  './js/simulator.js',
   './js/theme-format.js',
   './js/theme.js',
   './vendor/esptool-js-0.7.1.js',
