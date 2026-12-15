@@ -2,3 +2,12 @@
 
 // Start the new-board UI task (ST7789 240x135, five-way + SW3 mode switch).
 void v2_ui_start(void);
+
+/*
+ * Run the UI loop body. Exposed for the wasm simulator in tools/sim, which
+ * steps it against a virtual clock: it aborts a step by throwing out of
+ * vTaskDelay, then calls this again to resume. Safe to re-enter because the
+ * loop state is file-scope in v2_ui.c; the one-time boot setup is guarded.
+ * On the device this is the task entry point and is called exactly once.
+ */
+void v2_ui_task(void *arg);

@@ -5870,16 +5870,30 @@ static void poll_crsf(uint32_t now)
     }
 }
 
-static void v2_ui_task(void *arg)
+/*
+ * One iteration of the UI loop, exposed so the simulator can drive the real
+ * firmware with a virtual clock instead of a FreeRTOS scheduler.
+ *
+ * Re-entrancy is safe and load-bearing: the loop's whole state lives in the
+ * file-scope `s`, and the only thing that must not repeat is the one-time boot
+ * setup below. The host aborts a step by throwing from vTaskDelay, then calls
+ * this again to resume; without the `booted` guard the scene would snap back to
+ * the splash screen on every step. On the device xTaskCreate() calls it once.
+ */
+void v2_ui_task(void *arg)
 {
+    static bool booted;
     uint32_t now = now_ms();
-    s.scene = SC_SPLASH;
-    s.splash_until = now + V2_UI_SPLASH_MS;
-    s.last_draw_ms = now;
-    s.last_poll_ms = now;
-    s.last_hist_ms = now;
-    s.last_fps_ms = now;
-    s.last_input_ms = now;
+    if (!booted) {
+        booted = true;
+        s.scene = SC_SPLASH;
+        s.splash_until = now + V2_UI_SPLASH_MS;
+        s.last_draw_ms = now;
+        s.last_poll_ms = now;
+        s.last_hist_ms = now;
+        s.last_fps_ms = now;
+        s.last_input_ms = now;
+    }
 
     while (1) {
         now = now_ms();

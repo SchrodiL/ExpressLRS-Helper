@@ -27,6 +27,12 @@ Write-Host "`n=== golden framebuffer ==="
 powershell -File (Join-Path $root "tools\tests\golden\run_golden.ps1")
 if ($LASTEXITCODE -ne 0) { throw "golden render failed" }
 
+# The simulator runs the real firmware UI compiled to wasm. These tests drive
+# it: boot, keys, animation, stack discipline, and the CRSF parameter fixture.
+Write-Host "`n=== device simulator (real firmware in wasm) ==="
+node --test (Join-Path $root "tools\sim\test\sim.test.mjs")
+if ($LASTEXITCODE -ne 0) { throw "the wasm simulator misbehaves" }
+
 # The editor ships as an installable app, so "works with no network" is a
 # release requirement, not a nicety.
 Write-Host "`n=== installable shell static checks ==="

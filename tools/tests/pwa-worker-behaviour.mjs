@@ -221,9 +221,18 @@ try {
       const url = '${uncachedUrl}';
       const first = await fetch(url);
       await new Promise((r) => setTimeout(r, 400));
-      const cache = await caches.open('elrs-theme-v1');
-      const hit = await cache.match(url);
-      return { status: first.status, cached: !!hit, bytes: hit ? (await hit.text()).length : 0 };
+      // Search every cache the worker owns instead of naming one: the cache
+      // version is bumped whenever the precache list changes, and a hardcoded
+      // name turns that legitimate bump into a false failure.
+      const names = await caches.keys();
+      let hit = null;
+      for (const name of names) {
+        const cache = await caches.open(name);
+        const h = await cache.match(url);
+        if (h) { hit = h; break; }
+      }
+      return { status: first.status, cached: !!hit, bytes: hit ? (await hit.text()).length : 0,
+               caches: names };
     })()`);
     if (stored.status !== 200) fail(`the probe request failed: ${stored.status}`);
     if (!stored.cached || stored.bytes === 0) {
