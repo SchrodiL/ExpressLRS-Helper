@@ -290,28 +290,40 @@ h2 {
 
 /* ---------------------------------------------------------------- preview */
 
-.canvas-frame {
-  background: #000;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  box-shadow: 0 18px 50px rgb(0 0 0 / 45%);
-  padding: 6px;
-  /*
-   * The panel is 240x135 (16:9). Drive the size from whichever axis is tighter:
-   * the viewport height (leaving room for header, controls and thumbnails) and
-   * the centre column's width. aspect-ratio keeps the box in proportion, and
-   * flex:0 0 auto stops the column from shrinking it further - shrinking was
-   * what made the preview smaller than the thumbnails it was previewing.
-   *
-   * The width term subtracts the two side panels (270 + 330 + gaps) as a
-   * percentage of the viewport rather than a fixed 700px, so a narrow window
-   * does not collapse the preview to thumbnail size.
-   */
-  height: min(48vh, calc((100% - 8px) * 9 / 16));
-  width: auto;
-  aspect-ratio: 16 / 9;
-  max-width: 100%;
+/* ------------------------------------------------------- device shell */
+/*
+ * The preview sits inside a shell so it reads as the hardware, not as a web
+ * image: dark bezel around the 240x135 glass, and the five-way control the
+ * firmware responds to underneath.
+ */
+.device {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
   flex: 0 0 auto;
+  max-height: 100%;
+  min-height: 0;
+}
+
+.device-bezel {
+  background: #08080b;
+  border: 1px solid #2a2a32;
+  border-radius: 10px;
+  box-shadow:
+    0 18px 50px rgb(0 0 0 / 55%),
+    0 0 0 1px rgb(255 255 255 / 4%) inset;
+  padding: 10px;
+  /*
+   * Sized from the viewport, not from the parent: the parent is a centred flex
+   * column whose width is content-driven, so a percentage there is circular and
+   * collapsed the glass to 1:1 pixel size. 42vh leaves room for the header,
+   * the five-way and the status line; aspect-ratio keeps 240:135.
+   */
+  height: 42vh;
+  aspect-ratio: 16 / 9;
+  width: auto;
+  max-width: 100%;
 }
 
 #preview {
@@ -321,7 +333,55 @@ h2 {
   object-fit: contain;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
-  border-radius: 3px;
+  border-radius: 4px;
+  background: #000;
+}
+
+.device-controls {
+  display: grid;
+  grid-template-columns: repeat(3, 34px);
+  grid-template-rows: repeat(3, 34px);
+  gap: 2px;
+  justify-content: center;
+}
+
+.dpad {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+  color: #c8c8d4;
+  background: #16161c;
+  border: 1px solid #2e2e38;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 90ms ease, border-color 90ms ease;
+}
+
+.dpad:hover {
+  background: #1e1e26;
+  border-color: #464654;
+}
+
+.dpad:active {
+  background: #ff601c;
+  border-color: #ff601c;
+  color: #12121a;
+}
+
+.dpad-up    { grid-area: 1 / 2; }
+.dpad-left  { grid-area: 2 / 1; }
+.dpad-center{ grid-area: 2 / 2; border-radius: 50%; }
+.dpad-right { grid-area: 2 / 3; }
+.dpad-down  { grid-area: 3 / 2; }
+
+.device-status {
+  min-height: 1.2em;
+  font-size: 12px;
+  text-align: center;
 }
 
 .preview-controls {
@@ -597,36 +657,27 @@ h2 {
   }
 }
 
-/* ---------------------------------------------------- page grid ("mission") */
+/* ------------------------------------------------------- page order list */
 /*
- * Pages are shown as live 240x135 thumbnails, not as a list of tabs: the user
- * drags a page itself to reorder it, and clicks one to preview it.
+ * A vertical list, not a grid: it is the device's page order, so it reads
+ * top-to-bottom the way the carousel advances. The card matching what the
+ * screen currently shows is highlighted, and the list follows the screen (a key
+ * press moves the highlight) rather than the other way round.
  */
-.mission-block {
-  margin-top: 0;
-  /*
-   * Fixed share of the panel: the thumbnail strip must stay visible when the
-   * window is short, so it does not shrink and the canvas above it does.
-   * Scrolling inside the block keeps all seven cards reachable.
-   */
-  flex: 0 0 auto;
-  width: min(100%, 974px);
-  max-height: 46vh;
-  overflow-y: auto;
-  overflow-x: hidden;
-  min-height: 0;
-}
-
-.mission-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 12px;
+.page-order {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   margin-top: 10px;
 }
 
 .mission-card {
   position: relative;
-  padding: 6px;
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 7px;
   border: 1px solid var(--line, #2a2a32);
   border-radius: 8px;
   background: #0d0d11;
@@ -641,6 +692,7 @@ h2 {
 .mission-card.active {
   border-color: #ff601c;
   box-shadow: 0 0 0 1px #ff601c inset;
+  background: #16110d;
 }
 
 .mission-card.dragging {
@@ -649,25 +701,33 @@ h2 {
 
 .mission-card.drop-target {
   border-color: #8ad4ff;
-  transform: scale(1.03);
+  transform: scale(1.02);
 }
 
 .mission-card canvas {
   display: block;
-  width: 100%;
-  height: auto;
+  width: 96px;
+  height: 54px;
   image-rendering: pixelated;
   border-radius: 4px;
+  border: 1px solid #22222a;
 }
 
 .mission-label {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 12px;
-  color: #b9b9c6;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 13px;
+  color: #d4d4de;
+  overflow: hidden;
+}
+
+.mission-label > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .mission-badge {

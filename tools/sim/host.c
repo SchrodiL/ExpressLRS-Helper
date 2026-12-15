@@ -292,6 +292,10 @@ int sim_page_at(int i) { return v2_theme_page_at((uint8_t)i); }
 __attribute__((export_name("sim_color_bg")))
 int sim_color_bg(void) { return v2_theme_color_bg(); }
 
+/* Which scene the firmware is showing, so the editor's page list can follow it. */
+__attribute__((export_name("sim_scene")))
+int sim_scene(void) { return (int)v2_ui_current_scene(); }
+
 /* The rest of the palette, so a test can pin the defaults and prove a custom
  * theme reaches the UI instead of only being parsed. */
 __attribute__((export_name("sim_theme_color_panel")))

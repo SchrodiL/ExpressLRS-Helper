@@ -6156,6 +6156,16 @@ void v2_ui_task(void *arg)
     }
 }
 
+/**
+ * The scene the UI is showing right now, as the scene_t ordinal. Exposed for the
+ * simulator so its page list can follow the screen after a key press instead of
+ * guessing where navigation landed.
+ */
+uint8_t v2_ui_current_scene(void)
+{
+    return (uint8_t)s.scene;
+}
+
 void v2_ui_start(void)
 {
     gpio_config_t mode_cfg = {

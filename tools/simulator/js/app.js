@@ -41,7 +41,6 @@ let restoreFailed = false;
 const elements = {
   canvas: byId('preview'),
   pageGrid: byId('pageGrid'),
-  playToggle: byId('playToggle'),
   playStatus: byId('playStatus'),
   dropZone: byId('dropZone'),
   pickBtn: byId('pickBtn'),
@@ -121,10 +120,6 @@ const SCENE_BY_ID = new Map(SCENES.map((scene) => [scene.id, scene]));
 const QUICK_IDS = Array.from({ length: QUICK_PAGE_COUNT }, (_, i) => `quick${i}`);
 
 let activeSceneId = 'device';
-let playing = false;
-let playPage = 0;
-let lastTick = 0;
-let rafId = 0;
 let toastTimer = 0;
 
 /* ---------------------------------------------------------------- helpers */
@@ -232,18 +227,19 @@ function navigateToPage(target) {
   let guard = 0;
 
   if (target < 0) {
-    // Any page walks back to the device with a long LEFT, or by pressing LEFT
-    // once past the first page. Simplest reliable route: repeat LEFT.
-    while (current >= 0 && guard++ < 12) {
+    // Any page walks back to the device with repeated LEFT.
+    while (guard++ < 12) {
+      if (simulator.ex.sim_scene() === 5) break;   // SC_DEVICE
       simulator.press('left', simulator.now + 20);
       simulator.step(simulator.now + SETTLE);
-      current -= 1;
-      if (current < 0) break;
     }
-    return current;
+    return -1;
   }
 
-  while (current !== target && guard++ < 12) {
+  // Reach the target by stepping the carousel, then trust the firmware's own
+  // scene: a press that lands on a settings page means the walk overshot.
+  while (guard++ < 12) {
+    if (simulator.ex.sim_scene() === 7 && current === target) break;
     const key = current < target ? 'right' : 'left';
     simulator.press(key, simulator.now + 20);
     simulator.step(simulator.now + SETTLE);
@@ -336,10 +332,7 @@ function renderMission() {
 
     card.append(canvas, label);
 
-    card.addEventListener('click', () => {
-      if (playing) setPlaying(false);
-      setActiveScene(entry.id);
-    });
+    card.addEventListener('click', () => setActiveScene(entry.id));
 
     if (!entry.locked) {
       card.draggable = true;
@@ -481,13 +474,6 @@ function updateBudget() {
   elements.budgetTrack.setAttribute('aria-valuenow', String(used));
 }
 
-function updatePlayLabel() {
-  elements.playToggle.textContent = t(playing ? 'pause' : 'play');
-  elements.playToggle.classList.toggle('active', playing);
-  elements.playToggle.setAttribute('aria-pressed', String(playing));
-  elements.playStatus.textContent = playing ? t('playing') : '';
-}
-
 function applyStaticLabels() {
   document.querySelectorAll('[data-i18n]').forEach((node) => {
     node.textContent = t(node.dataset.i18n);
@@ -515,7 +501,6 @@ function refreshAll() {
   document.body.dataset.deviceBg = String(model.sceneBgFor('device'));
   saveProject();
   renderPreview();
-  updatePlayLabel();
 }
 
 /* ---------------------------------------------------------------- scene state */
@@ -530,38 +515,71 @@ function setActiveScene(sceneId) {
   renderPreview();
 }
 
-function setPlaying(next) {
-  playing = Boolean(next);
-  if (playing) {
-    const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
-    const currentPage = activeSceneId.startsWith('quick')
-      ? Number(activeSceneId.slice('quick'.length))
-      : -1;
-    const at = order.indexOf(currentPage);
-    playPage = at >= 0 ? at + 1 : 0;
-    lastTick = performance.now();
-    rafId = requestAnimationFrame(playStep);
-  } else if (rafId) {
-    cancelAnimationFrame(rafId);
-    rafId = 0;
+/*
+ * Press a five-way key. The firmware debounces, auto-repeats and long-presses
+ * on its own clock, so this only queues the press; then it steps the simulation
+ * and paints the result.
+ */
+function pressKey(key, holdMs) {
+  if (simulatorState !== 'ready' || !simulator) return;
+  try {
+    if (holdMs) simulator.press(key, simulator.now, holdMs);
+    else simulator.press(key, simulator.now);
+    /*
+     * Step past the press AND past the 200 ms dissolve. Advancing only the press
+     * left the panel frozen mid-transition: the firmware paints the reveal in
+     * strips over V2_UI_SLIDE_MS, so a short step shows a half-merged screen and
+     * it never completes until the next key.
+     */
+    simulator.step(simulator.now + 300);
+    paintPanel(elements.canvas, simulator.readPanel());
+
+    // Track the carousel position the way the firmware moves it, then let the
+    // page list follow the screen.
+    if (key === 'right' && simPage < QUICK_PAGE_COUNT - 1) simPage += 1;
+    if (key === 'left' && simPage >= 0) simPage -= 1;
+    if (simulator.ex.sim_scene() === 5) simPage = -1;   // back on the device page
+    syncActiveSceneFromSimulator();
+  } catch (error) {
+    simulatorState = 'failed';
+    simulatorError = error;
+    console.error('key press failed', error);
+    simStatus(t('simulatorUnavailable'));
   }
-  updatePlayLabel();
 }
 
 /*
- * Task 13 has no animation assets yet, so Play previews the quick carousel in
- * the configured page order. Task 13b can add per-asset frame playback here.
+ * The screen is the source of truth for which page is showing: after a key
+ * press the firmware may have moved, and the left-hand order list must follow
+ * it rather than the other way round. The scene ordinal comes from the firmware,
+ * not from the navigation code, so a page change the host did not initiate (the
+ * carousel wrapping, a long-press returning home) still lands here.
  */
-function playStep(now) {
-  rafId = 0;
-  if (!playing) return;
-  if (now - lastTick >= 1200) {
-    lastTick = now;
-    const page = model.pageOrder[playPage % QUICK_PAGE_COUNT];
-    playPage += 1;
-    setActiveScene(`quick${page}`);
+function syncActiveSceneFromSimulator() {
+  if (!simulator) return;
+  const scene = simulator.ex.sim_scene();
+  // 5 = SC_DEVICE, 7 = SC_QUICK. Anything else is a settings page the editor
+  // does not model; leave the highlight where it is rather than invent one.
+  let next = null;
+  if (scene === 5) {
+    next = 'device';
+  } else if (scene === 7) {
+    const page = simPageToSceneId(simPage);
+    if (page) next = page;
   }
-  rafId = requestAnimationFrame(playStep);
+  if (!next || next === activeSceneId) return;
+  activeSceneId = next;
+  document.querySelectorAll('.mission-card').forEach((card) => {
+    card.classList.toggle('active', card.dataset.scene === next);
+  });
+  renderRightPanel();
+}
+
+function simPageToSceneId(page) {
+  if (page < 0) return 'device';
+  const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
+  const id = order[page];
+  return id === undefined ? null : `quick${id}`;
 }
 
 /* ---------------------------------------------------------------- import */
@@ -736,7 +754,25 @@ elements.dimRange.addEventListener('input', () => {
   saveProject();
 });
 
-elements.playToggle.addEventListener('click', () => setPlaying(!playing));
+document.querySelectorAll('.dpad').forEach((button) => {
+  button.addEventListener('click', () => pressKey(button.dataset.key));
+});
+
+// Keyboard access: arrows and Enter drive the same five-way, so the preview is
+// usable without a mouse. Long-press with Shift for the firmware's long-press.
+document.addEventListener('keydown', (event) => {
+  const map = {
+    ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left',
+    ArrowRight: 'right', Enter: 'center', ' ': 'center',
+  };
+  const key = map[event.key];
+  if (!key) return;
+  // Do not steal keys from form controls.
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  event.preventDefault();
+  pressKey(key, event.shiftKey ? 900 : 0);
+});
 
 elements.pickBtn.addEventListener('click', () => elements.fileInput.click());
 

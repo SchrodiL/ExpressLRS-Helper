@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 // Start the new-board UI task (ST7789 240x135, five-way + SW3 mode switch).
 void v2_ui_start(void);
 
@@ -11,3 +13,7 @@ void v2_ui_start(void);
  * On the device this is the task entry point and is called exactly once.
  */
 void v2_ui_task(void *arg);
+
+/* The scene_t ordinal currently on screen (0 = splash, 5 = device, 7 = quick).
+ * Lets a host mirror the device's page after a key press. */
+uint8_t v2_ui_current_scene(void);
