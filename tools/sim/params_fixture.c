@@ -51,8 +51,12 @@ static const sim_field_t s_fields[] = {
       "10;20;30;40;45;50;60;70", "C" },
 
     /* --- page 2: RF mode ------------------------------------------------- */
-    { 7, PARAM_FIELD_SELECT, "RF BAND", 0, 0, 0,
-      "2.4GHz;915MHz;868MHz", NULL },
+    /*
+     * No "RF BAND" row here on purpose. refresh_rf_info() treats the presence of
+     * that parameter as proof of a dual-band module and prints "D.B."; a 2.4 GHz
+     * fixture should instead let it infer the band from PACKET RATE, which is
+     * what the real module does.
+     */
     { 8, PARAM_FIELD_SELECT, "PACKET RATE", 7, 0, 0,
       "25Hz;50Hz;100Hz;150Hz;200Hz;250Hz;500Hz;F500Hz;F1000Hz", NULL },
     { 9, PARAM_FIELD_SELECT, "ANTENNA MODE", 0, 0, 0,

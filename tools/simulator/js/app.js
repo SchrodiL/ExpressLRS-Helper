@@ -87,6 +87,9 @@ let simulatorState = 'loading';   // loading | ready | failed
 let simulatorError = null;
 // The page the simulator is showing, in quick-page terms: -1 is the device page.
 let simPage = -1;
+// Boot is expensive and the firmware cannot be reset, so it happens once per
+// theme change, not once per preview.
+let simulatorBooted = false;
 
 function simStatus(text) {
   if (elements.playStatus) elements.playStatus.textContent = text;
@@ -94,10 +97,14 @@ function simStatus(text) {
 
 async function initSimulator() {
   try {
-    simulator = await Simulator.load('vendor/ui.wasm');
-    simulator.boot(model.buildContainer());
+    // Resolve against the page, not this module: app.js lives in js/, so a bare
+    // 'vendor/ui.wasm' would resolve to js/vendor/ui.wasm and 404.
+    const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
+    simulator = await Simulator.load(wasmUrl);
     simulatorState = 'ready';
     simStatus(t('simulatorReady'));
+    // Booting is deferred to the first render so it happens once, with the
+    // theme the editor actually has.
     renderPreview();
   } catch (error) {
     simulatorState = 'failed';
@@ -175,16 +182,22 @@ function renderPreview() {
 function renderSimulator() {
   const targetPage = sceneIdToSimPage(activeSceneId);
   try {
-    // Rebuild from a clean boot whenever the theme changed or the page is not
-    // reachable by stepping, because the firmware latches state (a failed
-    // scene_bg stays failed) and v2_ui_start only runs once.
-    if (simulator.pageCount !== model.pageOrder.slice(0, QUICK_PAGE_COUNT).length) {
+    // Boot on first use, or when the theme changed: v2_ui_start runs once and
+    // the firmware latches state (a failed scene_bg stays failed), so a new
+    // theme needs a fresh instance rather than a reset.
+    if (!simulatorBooted) {
       simulator.boot(model.buildContainer());
+      // The firmware opens on a 1200 ms splash. Step past it so the first frame
+      // the user sees is the device page, not a blank splash.
+      simulator.step(1400);
       simPage = -1;
+      simulatorBooted = true;
     }
     if (targetPage !== simPage) {
       simPage = navigateToPage(targetPage);
     }
+    // Advance a frame so time-driven animation (antenna sweep, hatch flow) moves
+    // between calls.
     simulator.step(simulator.now + 16);
     paintPanel(elements.canvas, simulator.readPanel());
   } catch (error) {

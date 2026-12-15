@@ -225,6 +225,10 @@ void sim_boot(void)
     s_status.connected = true;
     s_status.device_info_ready = true;
     strcpy(s_status.device_name, "ELRS 2.4GHz TX");
+    /* The device page prints these; leaving them zero shows "FW 0.0.0". */
+    s_status.fw_major = 3;
+    s_status.fw_minor = 5;
+    s_status.fw_revision = 0;
     s_link.valid = true;
     s_link.uplink_lq = 100;
     s_link.uplink_rssi1 = 62;
