@@ -373,6 +373,64 @@ try {
     check('the stick responds again after the tab regains focus', recovered === 'center',
         `active: ${recovered}`);
 
+    /* --------------------------------------------- keyboard focus ring */
+    /*
+     * The five contacts are the keyboard and screen-reader path, and the knob
+     * paints after the buttons: the centre contact's ring would be covered by
+     * it. Count accent-coloured pixels around the centre, because the ring is a
+     * painted pixel, not a property. Idle there are none.
+     */
+    const ring = await evaluate(`(() => {
+        const joy = document.getElementById('joystick').getBoundingClientRect();
+        return {
+            x: Math.round(joy.left + joy.width / 2 - 24),
+            y: Math.round(joy.top + joy.height / 2 - 24),
+            width: 48, height: 48, scale: 1,
+        };
+    })()`);
+    const accentPixels = async () => {
+        const shot = await cdp.send('Page.captureScreenshot', { format: 'png', clip: ring });
+        return evaluate(`(async () => {
+            const image = new Image();
+            image.src = 'data:image/png;base64,${shot.data}';
+            await image.decode();
+            const canvas = document.createElement('canvas');
+            canvas.width = image.width;
+            canvas.height = image.height;
+            const context = canvas.getContext('2d');
+            context.drawImage(image, 0, 0);
+            const data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+            let count = 0;
+            for (let i = 0; i < data.length; i += 4) {
+                // The accent is #ff6a2c; allow for the ring's antialiased edge.
+                if (data[i] > 190 && data[i + 1] > 60 && data[i + 1] < 165 && data[i + 2] < 110) count++;
+            }
+            return count;
+        })()`);
+    };
+
+    // A pointer click was the last interaction, so Chrome would treat focus as
+    // pointer-driven. A real Tab user has keyboard modality; restore it.
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16, modifiers: 8 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 });
+    await evaluate(`document.activeElement?.blur()`);
+    await sleep(200);
+    const ringBefore = await accentPixels();
+    const focusState = await evaluate(`(() => {
+        const button = document.querySelector('#joystick .dpad-center');
+        button.focus();
+        return {
+            focused: document.activeElement === button,
+            visible: button.matches(':focus-visible'),
+        };
+    })()`);
+    await sleep(250);
+    const ringAfter = await accentPixels();
+    check('the focused centre contact paints its ring over the knob',
+        focusState.focused && focusState.visible && ringBefore < 20 && ringAfter > 100,
+        `${JSON.stringify(focusState)} accent pixels ${ringBefore} -> ${ringAfter}`);
+    await evaluate(`document.activeElement?.blur()`);
+
     /* ------------------------------------------------------------ errors */
     const errors = cdp.events
         .filter((event) => event.method === 'Runtime.exceptionThrown'
