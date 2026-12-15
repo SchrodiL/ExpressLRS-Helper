@@ -15,6 +15,7 @@ import {
   ASSET_FORMAT,
   ASSET_TYPE,
   THEME_BYTES,
+  UI_STYLE,
   packContainer,
   packTheme,
 } from './format.js';
@@ -23,6 +24,7 @@ import { medianCut } from './palette.js';
 import { quantize } from './quantize.js';
 import { rleEncode } from './rle.js';
 import { BG, G3, ORANGE, PANEL, RED, WHITE, createRaster } from './raster.js';
+import { rgb565 } from './color.js';
 
 export const CAPACITY = 0xa0000;
 export const PANEL_W = 240;
@@ -68,6 +70,29 @@ export const DEFAULT_COLORS = Object.freeze({
   text: WHITE,
   textDim: G3,
 });
+
+/*
+ * Palette for the ELRS radio-tool layout, from the official screenshots: dark
+ * blue header bar, light page, blue accent for values and chips, orange for
+ * warnings, dark ink for page text.
+ *
+ * The ELRS style is unusable with the classic black/orange palette (dark text
+ * on a dark header), so choosing the layout also chooses this palette. There is
+ * no colour picker in the editor yet, which is why switching layout has to set
+ * the colours itself.
+ */
+export const ELRS_COLORS = Object.freeze({
+  bg: rgb565(240, 242, 246),
+  panel: rgb565(24, 66, 108),
+  accent: rgb565(0, 106, 186),
+  alert: rgb565(214, 96, 16),
+  text: rgb565(26, 30, 36),
+  textDim: rgb565(128, 134, 144),
+});
+
+export function paletteForStyle(uiStyle) {
+  return uiStyle === UI_STYLE.elrs ? ELRS_COLORS : DEFAULT_COLORS;
+}
 
 /** Resolve a scene id to its firmware scene_t index. */
 export function sceneIndexOf(sceneId) {
@@ -184,6 +209,16 @@ function resolveAssignment(value) {
  * entries in sync so budget() and buildContainer() stay cheap.
  */
 export function createThemeModel(overrides = {}) {
+  /*
+   * New projects default to the ELRS layout. That is deliberate: the layout is
+   * not pinned to the firmware's absent-field default (which is classic, for
+   * old payloads); the editor always writes a v2 payload carrying an explicit
+   * style byte.
+   */
+  const style = (overrides.uiStyle === UI_STYLE.classic ||
+                 overrides.uiStyle === UI_STYLE.elrs)
+    ? overrides.uiStyle
+    : UI_STYLE.elrs;
   const model = {
     fit: normalizeFit(overrides.fit),
     assets: [],
@@ -196,12 +231,25 @@ export function createThemeModel(overrides = {}) {
     quickRowOrder: Array.from({ length: MAX_QUICK_ROWS }, (_, i) => i),
     quickRows: MAX_QUICK_ROWS,
     pageCount: QUICK_PAGE_COUNT,
-    colors: { ...DEFAULT_COLORS, ...(overrides.colors ?? {}) },
+    colors: { ...paletteForStyle(style), ...(overrides.colors ?? {}) },
     // 0xFF = built-in 5x7. Any other value is the V2_ASSET_FONT ordinal.
     fontIndex: Number.isInteger(overrides.fontIndex) ? overrides.fontIndex : 0xff,
     // 0 = classic dark/orange layout, 1 = ELRS radio-tool layout.
-    uiStyle: Number.isInteger(overrides.uiStyle) ? overrides.uiStyle : 1,
+    uiStyle: style,
   };
+
+  /*
+   * Switch layout and its matching palette together. The two are not
+   * independent in practice: the ELRS layout uses `panel` as a dark header and
+   * `text`/`bg` for contrast, which only works with the ELRS palette.
+   */
+  function setUiStyle(styleValue) {
+    if (styleValue !== UI_STYLE.classic && styleValue !== UI_STYLE.elrs) {
+      throw new RangeError(`unknown ui style ${styleValue}`);
+    }
+    model.uiStyle = styleValue;
+    model.colors = { ...paletteForStyle(styleValue) };
+  }
 
   function themeConfig() {
     return {
@@ -530,6 +578,7 @@ export function createThemeModel(overrides = {}) {
     fontOrdinalOf,
     setPageOrder,
     movePage,
+    setUiStyle,
     imageForBackground,
   });
   return model;

@@ -27,6 +27,21 @@ static const char *TAG = "theme";
  * colours, no trailing padding. The browser packer must match this exactly. */
 _Static_assert(sizeof(v2_theme_cfg_t) == V2_THEME_BYTES_V1,
                "theme config must stay 90 bytes on the wire");
+/*
+ * Pin every field offset the browser packer mirrors. sizeof alone would not
+ * notice two same-sized fields swapped, and a swap would silently break the
+ * wire contract with tools/simulator/js/theme-format.js.
+ */
+_Static_assert(offsetof(v2_theme_cfg_t, page_order) == 4, "page_order offset");
+_Static_assert(offsetof(v2_theme_cfg_t, scene_bg) == 20, "scene_bg offset");
+_Static_assert(offsetof(v2_theme_cfg_t, scene_dim) == 45, "scene_dim offset");
+_Static_assert(offsetof(v2_theme_cfg_t, quick_row_order) == 70,
+               "quick_row_order offset");
+_Static_assert(offsetof(v2_theme_cfg_t, color_bg) == 78, "color_bg offset");
+_Static_assert(offsetof(v2_theme_cfg_t, color_text_dim) == 88,
+               "color_text_dim offset");
+_Static_assert(offsetof(v2_theme_cfg_t, color_text_dim) + 2 == V2_THEME_BYTES_V1,
+               "colours must end the struct");
 /* V2_THEME_SCENE_COUNT is checked against the real enum in v2_ui.c, the only
  * file that can see scene_t. A check here would compare the macro with
  * itself and prove nothing. */

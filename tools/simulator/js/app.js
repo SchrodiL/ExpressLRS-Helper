@@ -85,14 +85,32 @@ const raster = createRaster(PANEL_W, PANEL_H);
 let simulator = null;
 let simulatorState = 'loading';   // loading | ready | failed
 let simulatorError = null;
-// The page the simulator is showing, in quick-page terms: -1 is the device page.
-let simPage = -1;
-// Boot is expensive and the firmware cannot be reset, so it happens once per
-// theme change, not once per preview.
+// Boot is expensive and the firmware cannot be reset, so a fresh instance is
+// created when the theme changes rather than once per preview.
 let simulatorBooted = false;
+let simRebootTimer = 0;
+let simRebootSeq = 0;
 
 function simStatus(text) {
   if (elements.playStatus) elements.playStatus.textContent = text;
+}
+
+/*
+ * The scene the firmware is showing: 'device', 'quickN' where N is the page id
+ * (not the carousel position), or null when the firmware is on a settings page
+ * the editor's list does not include.
+ *
+ * Reading this from the firmware is the point: a page change the host did not
+ * initiate - the carousel wrapping after LEFT, a long-press returning home -
+ * still produces the right scene id, instead of the host trying to reconstruct
+ * the arithmetic (which got the wrap wrong).
+ */
+function simSceneOnScreen() {
+  if (!simulator) return null;
+  const scene = simulator.ex.sim_scene();
+  if (scene === 5) return 'device';            // SC_DEVICE
+  if (scene === 7) return `quick${simulator.ex.sim_quick_page()}`;  // SC_QUICK
+  return null;
 }
 
 async function initSimulator() {
@@ -172,28 +190,29 @@ function renderPreview() {
 
 /*
  * Drive the real firmware to the page the editor has selected, then paint the
- * panel. The scene id maps to a quick page index; the device page is the home
- * screen the firmware boots into.
+ * panel. Page selection is a scene id; the firmware's own scene/pages decide
+ * whether the screen already matches, and keys are pressed to walk there.
  */
 function renderSimulator() {
-  const targetPage = sceneIdToSimPage(activeSceneId);
   try {
-    // Boot on first use, or when the theme changed: v2_ui_start runs once and
-    // the firmware latches state (a failed scene_bg stays failed), so a new
-    // theme needs a fresh instance rather than a reset.
     if (!simulatorBooted) {
       simulator.boot(model.buildContainer());
       // The firmware opens on a 1200 ms splash. Step past it so the first frame
       // the user sees is the device page, not a blank splash.
       simulator.step(1400);
-      simPage = -1;
       simulatorBooted = true;
     }
-    if (targetPage !== simPage) {
-      simPage = navigateToPage(targetPage);
+    const want = sceneIdToSimScene(activeSceneId);
+    if (simSceneOnScreen() !== want) {
+      if (!navigateToScene(want)) {
+        // Walking with keys did not reach the page (for example the firmware
+        // is on a settings page whose keys do not lead home). A fresh instance
+        // always boots to the device page, so ask for one and stop here.
+        scheduleSimulatorReboot();
+        return;
+      }
     }
-    // Advance a frame so time-driven animation (antenna sweep, hatch flow) moves
-    // between calls.
+    // Advance a frame so time-driven animation moves between calls.
     simulator.step(simulator.now + 16);
     paintPanel(elements.canvas, simulator.readPanel());
   } catch (error) {
@@ -205,50 +224,43 @@ function renderSimulator() {
   }
 }
 
-function sceneIdToSimPage(sceneId) {
-  if (sceneId === 'device') return -1;
+/* Scene ids the editor exposes map one to one onto firmware scenes; anything
+ * else (only reachable via a key press) falls back to the device page. */
+function sceneIdToSimScene(sceneId) {
+  if (sceneId === 'device') return 'device';
   if (sceneId.startsWith('quick')) {
-    const index = Number(sceneId.slice('quick'.length));
-    return Number.isFinite(index) ? index : -1;
+    const id = Number(sceneId.slice('quick'.length));
+    if (Number.isInteger(id) && id >= 0 && id < QUICK_PAGE_COUNT) return sceneId;
   }
-  // Pages the simulator cannot reach (model, binding, profile) show the device
-  // page: pretending otherwise would misrepresent the device.
-  return -1;
+  return 'device';
 }
 
 /*
- * Step the firmware until it is showing `target`. Returns the page actually
- * reached, so a failed navigation does not retry every frame.
+ * Walk to a scene with LEFT/RIGHT. Returns true when the firmware actually shows
+ * the target afterwards; the caller treats false as "needs a fresh boot".
+ *
+ * From any quick page LEFT steps back through the carousel and returns home from
+ * the first one; from the device page LEFT wraps to the last page, so the
+ * "go home" loop still converges. RIGHT from the device page enters the first
+ * carousel position and RIGHT then cycles through the configured order.
  */
-function navigateToPage(target) {
-  // LEFT/RIGHT walk the quick carousel; one press per step, with a short settle
-  // so the 200 ms dissolve finishes before the next press lands.
+function navigateToScene(target) {
   const SETTLE = 260;
-  let current = simPage;
   let guard = 0;
 
-  if (target < 0) {
-    // Any page walks back to the device with repeated LEFT.
-    while (guard++ < 12) {
-      if (simulator.ex.sim_scene() === 5) break;   // SC_DEVICE
-      simulator.press('left', simulator.now + 20);
-      simulator.step(simulator.now + SETTLE);
-    }
-    return -1;
-  }
-
-  // Reach the target by stepping the carousel, then trust the firmware's own
-  // scene: a press that lands on a settings page means the walk overshot.
-  while (guard++ < 12) {
-    if (simulator.ex.sim_scene() === 7 && current === target) break;
-    const key = current < target ? 'right' : 'left';
-    simulator.press(key, simulator.now + 20);
+  while (simSceneOnScreen() !== 'device' && guard++ < 12) {
+    simulator.press('left', simulator.now + 20);
     simulator.step(simulator.now + SETTLE);
-    current += (key === 'right' ? 1 : -1);
-    if (current < -1) current = -1;
-    if (current > 8) break;
   }
-  return current;
+  if (simSceneOnScreen() !== 'device') return false;
+  if (target === 'device') return true;
+
+  guard = 0;
+  while (simSceneOnScreen() !== target && guard++ < 12) {
+    simulator.press('right', simulator.now + 20);
+    simulator.step(simulator.now + SETTLE);
+  }
+  return simSceneOnScreen() === target;
 }
 
 /* The pre-simulator renderer, kept as the fallback and for the thumbnails. */
@@ -505,7 +517,10 @@ function refreshAll() {
   document.body.dataset.assets = String(model.assets.length);
   document.body.dataset.deviceBg = String(model.sceneBgFor('device'));
   saveProject();
-  renderPreview();
+  // This runs after every model change (fit, import, reorder, language).
+  // Re-booting the simulator is cheap and guarantees the live preview matches
+  // the current container; the current page is preserved.
+  scheduleSimulatorReboot();
 }
 
 /* ---------------------------------------------------------------- scene state */
@@ -528,22 +543,17 @@ function setActiveScene(sceneId) {
 function pressKey(key, holdMs) {
   if (simulatorState !== 'ready' || !simulator) return;
   try {
-    if (holdMs) simulator.press(key, simulator.now, holdMs);
+    const hold = holdMs || 0;
+    if (hold) simulator.press(key, simulator.now, hold);
     else simulator.press(key, simulator.now);
     /*
-     * Step past the press AND past the 200 ms dissolve. Advancing only the press
-     * left the panel frozen mid-transition: the firmware paints the reveal in
-     * strips over V2_UI_SLIDE_MS, so a short step shows a half-merged screen and
-     * it never completes until the next key.
+     * Step past the press, past the hold if there is one (a long press keeps
+     * the key down until holdMs has elapsed; stopping short left it stuck down
+     * for the next interaction), and past the 200 ms dissolve: advancing only
+     * the press left the panel frozen mid-transition.
      */
-    simulator.step(simulator.now + 300);
+    simulator.step(simulator.now + Math.max(300, hold + 200));
     paintPanel(elements.canvas, simulator.readPanel());
-
-    // Track the carousel position the way the firmware moves it, then let the
-    // page list follow the screen.
-    if (key === 'right' && simPage < QUICK_PAGE_COUNT - 1) simPage += 1;
-    if (key === 'left' && simPage >= 0) simPage -= 1;
-    if (simulator.ex.sim_scene() === 5) simPage = -1;   // back on the device page
     syncActiveSceneFromSimulator();
   } catch (error) {
     simulatorState = 'failed';
@@ -556,35 +566,20 @@ function pressKey(key, holdMs) {
 /*
  * The screen is the source of truth for which page is showing: after a key
  * press the firmware may have moved, and the left-hand order list must follow
- * it rather than the other way round. The scene ordinal comes from the firmware,
- * not from the navigation code, so a page change the host did not initiate (the
- * carousel wrapping, a long-press returning home) still lands here.
+ * it rather than the other way round.
  */
 function syncActiveSceneFromSimulator() {
   if (!simulator) return;
-  const scene = simulator.ex.sim_scene();
-  // 5 = SC_DEVICE, 7 = SC_QUICK. Anything else is a settings page the editor
-  // does not model; leave the highlight where it is rather than invent one.
-  let next = null;
-  if (scene === 5) {
-    next = 'device';
-  } else if (scene === 7) {
-    const page = simPageToSceneId(simPage);
-    if (page) next = page;
-  }
-  if (!next || next === activeSceneId) return;
-  activeSceneId = next;
+  const scene = simSceneOnScreen();
+  // A settings page (model, profile, ...) has no card in the list; clear the
+  // highlight instead of leaving an unrelated page marked as current.
   document.querySelectorAll('.mission-card').forEach((card) => {
-    card.classList.toggle('active', card.dataset.scene === next);
+    card.classList.toggle('active', card.dataset.scene === scene);
   });
-  renderRightPanel();
-}
-
-function simPageToSceneId(page) {
-  if (page < 0) return 'device';
-  const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
-  const id = order[page];
-  return id === undefined ? null : `quick${id}`;
+  if (scene && scene !== activeSceneId) {
+    activeSceneId = scene;
+    renderRightPanel();
+  }
 }
 
 /* ---------------------------------------------------------------- import */
@@ -743,18 +738,17 @@ elements.bgSelect.addEventListener('change', () => {
   model.assign(activeSceneId, value === NO_BG ? null : value);
   updateSceneHint();
   saveProject();
-  renderPreview();
+  // The firmware parses the container at boot; a background change needs a new
+  // instance or the live preview keeps showing the old theme.
+  scheduleSimulatorReboot();
 });
 
 elements.styleSelect?.addEventListener('change', () => {
-  model.uiStyle = Number(elements.styleSelect.value);
+  // Layout and palette go together: the ELRS layout is unreadable with the
+  // classic black/orange colours.
+  model.setUiStyle(Number(elements.styleSelect.value));
   saveProject();
-  /*
-   * The firmware parses its theme once at boot and v2_ui_start's memset cannot
-   * run again, so a layout change needs a fresh wasm instance rather than a
-   * redraw. Re-instantiating takes about a millisecond.
-   */
-  rebootSimulator();
+  scheduleSimulatorReboot();
 });
 
 elements.fitSelect.addEventListener('change', () => {
@@ -766,33 +760,43 @@ elements.dimRange.addEventListener('input', () => {
   const value = Number(elements.dimRange.value);
   model.setSceneDim(activeSceneId, value);
   elements.dimValue.textContent = String(value);
-  renderPreview();
   saveProject();
+  // Longer debounce: the slider fires many input events while dragging.
+  scheduleSimulatorReboot(160);
 });
 
 /*
- * Throw away the wasm instance and boot a fresh one with the current theme.
- * Needed after a layout change: the firmware reads the theme once at boot and
- * cannot be reset in place (v2_ui_start's memset only runs once, and the
- * background failure latch is permanent).
+ * Replace the wasm instance with a fresh one carrying the current theme, after
+ * a short debounce so dragging the dim slider does not reload on every event.
+ * The firmware reads the theme once at boot and cannot be reset in place
+ * (v2_ui_start's memset runs once, and the background failure latch is
+ * permanent), so any edit that changes the container needs a new instance.
+ *
+ * The current page is preserved: the fresh boot lands on the device page and
+ * renderPreview() then walks to activeSceneId.
  */
-async function rebootSimulator() {
-  if (simulatorState !== 'ready') return;
-  try {
-    const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
-    simulator = await Simulator.load(wasmUrl);
-    simulatorBooted = false;
-    simPage = -1;
-    activeSceneId = 'device';
-    renderMission();
-    renderRightPanel();
+function scheduleSimulatorReboot(delayMs = 70) {
+  if (simulatorState !== 'ready' || !simulator) {
     renderPreview();
-  } catch (error) {
-    simulatorState = 'failed';
-    simulatorError = error;
-    console.error('simulator reboot failed', error);
-    simStatus(t('simulatorUnavailable'));
+    return;
   }
+  clearTimeout(simRebootTimer);
+  const seq = ++simRebootSeq;
+  simRebootTimer = setTimeout(async () => {
+    try {
+      const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
+      const fresh = await Simulator.load(wasmUrl);
+      if (seq !== simRebootSeq) return;   // a newer edit superseded this one
+      simulator = fresh;
+      simulatorBooted = false;
+      renderPreview();
+    } catch (error) {
+      simulatorState = 'failed';
+      simulatorError = error;
+      console.error('simulator reboot failed', error);
+      simStatus(t('simulatorUnavailable'));
+    }
+  }, delayMs);
 }
 
 document.querySelectorAll('.dpad').forEach((button) => {
@@ -967,6 +971,8 @@ function saveProject() {
       quickRows: model.quickRows,
       sceneBg: model.sceneBg.slice(),
       sceneDim: model.sceneDim.slice(),
+      uiStyle: model.uiStyle,
+      colors: { ...model.colors },
       activeScene: activeSceneId,
       assets: model.assets.map((asset) => ({
         type: asset.entry.type,
@@ -1023,6 +1029,18 @@ function loadProject() {
     model.setRowOrder(doc.quickRowOrder, doc.quickRows || MAX_QUICK_ROWS);
     doc.sceneBg?.forEach((value, i) => { model.sceneBg[i] = value; });
     doc.sceneDim?.forEach((value, i) => { model.sceneDim[i] = value; });
+    /*
+     * Saved layout. A project saved before the layout existed has no uiStyle:
+     * it was authored with the classic look, so keep that rather than silently
+     * switching it to the new layout. (New projects default to ELRS.)
+     */
+    const style = (doc.uiStyle === 0 || doc.uiStyle === 1) ? doc.uiStyle : 0;
+    model.setUiStyle(style);
+    if (doc.colors && typeof doc.colors === 'object') {
+      for (const key of Object.keys(model.colors)) {
+        if (Number.isInteger(doc.colors[key])) model.colors[key] = doc.colors[key];
+      }
+    }
     if (doc.activeScene && SCENE_BY_ID.has(doc.activeScene)) {
       activeSceneId = doc.activeScene;
     }

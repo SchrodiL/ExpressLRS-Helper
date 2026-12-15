@@ -69,17 +69,29 @@
  * default palette reproduces (26,26,32) / (60,60,70) / (76,76,88) closely; the
  * golden framebuffer test is what pins that.
  */
-static v2_color_t theme_dim(int num, int den)
+/*
+ * Dimmed derivations of the theme's dim text colour, in 5/6/5 channels.
+ *
+ * The ratios are per channel, not one number: the stock G1/G2/G4 were picked
+ * by hand against the stock G3 (128,128,140), so their blue channel scales
+ * differently from red and green. With a single ratio the default palette came
+ * out 1 LSB low in blue (6339 instead of 6340), which is exactly the kind of
+ * "default look is unchanged" claim the tests exist to catch.
+ *
+ * These coefficients reproduce the historical G1/G2/G4 exactly when text_dim is
+ * the stock value, and still scale sensibly for a custom palette.
+ */
+static v2_color_t theme_dim(int nr, int ng, int nb)
 {
     const v2_color_t c = v2_theme_color_text_dim();
-    const unsigned r = (unsigned)((c >> 11) & 0x1Fu) * (unsigned)num / (unsigned)den;
-    const unsigned g = (unsigned)((c >> 5) & 0x3Fu) * (unsigned)num / (unsigned)den;
-    const unsigned b = (unsigned)(c & 0x1Fu) * (unsigned)num / (unsigned)den;
+    const unsigned r = (unsigned)((c >> 11) & 0x1Fu) * (unsigned)nr / 256u;
+    const unsigned g = (unsigned)((c >> 5) & 0x3Fu) * (unsigned)ng / 256u;
+    const unsigned b = (unsigned)(c & 0x1Fu) * (unsigned)nb / 256u;
     return (v2_color_t)((r << 11) | (g << 5) | b);
 }
-#define V2_G1      theme_dim(52, 256)
-#define V2_G2      theme_dim(120, 256)
-#define V2_G4      theme_dim(152, 256)
+#define V2_G1      theme_dim(48, 48, 64)
+#define V2_G2      theme_dim(121, 121, 121)
+#define V2_G4      theme_dim(152, 152, 168)
 
 static const char *TAG = "ui";
 
@@ -1005,9 +1017,64 @@ static void draw_value_right(int x_right, int y, const char *text, int min_x)
     v2_display_text_right(x_right, y, text, scale, V2_WHITE);
 }
 
+/*
+ * Perceived brightness, used only to pick a readable foreground for the ELRS
+ * header. The theme's six slots do not include an "on panel" colour: the light
+ * ELRS palette puts dark ink in `text` (for the page) and dark blue in `panel`
+ * (for the header), so painting header text with `text` gives a 1.6:1 contrast
+ * that is unreadable. Choosing between the two candidate foregrounds by
+ * contrast works for both the classic dark palette and a light one.
+ */
+static int elrs_luma(v2_color_t c)
+{
+    const int r = (int)((c >> 11) & 0x1Fu) * 255 / 31;
+    const int g = (int)((c >> 5) & 0x3Fu) * 255 / 63;
+    const int b = (int)(c & 0x1Fu) * 255 / 31;
+    return (r * 3 + g * 6 + b) / 10;
+}
+
+static v2_color_t elrs_on_panel(void)
+{
+    const v2_color_t p = v2_theme_color_panel();
+    const v2_color_t a = v2_theme_color_text();
+    const v2_color_t b = v2_theme_color_bg();
+    int da = elrs_luma(a) - elrs_luma(p);
+    int db = elrs_luma(b) - elrs_luma(p);
+    if (da < 0) da = -da;
+    if (db < 0) db = -db;
+    return da >= db ? a : b;
+}
+
+/* Blend two RGB565 colours by weight/256 of `a`. Used for the selection band, so
+ * it works as a light tint on a light page and a dark tint on a dark one. */
+static v2_color_t elrs_blend(v2_color_t a, v2_color_t b, int weight)
+{
+    const unsigned w = (weight < 0) ? 0u : (weight > 256 ? 256u : (unsigned)weight);
+    const unsigned ar = (a >> 11) & 0x1Fu, ag = (a >> 5) & 0x3Fu, ab = a & 0x1Fu;
+    const unsigned br = (b >> 11) & 0x1Fu, bg = (b >> 5) & 0x3Fu, bb = b & 0x1Fu;
+    const unsigned r = (ar * w + br * (256u - w)) >> 8;
+    const unsigned g = (ag * w + bg * (256u - w)) >> 8;
+    const unsigned bl = (ab * w + bb * (256u - w)) >> 8;
+    return (v2_color_t)((r << 11) | (g << 5) | bl);
+}
+
 static void draw_toast(void)
 {
     if (s.toast[0] == '\0' || time_due(now_ms(), s.toast_until)) {
+        return;
+    }
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        /*
+         * The ELRS layout owns the bottom of the screen with tiles or a hero
+         * block, and the classic toast bar covered 15 of 26 tile rows and the
+         * whole <PAGE> hint. A transient message takes over the header bar
+         * instead, which nothing else depends on for that second. Text colour
+         * is chosen for contrast against the panel: accent-on-panel is fine in
+         * the classic palette but weak on the ELRS dark-blue header.
+         */
+        v2_display_fill(0, 0, LCD_H_RES, 19, V2_PANEL);
+        v2_display_hline(0, 19, LCD_H_RES, V2_ORANGE);
+        v2_display_text_center(6, s.toast, 1, elrs_on_panel());
         return;
     }
     v2_display_fill(0, LCD_V_RES - 18, LCD_H_RES, 18, V2_PANEL);
@@ -1800,41 +1867,63 @@ static void elrs_rule(int y)
 static void elrs_header(const char *title, const char *right, bool live)
 {
     v2_display_fill(0, 0, LCD_H_RES, ELRS_HDR_H, V2_PANEL);
+    const v2_color_t ink = elrs_on_panel();
     int x = ELRS_LABEL_X;
     if (live) {
         /* a small "connected" pip, as the tool shows next to the device name */
         v2_display_fill(x, 6, 7, 7, V2_GREEN);
         x += 11;
     }
-    v2_display_text(x, 3, title, 2, V2_WHITE);
+    v2_display_text(x, 3, title, 2, ink);
     if (right && right[0]) {
-        v2_display_text_right(234, 7, right, 1, V2_WHITE);
+        v2_display_text_right(234, 7, right, 1, ink);
+    }
+}
+
+/*
+ * Four ascending signal bars, the active one bright: the header's ambient
+ * animation on the ELRS device page (the classic page has the antenna arc
+ * sweep, which the ELRS layout has no room for).
+ */
+static void elrs_signal_bars(int x, int y_base, int hi)
+{
+    const v2_color_t lit = elrs_on_panel();
+    const v2_color_t dim = elrs_blend(lit, v2_theme_color_panel(), 96);
+    for (int i = 0; i < 4; i++) {
+        const int h = 4 + i * 3;
+        v2_display_fill(x + i * 6, y_base - h, 4, h, i == hi ? lit : dim);
     }
 }
 
 /*
  * One list row. The selected row gets the tool's treatment: a tinted band and
- * an outlined chip around the value. The chip is sized from the measured text
- * width and clamped to the panel.
+ * an outlined chip around the value. While a value is being edited the chip is
+ * filled instead of outlined, so the screen says "you are editing" (the classic
+ * page uses an inverted chip plus a flowing hatch for the same thing).
  *
- * A value wider than the column is drawn at scale 1 after dropping trailing
- * characters, because the ring cannot shrink below the text and running past
- * x=239 would clip the outline itself.
+ * A value wider than the column is cut with a trailing ".." rather than
+ * silently, because a value that ends in "N" and one cut from "NORMAL" look
+ * alike otherwise.
  */
-static void elrs_row(int y, const char *label, const char *value, bool selected)
+static void elrs_row(int y, const char *label, const char *value, bool selected,
+                     bool editing, int vdx)
 {
     if (selected) {
-        v2_display_fill(2, y - 1, LCD_H_RES - 4, ELRS_ROW_H - 1, V2_PANEL);
+        /* Band starts at y, not y-1: y-1 is the separator rule of the row above,
+         * and painting over it made selected rows lose their top divider. */
+        v2_display_fill(2, y, LCD_H_RES - 4, ELRS_ROW_H - 1,
+                        elrs_blend(V2_ORANGE, V2_BG, 40));
     }
-    v2_display_text(ELRS_LABEL_X, y + 2, label, 1, selected ? V2_WHITE : V2_G3);
+    /*
+     * Label ink is the theme text colour for both selected and unselected rows.
+     * The dim colour reads at only ~3.3:1 on the light ELRS page, and the
+     * official tool uses full-contrast labels anyway.
+     */
+    v2_display_text(ELRS_LABEL_X, y + 2, label, 1, V2_WHITE);
 
     /*
      * The value column starts where the label ends, so a long label cannot be
      * overlapped by its value. 6 px of gap keeps them visually separate.
-     *
-     * The value is allowed to use everything from there to ELRS_VALUE_RIGHT.
-     * Shortening it earlier truncated "NORMAL" to "NORM", which reads as a
-     * different value; the ring still fits because it is clamped to 236.
      */
     const int label_w = v2_display_text_width(label, 1);
     const int min_x = ELRS_LABEL_X + label_w + 6;
@@ -1848,10 +1937,16 @@ static void elrs_row(int y, const char *label, const char *value, bool selected)
     }
     if ((int)strlen(text) > max_chars) {
         text[max_chars] = '\0';
+        if (max_chars >= 3) {
+            text[max_chars - 1] = '.';
+            text[max_chars - 2] = '.';
+        }
     }
 
     const int vw = v2_display_text_width(text, 1);
-    const int vx = ELRS_VALUE_RIGHT - vw;
+    int vx = ELRS_VALUE_RIGHT - vw + vdx;
+    if (vx < min_x) vx = min_x;
+    if (vx + vw > 236) vx = 236 - vw;
     if (selected) {
         int rx = vx - 4;
         int rw = vw + 8;
@@ -1863,11 +1958,13 @@ static void elrs_row(int y, const char *label, const char *value, bool selected)
             rw = 236 - rx;
         }
         v2_display_fill(rx, y, rw, ELRS_ROW_H - 3, V2_ORANGE);
-        v2_display_fill(rx + 2, y + 2, rw - 4, ELRS_ROW_H - 7, V2_BG);
-        /* Drawn unclipped: the ring was sized to this exact text, and
-         * text_clip floors its character count, which would drop the last
-         * glyph of a value that just fits. */
-        v2_display_text(vx, y + 2, text, 1, V2_ORANGE);
+        if (editing) {
+            /* inverted chip: the classic page's "being edited" cue */
+            v2_display_text(vx, y + 2, text, 1, V2_BG);
+        } else {
+            v2_display_fill(rx + 2, y + 2, rw - 4, ELRS_ROW_H - 7, V2_BG);
+            v2_display_text(vx, y + 2, text, 1, V2_ORANGE);
+        }
     } else {
         v2_display_text(vx, y + 2, text, 1, V2_ORANGE);
     }
@@ -1931,6 +2028,10 @@ static void draw_device_elrs(void)
 {
     clear_page();
     const bool ok = s.status.connected;
+    /* Name-matched rows come from the parameter cache. After a disconnect the
+     * firmware resets that cache but the ids stay set, and param_get() still
+     * returns a zeroed slot, which printed "0" instead of "--". */
+    const bool have_params = ok && crsf_params_is_loaded(MODULE_ID);
 
     char right[24];
     if (ok) {
@@ -1944,27 +2045,30 @@ static void draw_device_elrs(void)
     char head[24];
     snprintf(head, sizeof(head), "%.10s", name);
     elrs_header(head, right, ok);
+    if (ok) {
+        elrs_signal_bars(152, 16, (int)((now_ms() / V2_UI_ANT_STEP_MS) % 4));
+    }
 
     char rate[24] = "--";
     char power[24] = "--";
     char tlm[24] = "--";
     char ant[24] = "--";
     crsf_param_field_t f;
-    if (param_get(s.id_rate, &f)) param_value_text(&f, rate, sizeof(rate));
-    if (param_get(s.id_power, &f)) param_value_text(&f, power, sizeof(power));
-    if (param_get(s.id_tlm, &f)) param_value_text(&f, tlm, sizeof(tlm));
+    if (have_params && param_get(s.id_rate, &f)) param_value_text(&f, rate, sizeof(rate));
+    if (have_params && param_get(s.id_power, &f)) param_value_text(&f, power, sizeof(power));
+    if (have_params && param_get(s.id_tlm, &f)) param_value_text(&f, tlm, sizeof(tlm));
     if (s.rf_ant < 5) {
         static const char *const ants[] = { "Single", "AntDiv", "TrueDiv", "Gemini", "GemX" };
         strcpy(ant, ants[s.rf_ant]);
     }
 
-    elrs_row(ELRS_ROW_TOP, "Rate", rate, true);
+    elrs_row(ELRS_ROW_TOP, "Rate", rate, true, false, 0);
     elrs_rule(ELRS_ROW_TOP + ELRS_ROW_H - 1);
-    elrs_row(ELRS_ROW_TOP + ELRS_ROW_H, "Power", power, false);
+    elrs_row(ELRS_ROW_TOP + ELRS_ROW_H, "Power", power, false, false, 0);
     elrs_rule(ELRS_ROW_TOP + 2 * ELRS_ROW_H - 1);
-    elrs_row(ELRS_ROW_TOP + 2 * ELRS_ROW_H, "Telem", tlm, false);
+    elrs_row(ELRS_ROW_TOP + 2 * ELRS_ROW_H, "Telem", tlm, false, false, 0);
     elrs_rule(ELRS_ROW_TOP + 3 * ELRS_ROW_H - 1);
-    elrs_row(ELRS_ROW_TOP + 3 * ELRS_ROW_H, "Antenna", ant, false);
+    elrs_row(ELRS_ROW_TOP + 3 * ELRS_ROW_H, "Antenna", ant, false, false, 0);
 
     /* Model id as a tile, so it is visible without opening the model page. */
     char model[8];
@@ -1973,7 +2077,9 @@ static void draw_device_elrs(void)
     } else {
         strcpy(model, "--");
     }
-    elrs_tiles("TX Power", "VTX", model);
+    /* "TX Pwr" not "TX Power": a tile is 74 px, which is 6 characters, and
+     * "%.6s" cut "TX Power" to the mid-word fragment "TX Pow". */
+    elrs_tiles("TX Pwr", "VTX", model);
     draw_toast();
 }
 
@@ -1994,7 +2100,11 @@ static void draw_quick_elrs(void)
     }
 
     char right[16];
-    snprintf(right, sizeof(right), "%d/%d", s.quick_page + 1, 6);
+    if (s.quick_edit) {
+        strcpy(right, "EDIT");
+    } else {
+        snprintf(right, sizeof(right), "%d/%d", s.quick_page + 1, 6);
+    }
     elrs_header(elrs_quick_tag(s.quick_page), right, false);
 
     const int sel = s.quick_sel >= 0 && s.quick_sel < rows ? s.quick_sel : 0;
@@ -2006,39 +2116,62 @@ static void draw_quick_elrs(void)
     if (first < 0) first = 0;
     if (first + visible > rows) first = rows - visible;
 
+    /* UP/DOWN row slide and LEFT/RIGHT chip slide: the same timing the classic
+     * carousel uses, so a row change or a value change reads as movement rather
+     * than a jump. */
+    int rdy = 0;
+    const int row_el = (int)(now_ms() - s.quick_sel_ms);
+    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+        s.quick_sel_from != s.quick_sel) {
+        const int span = 40;
+        rdy = s.quick_row_dir * (span - (span * row_el) / V2_UI_VAL_MS);
+    }
+    int vdx = 0;
+    const int val_el = (int)(now_ms() - s.quick_val_ms);
+    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < V2_UI_VAL_MS) {
+        const int span = 26;
+        vdx = s.quick_val_dir * (span - (span * val_el) / V2_UI_VAL_MS);
+    }
+
     for (int i = 0; i < visible; i++) {
         const int row = first + i;
         char val[24];
-        const int8_t keep = s.quick_sel;
-        s.quick_sel = (int8_t)row;   /* quick_row_value reads the selection */
+        /*
+         * No temporary s.quick_sel mutation here: quick_row_value() already
+         * compares its row argument against s.quick_sel to decide which row
+         * shows the pending edit value. Setting s.quick_sel = row made every
+         * row take the edit branch while editing.
+         */
         quick_row_value(row, val, sizeof(val));
-        s.quick_sel = keep;
-        const int y = ELRS_ROW_TOP + i * ELRS_ROW_H;
-        elrs_row(y, quick_label(row), val, row == sel);
+        const int y = ELRS_ROW_TOP + i * ELRS_ROW_H + rdy;
+        const bool is_sel = (row == sel);
+        elrs_row(y, quick_label(row), val, is_sel, is_sel && s.quick_edit,
+                 is_sel ? vdx : 0);
         if (i + 1 < visible) {
             elrs_rule(y + ELRS_ROW_H - 1);
         }
     }
 
     /*
-     * Hero block: the selected control, repeated large. Sized to its content:
-     * a fixed 46 px box left the value floating in empty space for short values
-     * like "Off", and clipped tall ones.
+     * Hero block: the selected control, repeated large. It starts at y=70 so the
+     * box ends above the <PAGE> hint (y=124), and the value is clipped at the
+     * box edge: a 23-character option name otherwise ran to x=283.
      */
     char big[24];
     quick_row_value(sel, big, sizeof(big));
 
     int scale = 4;
-    while (scale > 2 && v2_display_text_width(big, scale) > LCD_H_RES - 28) {
+    while (scale > 1 && v2_display_text_width(big, scale) > LCD_H_RES - 28) {
         scale--;
     }
     const int text_h = 7 * scale;
-    const int hy = 84;
-    const int box_h = text_h + 20;
+    const int hy = 70;
+    const int box_h = text_h + 18;
     v2_display_fill(6, hy, LCD_H_RES - 12, box_h, V2_BG);
-    v2_display_rect(6, hy, LCD_H_RES - 12, box_h, V2_G1);
+    v2_display_rect(6, hy, LCD_H_RES - 12, box_h,
+                    s.quick_edit ? V2_ORANGE : V2_G1);
     v2_display_text(10, hy + 4, quick_label(sel), 1, V2_G3);
-    v2_display_text(10, hy + 14, big, scale, V2_ORANGE);
+    v2_display_text_clip(10 + vdx, hy + 14, LCD_H_RES - 8, big, scale, V2_ORANGE);
 
     v2_display_text_right(234, 124, "<PAGE>", 1, V2_G4);
     draw_toast();
@@ -2051,21 +2184,27 @@ static void draw_quick_elrs(void)
 static void draw_model_elrs(void)
 {
     clear_page();
-    elrs_header("Model", "", s.status.connected);
+    elrs_header("Model", s.model_edit ? "EDIT" : "", s.status.connected);
 
     char id[8];
     snprintf(id, sizeof(id), "%02u", (unsigned)s.model_sel);
     const bool id_sel = s.model_row == 0;
 
-    elrs_row(ELRS_ROW_TOP + 6, "ID", id, id_sel);
-    elrs_rule(ELRS_ROW_TOP + 6 + ELRS_ROW_H - 1);
-    elrs_row(ELRS_ROW_TOP + 6 + ELRS_ROW_H, "Match", s.mm_opt ? "ON" : "OFF", !id_sel);
+    elrs_row(ELRS_ROW_TOP, "ID", id, id_sel, s.model_edit && id_sel, 0);
+    elrs_rule(ELRS_ROW_TOP + ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + ELRS_ROW_H, "Match", s.mm_opt ? "ON" : "OFF",
+             !id_sel, s.model_edit && !id_sel, 0);
 
-    /* The id repeated large, as the tool shows the field under edit. */
-    v2_display_fill(6, 66, LCD_H_RES - 12, 52, V2_BG);
-    v2_display_rect(6, 66, LCD_H_RES - 12, 52, id_sel ? V2_ORANGE : V2_G1);
-    v2_display_text(12, 70, "MODEL ID", 1, V2_G3);
-    v2_display_text(12, 82, id, 5, id_sel ? V2_ORANGE : V2_WHITE);
+    /*
+     * The id repeated large, placed between the rows (ending y=51) and the
+     * tile strip (starting y=106): box y=58..99, label at 61, id (scale 4,
+     * 28 px tall) at 70..97. At scale 5 the digits reached y=116 and the tiles
+     * painted over their bottom third.
+     */
+    v2_display_fill(6, 58, LCD_H_RES - 12, 42, V2_BG);
+    v2_display_rect(6, 58, LCD_H_RES - 12, 42, id_sel ? V2_ORANGE : V2_G1);
+    v2_display_text(12, 61, "MODEL ID", 1, V2_G3);
+    v2_display_text(12, 70, id, 4, id_sel ? V2_ORANGE : V2_WHITE);
 
     elrs_tiles(id_sel ? "ID" : "Match", "Send", "Back");
     draw_toast();
@@ -6494,15 +6633,35 @@ uint8_t v2_ui_current_scene(void)
     return (uint8_t)s.scene;
 }
 
+/*
+ * Which quick page is showing (0 = RF Link, 1 = RF Power, 2 = RF Mode, ...).
+ * The carousel position is a separate thing: the theme's page order maps a
+ * position to a page id. A host that reads this gets the id directly, so it
+ * does not have to reconstruct the carousel arithmetic - which got the wrap
+ * wrong (LEFT from the device page jumps to the last page, not to none).
+ */
+uint8_t v2_ui_current_quick_page(void)
+{
+    return s.quick_page;
+}
+
 void v2_ui_refresh_dashboard(void)
 {
     if (!crsf_params_is_loaded(MODULE_ID)) {
         return;
     }
     dashboard_scan();
-    quick_find_params();
-    model_find_match();
+    /* Same guards as the firmware's parameter-loaded path: refreshing while an
+     * edit is active would throw away the pending value. */
+    if (!s.quick_edit) {
+        quick_find_params();
+    }
+    if (!s.model_edit) {
+        model_find_match();
+    }
     refresh_rf_info();
+    s.params_loaded = true;
+    s.params_rev = crsf_params_get_revision();
 }
 
 void v2_ui_start(void)

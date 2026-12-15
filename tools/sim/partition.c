@@ -3,10 +3,16 @@
  * host, so the container is parsed by the same code the device runs. Defining
  * ESP_PLATFORM therefore needs no #ifdef in the firmware - the simulator
  * supplies the partition instead of the test seam.
+ *
+ * The shim OWNS A COPY of the container. It used to keep the caller's pointer,
+ * and the JS loader frees its temporary buffer right after the call: every
+ * background or font lookup after that read freed wasm memory (the tests only
+ * passed because the freed bytes happened to still be intact).
  */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_err.h"
@@ -30,20 +36,41 @@ typedef struct {
 #define ESP_PARTITION_MMAP_DATA 0
 
 static esp_partition_t s_part;
-static const uint8_t *s_blob;
+static uint8_t *s_blob;
 static uint32_t s_len;
 
-/* Called by the host before v2_assets_init(). */
+/* Called by the host before v2_assets_init(). Copies the container so the
+ * caller may free its own buffer immediately. */
 void sim_partition_set(const uint8_t *blob, uint32_t len)
 {
-    s_blob = blob;
-    s_len = len;
+    free(s_blob);
+    s_blob = NULL;
+    s_len = 0;
+    if (blob != NULL && len > 0) {
+        s_blob = (uint8_t *)malloc(len);
+        if (s_blob != NULL) {
+            memcpy(s_blob, blob, len);
+            s_len = len;
+        }
+    }
     s_part.type = ESP_PARTITION_TYPE_DATA;
     s_part.subtype = 0x40;
     s_part.label = "assets";
     s_part.address = 0x360000;
-    s_part.size = len;
+    s_part.size = s_len;
     s_part.readonly = true;
+}
+
+/* The shim's copy, for a caller that needs to re-point v2_assets.c at it on a
+ * reload (see sim_load_assets in host.c). */
+const uint8_t *sim_partition_blob(void)
+{
+    return s_blob;
+}
+
+uint32_t sim_partition_len(void)
+{
+    return s_len;
 }
 
 const esp_partition_t *esp_partition_find_first(esp_partition_type_t type,

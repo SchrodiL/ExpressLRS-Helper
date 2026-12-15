@@ -324,3 +324,29 @@ test('removing a font keeps the theme font index pointing at a real font', () =>
   const f1Now = model.assets.findIndex((a) => a.name === 'f1');
   assert.equal(model.fontOrdinalOf(f1Now), 0);
 });
+
+test('the layout style and its palette are chosen together', () => {
+  // A new project defaults to the ELRS layout (a deliberate default; the
+  // firmware's absent-field default is classic for old payloads).
+  const model = createThemeModel();
+  assert.equal(model.uiStyle, 1);
+  assert.equal(model.themeBytes()[90], 1);
+  // The default case has to be usable with the ELRS palette, so panel is the
+  // dark blue header, not the classic near-black.
+  assert.notDeepEqual(model.colors, createThemeModel({ uiStyle: 0 }).colors);
+
+  model.setUiStyle(0);
+  assert.equal(model.uiStyle, 0);
+  assert.equal(model.themeBytes()[90], 0);
+  const classic = model.colors;
+
+  model.setUiStyle(1);
+  assert.equal(model.uiStyle, 1);
+  assert.equal(model.themeBytes()[90], 1);
+  assert.notDeepEqual(model.colors, classic);
+
+  assert.throws(() => model.setUiStyle(2), /ui style/i);
+  // A bad override falls back to the default rather than storing something the
+  // firmware would reject.
+  assert.equal(createThemeModel({ uiStyle: 7 }).uiStyle, 1);
+});

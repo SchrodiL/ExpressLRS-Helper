@@ -100,7 +100,9 @@ test('stepping does not leak the wasm stack', async () => {
     ex.sim_boot();
     ex.sim_clear_script();
     const base = ex.__stack_pointer.value;
-    for (let t = 16; t <= 3000; t += 16) step(t);
+    // 3000 actual step() calls (each advancing 16 ms of virtual time), not
+    // 3000 ms of virtual time: the leak is per call, ~1360 bytes.
+    for (let i = 1; i <= 3000; i++) step(i * 16);
     assert.equal(ex.__stack_pointer.value, base,
         'stack pointer drifted, so a step leaked its frames');
 });
@@ -108,6 +110,86 @@ test('stepping does not leak the wasm stack', async () => {
 test('the parameter fixture loads through the real CRSF parser', async () => {
     const { ex } = await boot();
     const n = ex.sim_load_params();
-    assert.ok(n >= 20, `expected the 27-field fixture, parser accepted ${n}`);
+    assert.equal(n, 26, `the ELRS 3.x fixture has 26 fields, parser accepted ${n}`);
     assert.equal(ex.sim_params_loaded(), 1);
+});
+
+/* ---- container lifetime and reload ---------------------------------------- */
+
+const base = new URL('../../simulator/js/', import.meta.url).href;
+const { packContainer } = await import(base + 'format.js');
+const { packTheme } = await import(base + 'theme-format.js');
+
+function themeContainer({ style = 1, pages = 6, version = 2, sceneBg } = {}) {
+    const theme = packTheme({
+        version, pageCount: pages, quickRows: 3, fontIndex: 0xff,
+        pageOrder: [0, 1, 2, 3, 4, 5],
+        sceneBg: sceneBg ?? new Array(25).fill(0xff),
+        sceneDim: new Array(25).fill(0),
+        quickRowOrder: [0, 1, 2],
+        colors: { bg: 0, panel: 0x0841, accent: 0xfb20, alert: 0xf800,
+                  text: 0xef7d, textDim: 0x8410 },
+        uiStyle: style,
+    });
+    return packContainer([{ type: 0, format: 0, name: 'theme', data: theme }]);
+}
+
+test('the simulator owns its copy of the container (no use-after-free)', async () => {
+    /*
+     * sim_load_assets used to keep the caller's wasm heap pointer, and the JS
+     * loader frees that buffer immediately. Every later background lookup then
+     * read freed memory; the old tests passed only because the freed bytes
+     * happened to stay intact. Overwrite them to prove the copy exists.
+     */
+    const { ex, step, panel } = await boot();
+    ex.sim_boot();
+    ex.sim_clear_script();
+    // scene_bg = 0x00 (image 0) makes the UI walk the asset table every frame.
+    const blob = themeContainer({ sceneBg: new Array(25).fill(0x00) });
+    const ptr = ex.malloc(blob.length);
+    new Uint8Array(ex.memory.buffer, ptr, blob.length).set(blob);
+    assert.equal(ex.sim_load_assets(ptr, blob.length), 1);
+    ex.free(ptr);
+
+    // Reclaim the freed block and poison it.
+    const ptr2 = ex.malloc(blob.length);
+    assert.equal(ptr2, ptr, 'the allocator should hand back the same block');
+    new Uint8Array(ex.memory.buffer, ptr2, blob.length).fill(0xff);
+
+    step(2000);   // must not trap: the shim parses its own copy
+    const lit = panel().reduce((n, v) => n + (v !== 0 ? 1 : 0), 0);
+    assert.ok(lit > 1000, `panel should still draw after the caller buffer was freed (lit=${lit})`);
+});
+
+test('reloading a container in one instance replaces the theme', async () => {
+    /*
+     * v2_assets_init() skips its mmap on every call after the first (static
+     * s_mapped), so a second sim_load_assets() used to parse the old buffer and
+     * report success even for a corrupt container.
+     */
+    const { ex, step } = await boot();
+    ex.sim_boot();
+    ex.sim_clear_script();
+    const load = (blob) => {
+        const ptr = ex.malloc(blob.length);
+        new Uint8Array(ex.memory.buffer, ptr, blob.length).set(blob);
+        const ok = ex.sim_load_assets(ptr, blob.length);
+        ex.free(ptr);
+        return ok;
+    };
+
+    assert.equal(load(themeContainer({ style: 1, pages: 6 })), 1);
+    assert.equal(ex.sim_ui_style(), 1);
+    assert.equal(ex.sim_page_count(), 6);
+
+    assert.equal(load(themeContainer({ style: 0, pages: 3 })), 1);
+    assert.equal(ex.sim_ui_style(), 0, 'the second container was ignored');
+    assert.equal(ex.sim_page_count(), 3, 'the second container was ignored');
+
+    // A corrupt container in the same instance must now be rejected.
+    const bad = themeContainer({ style: 1, pages: 6 });
+    bad[12] ^= 0xff;   // CRC byte
+    assert.equal(load(bad), 0, 'a corrupt container was accepted from stale state');
+    assert.equal(ex.sim_page_count(), 3, 'page count changed after a rejected load');
+    step(1500);
 });

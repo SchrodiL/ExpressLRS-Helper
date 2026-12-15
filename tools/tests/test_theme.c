@@ -101,17 +101,98 @@ void test_theme(void)
     TEST_ASSERT(v2_theme_page_at(0) == 1);
     TEST_ASSERT(v2_theme_scene_bg(1) == 0xFF);
 
-    /* an unknown version is rejected and defaults are installed */
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.version = 2;
-    cfg.page_count = 2;
-    cfg.page_order[0] = 2;
-    memcpy(blob, &cfg, sizeof(cfg));
-    v2_theme_test_set_cfg(blob, sizeof(cfg));
-    v2_theme_init();
-    TEST_ASSERT(v2_theme_ready() == false);
-    TEST_ASSERT(v2_theme_page_count() == 5);
-    TEST_ASSERT(v2_theme_page_at(0) == 1);
+    /*
+     * An unknown version is rejected and defaults are installed. Version 2 with
+     * a 90-byte payload is a *different* case (a v2 that is missing its style
+     * byte) and is covered above; this originally used version 2 and so never
+     * exercised the unknown-version branch at all.
+     */
+    for (int bad_ver = 0; bad_ver <= 3; bad_ver += 3) {
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.version = (uint8_t)bad_ver;
+        cfg.page_count = 2;
+        cfg.page_order[0] = 2;
+        memcpy(blob, &cfg, sizeof(cfg));
+        v2_theme_test_set_cfg(blob, sizeof(cfg));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == false);
+        TEST_ASSERT(v2_theme_page_count() == 5);
+        TEST_ASSERT(v2_theme_page_at(0) == 1);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
+    }
+    {
+        uint8_t bad_blob[91];
+        memset(bad_blob, 0, sizeof(bad_blob));
+        bad_blob[0] = 255;
+        v2_theme_test_set_cfg(bad_blob, sizeof(bad_blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == false);
+        TEST_ASSERT(v2_theme_page_count() == 5);
+    }
+
+    /* trailing bytes are ignored, for v1 and v2 alike */
+    {
+        uint8_t long_blob[200];
+        memset(long_blob, 0, sizeof(long_blob));
+        long_blob[0] = V2_THEME_VERSION_V1;
+        long_blob[1] = 2;
+        long_blob[4] = 5;
+        v2_theme_test_set_cfg(long_blob, sizeof(long_blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_page_count() == 2);
+        TEST_ASSERT(v2_theme_page_at(0) == 5);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
+
+        memset(long_blob, 0, sizeof(long_blob));
+        long_blob[0] = V2_THEME_VERSION_V2;
+        long_blob[1] = 2;
+        long_blob[4] = 6;
+        long_blob[V2_THEME_BYTES_V1] = V2_THEME_UI_ELRS;
+        v2_theme_test_set_cfg(long_blob, sizeof(long_blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_page_at(0) == 6);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_ELRS);
+
+        /* a 92-byte v2 payload also works: one trailing byte */
+        v2_theme_test_set_cfg(long_blob, V2_THEME_BYTES_V2 + 1);
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_ELRS);
+    }
+
+    /* a 91-byte payload with a v2 version but invalid style is rejected */
+    {
+        uint8_t sblob[91];
+        memset(sblob, 0, sizeof(sblob));
+        sblob[0] = V2_THEME_VERSION_V2;
+        sblob[V2_THEME_BYTES_V1] = 2;
+        v2_theme_test_set_cfg(sblob, sizeof(sblob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == false);
+        TEST_ASSERT(v2_theme_page_count() == 5);
+    }
+
+    /* the seam is primed with an ELRS payload, then a 90-byte v1 overwrites it:
+     * the stale style byte at 90 must not be read */
+    {
+        uint8_t v2blob[V2_THEME_BYTES_V2];
+        memset(v2blob, 0, sizeof(v2blob));
+        v2blob[0] = V2_THEME_VERSION_V2;
+        v2blob[V2_THEME_BYTES_V1] = V2_THEME_UI_ELRS;
+        v2_theme_test_set_cfg(v2blob, sizeof(v2blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_ELRS);
+
+        uint8_t v1blob[V2_THEME_BYTES_V1];
+        memset(v1blob, 0, sizeof(v1blob));
+        v1blob[0] = V2_THEME_VERSION_V1;
+        v2_theme_test_set_cfg(v1blob, sizeof(v1blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
+    }
 
     /* page_count above the array size is clamped, not trusted */
     memset(&cfg, 0, sizeof(cfg));

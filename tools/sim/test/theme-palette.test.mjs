@@ -54,7 +54,21 @@ test('the default palette is the historical one', async () => {
     assert.equal(ex.sim_theme_color_text_dim(), rgb565(128, 128, 140));
 });
 
-test('a custom accent reaches the panel', async () => {
+test('the default palette is what the panel is actually drawn with', async () => {
+    /*
+     * The accessor checks above pass even if the UI ignored the theme and used
+     * the stock macros. Check the rendered panel contains the stock colours.
+     */
+    const { panel } = await boot(null);
+    const px = panel();
+    const count = (c) => px.reduce((n, v) => n + (v === c ? 1 : 0), 0);
+    assert.ok(count(rgb565(0, 0, 0)) > 1000, 'black page background expected');
+    assert.ok(count(rgb565(255, 96, 28)) > 500, 'stock orange accent expected on the panel');
+    assert.ok(count(rgb565(238, 238, 242)) > 1000, 'stock text colour expected on the panel');
+    assert.ok(count(rgb565(128, 128, 140)) > 100, 'stock dim text expected on the panel');
+});
+
+test('a custom accent reaches the panel and replaces the stock one', async () => {
     const { Simulator } = await import('../../simulator/js/simulator.js');
     const { packContainer } = await import('../../simulator/js/format.js');
     const { packTheme } = await import('../../simulator/js/theme-format.js');
@@ -85,6 +99,9 @@ test('a custom accent reaches the panel', async () => {
     const px = sim.readPanel();
     const hits = px.reduce((n, v) => n + (v === accent ? 1 : 0), 0);
     assert.ok(hits > 100, `the theme accent must appear on the panel, found ${hits} px`);
+    // If the UI still used the stock macro, the stock orange would be there too.
+    const stock = px.reduce((n, v) => n + (v === rgb565(255, 96, 28) ? 1 : 0), 0);
+    assert.equal(stock, 0, `stock orange still painted (${stock} px) - the UI ignored the theme`);
 });
 
 test('without a theme the built-in palette is used, not zeroes', async () => {

@@ -32,7 +32,10 @@ const COLOR_KEYS = ['bg', 'panel', 'accent', 'alert', 'text', 'textDim'];
  */
 export function packTheme(cfg = {}) {
   const version = u8(cfg.version ?? 2, 'theme.version');
-  const withStyle = version >= 2;
+  if (version !== 1 && version !== 2) {
+    throw new RangeError(`theme.version must be 1 or 2 (got ${version})`);
+  }
+  const withStyle = version === 2;
   const out = new Uint8Array(withStyle ? THEME_BYTES_V2 : THEME_BYTES_V1);
   out[0] = version;
   out[1] = u8(cfg.pageCount ?? 0, 'theme.pageCount');
@@ -54,7 +57,11 @@ export function packTheme(cfg = {}) {
   });
 
   if (withStyle) {
-    out[THEME_BYTES_V1] = u8(cfg.uiStyle ?? UI_STYLE.classic, 'theme.uiStyle');
+    const style = cfg.uiStyle ?? UI_STYLE.classic;
+    if (style !== UI_STYLE.classic && style !== UI_STYLE.elrs) {
+      throw new RangeError(`theme.uiStyle must be 0 or 1 (got ${style})`);
+    }
+    out[THEME_BYTES_V1] = style;
   }
   return out;
 }
@@ -74,6 +81,17 @@ export function parseTheme(bytes) {
     colors[key] = readU16(src, 78 + index * 2);
   });
 
+  let uiStyle = UI_STYLE.classic;
+  if (version >= 2) {
+    uiStyle = src[THEME_BYTES_V1];
+    // The firmware rejects a payload with an unknown style outright (falling
+    // back to its built-in defaults). The parser matches that: accepting it
+    // here would let the editor treat a theme as valid that the device ignores.
+    if (uiStyle !== UI_STYLE.classic && uiStyle !== UI_STYLE.elrs) {
+      throw new RangeError(`unknown theme style ${uiStyle}`);
+    }
+  }
+
   return {
     version,
     pageCount: src[1],
@@ -84,6 +102,6 @@ export function parseTheme(bytes) {
     sceneDim: Array.from(src.subarray(45, 70)),
     quickRowOrder: Array.from(src.subarray(70, 78)),
     colors,
-    uiStyle: version >= 2 ? src[THEME_BYTES_V1] : UI_STYLE.classic,
+    uiStyle,
   };
 }

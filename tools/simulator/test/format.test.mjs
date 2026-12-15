@@ -249,6 +249,39 @@ test('parseTheme rejects short and wrong-version payloads; fontIndex is accepted
   assert.doesNotThrow(() => parseTheme(longer));
 });
 
+test('parseTheme reads the v2 style byte and rejects unknown styles', () => {
+  /*
+   * The firmware accepts only 0 and 1 and rejects the whole payload otherwise.
+   * If the parser ignored the style byte, every v2 payload would report classic
+   * and the firmware would disagree; that mutation previously stayed green.
+   */
+  const elrs = packTheme({ version: 2, uiStyle: UI_STYLE.elrs });
+  assert.equal(parseTheme(elrs).uiStyle, UI_STYLE.elrs);
+
+  const classic = packTheme({ version: 2, uiStyle: UI_STYLE.classic });
+  assert.equal(parseTheme(classic).uiStyle, UI_STYLE.classic);
+
+  const bad = packTheme({ version: 2, uiStyle: UI_STYLE.elrs });
+  bad[90] = 2;
+  assert.throws(() => parseTheme(bad), /style/i);
+
+  bad[90] = 0x7f;
+  assert.throws(() => parseTheme(bad), /style/i);
+
+  // A v1 payload has no style byte and reports classic.
+  assert.equal(parseTheme(packTheme({ version: 1 })).uiStyle, UI_STYLE.classic);
+});
+
+test('packTheme refuses versions and styles outside the contract', () => {
+  assert.throws(() => packTheme({ version: 0 }), /version/i);
+  assert.throws(() => packTheme({ version: 3 }), /version/i);
+  assert.throws(() => packTheme({ version: 2, uiStyle: 2 }), /uiStyle/i);
+  assert.throws(() => packTheme({ version: 2, uiStyle: -1 }), /uiStyle/i);
+  // Only 1 and 2 are valid versions.
+  assert.equal(packTheme({ version: 1 }).length, 90);
+  assert.equal(packTheme({ version: 2 }).length, 91);
+});
+
 test('packContainer references the exported field sizes', () => {
   assert.equal(HEADER_BYTES, 28);
   assert.equal(ENTRY_BYTES, 40);

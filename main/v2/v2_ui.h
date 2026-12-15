@@ -18,6 +18,10 @@ void v2_ui_task(void *arg);
  * Lets a host mirror the device's page after a key press. */
 uint8_t v2_ui_current_scene(void);
 
+/* The quick page id showing right now (0 RF Link .. 5 Backpack). Only
+ * meaningful while v2_ui_current_scene() is the quick scene. */
+uint8_t v2_ui_current_quick_page(void);
+
 /*
  * Re-resolve the dashboard's name-matched parameters (Rate, Power, Telem, Temp,
  * Dynamic). The device reaches this through the parameter-loaded event; a host

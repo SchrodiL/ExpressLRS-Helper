@@ -51,6 +51,8 @@
 
 /* Supplied by the partition shim. */
 void sim_partition_set(const uint8_t *blob, uint32_t len);
+const uint8_t *sim_partition_blob(void);
+uint32_t sim_partition_len(void);
 
 /* Provided by the JS host: throws to end the current run. */
 extern void js_yield(void) __attribute__((import_module("env"), import_name("js_yield")));
@@ -296,6 +298,14 @@ __attribute__((export_name("sim_load_assets")))
 int sim_load_assets(const uint8_t *blob, uint32_t len)
 {
     sim_partition_set(blob, len);
+    /*
+     * v2_assets_init() only runs the partition mmap the first time: s_mapped is
+     * static and stays true. A second sim_load_assets() in the same instance
+     * therefore kept parsing the first buffer (and reported success even for a
+     * corrupt container). Re-point the module at the shim's new copy through its
+     * blob seam on every load; the first call still takes the real mmap path.
+     */
+    v2_assets_test_set_blob(sim_partition_blob(), sim_partition_len());
     if (!v2_assets_init()) {
         return 0;
     }
@@ -318,6 +328,10 @@ int sim_color_bg(void) { return v2_theme_color_bg(); }
 /* Which scene the firmware is showing, so the editor's page list can follow it. */
 __attribute__((export_name("sim_scene")))
 int sim_scene(void) { return (int)v2_ui_current_scene(); }
+
+/* The quick page id on screen (0..5) - the page id, not the carousel position. */
+__attribute__((export_name("sim_quick_page")))
+int sim_quick_page(void) { return (int)v2_ui_current_quick_page(); }
 
 /* The layout the firmware resolved from the theme (0 classic, 1 ELRS). */
 __attribute__((export_name("sim_ui_style")))

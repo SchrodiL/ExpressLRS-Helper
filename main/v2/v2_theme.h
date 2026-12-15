@@ -3,7 +3,7 @@
  * Theme configuration: page order, quick row order, per-scene background
  * assignment and dim level, plus colour overrides.
  *
- * The firmware parses one V2_ASSET_THEME entry (version 1) into a static
+ * The firmware parses one V2_ASSET_THEME entry (version 1 or 2) into a static
  * v2_theme_cfg_t. A missing, short or version-mismatched payload leaves the
  * built-in defaults installed and v2_theme_ready() false, so the UI keeps
  * working exactly as it does without a theme.
