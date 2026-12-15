@@ -109,8 +109,25 @@ int gpio_set_level(gpio_num_t p, uint32_t l) { (void)p; (void)l; return 0; }
 int gpio_get_level(gpio_num_t p) { return p == GPIO_NUM_7 ? s_gpio_mode_level : 0; }
 int gpio_set_pull_mode(gpio_num_t p, gpio_pull_mode_t m) { (void)p; (void)m; return 0; }
 
-/* The five-way ladder. JS writes the raw value it wants the key code to see. */
-static int s_adc_raw = 4095;
+/*
+ * The five-way ladder, in raw ADC counts, from main/v2/v2_key.c. KEY_NONE is
+ * the idle level the 10k pull-up produces.
+ */
+#define KEY_UP 1060
+#define KEY_LEFT 1220
+#define KEY_RIGHT 2000
+#define KEY_DOWN 2500
+#define KEY_CENTER 750
+#define KEY_NONE 4095
+
+/*
+ * Interactive hold: the on-screen joystick keeps a key down for as long as the
+ * pointer is held, so the firmware's own debounce, auto-repeat and long-press
+ * timing play out in real order. A hold wins over the scripted timeline: a
+ * pointer and a scripted tap cannot happen at once, and a stale script must not
+ * silence the stick.
+ */
+static int s_held_adc = KEY_NONE;
 static int s_adc_unit;
 /* Defined in the schedule section below; the ADC shim needs them early. */
 #define SCRIPT_MAX 32
@@ -124,7 +141,9 @@ int adc_oneshot_config_channel(adc_oneshot_unit_handle_t h, adc_channel_t ch,
 int adc_oneshot_read(adc_oneshot_unit_handle_t h, adc_channel_t ch, int *out)
 {
     (void)h; (void)ch;
-    *out = s_script_n > 0 ? adc_at(s_now_ms) : s_adc_raw;
+    *out = s_held_adc != KEY_NONE
+               ? s_held_adc
+               : (s_script_n > 0 ? adc_at(s_now_ms) : KEY_NONE);
     return 0;
 }
 
@@ -180,13 +199,6 @@ uint32_t crsf_driver_get_current_period_ms(void) { return 4; }
  */
 typedef struct { uint32_t at_ms; uint32_t hold_ms; int key_adc; } press_t;
 
-#define KEY_UP 1060
-#define KEY_LEFT 1220
-#define KEY_RIGHT 2000
-#define KEY_DOWN 2500
-#define KEY_CENTER 750
-#define KEY_NONE 4095
-
 static press_t s_script[SCRIPT_MAX];
 
 static int adc_at(uint32_t t)
@@ -203,7 +215,7 @@ static int adc_at(uint32_t t)
  * driven many ways - which is what makes this a test of the key path rather
  * than a recording of one hardcoded run. */
 __attribute__((export_name("sim_clear_script")))
-void sim_clear_script(void) { s_script_n = 0; }
+void sim_clear_script(void) { s_script_n = 0; s_held_adc = KEY_NONE; }
 
 __attribute__((export_name("sim_add_press")))
 void sim_add_press(uint32_t at_ms, uint32_t hold_ms, int key_adc)
@@ -217,6 +229,19 @@ void sim_add_press(uint32_t at_ms, uint32_t hold_ms, int key_adc)
 
 __attribute__((export_name("sim_key_code")))
 int sim_key_code(const char *name);
+
+/*
+ * Interactive hold, in raw ladder values. The UI calls key_down when the
+ * joystick leaves its dead zone and key_up on release; nothing is scheduled,
+ * so the firmware samples the level every loop and produces PRESS, REPEAT and
+ * LONG on its own clock - which is what makes a held joystick behave like the
+ * physical switch instead of like a scripted tap.
+ */
+__attribute__((export_name("sim_key_down")))
+void sim_key_down(int key_adc) { s_held_adc = key_adc; }
+
+__attribute__((export_name("sim_key_up")))
+void sim_key_up(void) { s_held_adc = KEY_NONE; }
 
 /* --------------------------------------------------------------- exports */
 
@@ -234,6 +259,9 @@ __attribute__((export_name("sim_boot")))
 void sim_boot(void)
 {
     s_now_ms = 0;
+    /* A reboot is a fresh switch: nothing is held, or a stuck key from before
+     * the reload would fire again on the first frame. */
+    s_held_adc = KEY_NONE;
     s_status.connected = true;
     s_status.device_info_ready = true;
     strcpy(s_status.device_name, "ELRS 2.4GHz TX");
@@ -332,6 +360,11 @@ int sim_scene(void) { return (int)v2_ui_current_scene(); }
 /* The quick page id on screen (0..5) - the page id, not the carousel position. */
 __attribute__((export_name("sim_quick_page")))
 int sim_quick_page(void) { return (int)v2_ui_current_quick_page(); }
+
+/* The selected row on a quick page, so a test can prove that a held joystick
+ * auto-repeats and that releasing stops the repeats. */
+__attribute__((export_name("sim_quick_row")))
+int sim_quick_row(void) { return (int)v2_ui_current_quick_row(); }
 
 /* The layout the firmware resolved from the theme (0 classic, 1 ELRS). */
 __attribute__((export_name("sim_ui_style")))

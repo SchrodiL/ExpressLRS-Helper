@@ -6645,6 +6645,14 @@ uint8_t v2_ui_current_quick_page(void)
     return s.quick_page;
 }
 
+/* Which row the quick page has selected. Exposed so the simulator's tests can
+ * verify that holding a key auto-repeats and releasing stops it, instead of
+ * inferring both from pixels. */
+int8_t v2_ui_current_quick_row(void)
+{
+    return s.quick_sel;
+}
+
 void v2_ui_refresh_dashboard(void)
 {
     if (!crsf_params_is_loaded(MODULE_ID)) {

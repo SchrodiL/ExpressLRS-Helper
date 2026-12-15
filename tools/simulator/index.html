@@ -39,11 +39,23 @@
           <canvas id="preview" width="240" height="135" data-i18n-aria="preview" aria-label="Preview"></canvas>
         </div>
         <div class="device-controls">
-          <button type="button" class="dpad dpad-up" data-key="up" aria-label="Up">▲</button>
-          <button type="button" class="dpad dpad-left" data-key="left" aria-label="Left">◀</button>
-          <button type="button" class="dpad dpad-center" data-key="center" aria-label="Select">●</button>
-          <button type="button" class="dpad dpad-right" data-key="right" aria-label="Right">▶</button>
-          <button type="button" class="dpad dpad-down" data-key="down" aria-label="Down">▼</button>
+          <!--
+            The five-way joystick the firmware responds to. The five buttons
+            keep it keyboard- and screen-reader-accessible (each is a real
+            focusable control); pointer drags on the round base are mapped to
+            the same five contacts by js/joystick.js. The knob follows the
+            pointer so a hold is visible, not just a jump.
+          -->
+          <div class="joystick" id="joystick" role="group" data-i18n-aria="joystick" aria-label="Five-way joystick">
+            <span class="joystick-base" aria-hidden="true"></span>
+            <button type="button" class="dpad dpad-up" data-key="up" data-i18n-aria="keyUp" aria-label="Up">▲</button>
+            <button type="button" class="dpad dpad-left" data-key="left" data-i18n-aria="keyLeft" aria-label="Left">◀</button>
+            <button type="button" class="dpad dpad-center" data-key="center" data-i18n-aria="keyCenter" aria-label="Select">●</button>
+            <button type="button" class="dpad dpad-right" data-key="right" data-i18n-aria="keyRight" aria-label="Right">▶</button>
+            <button type="button" class="dpad dpad-down" data-key="down" data-i18n-aria="keyDown" aria-label="Down">▼</button>
+            <span class="joystick-knob" aria-hidden="true"></span>
+          </div>
+          <p class="device-hint muted" data-i18n="joystickHint">Drag to tilt · press the middle to select · hold to repeat</p>
         </div>
         <p id="playStatus" class="device-status muted" aria-live="polite"></p>
       </div>

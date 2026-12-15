@@ -25,6 +25,7 @@ import { framesToAnimEntry, animFrameRgb565 } from './anim-import.js';
 import { bakeFont, rasteriseFont, validateAtlas } from './fontbake.js';
 import { flashAssets } from './flash.js';
 import { rleDecode } from './rle.js';
+import { joystickKey, knobOffset } from './joystick.js';
 
 const byId = (id) => document.getElementById(id);
 
@@ -53,6 +54,7 @@ const elements = {
   fitSelect: byId('fitSelect'),
   dimRange: byId('dimRange'),
   dimValue: byId('dimValue'),
+  joystick: byId('joystick'),
   sceneHint: byId('sceneHint'),
   budgetText: byId('budgetText'),
   budgetFill: byId('budgetFill'),
@@ -563,6 +565,131 @@ function pressKey(key, holdMs) {
   }
 }
 
+/* ------------------------------------------------------- live module clock */
+
+/*
+ * The firmware animates on its own clock: the antenna sweep, the signal bars,
+ * the edit hatches and the page dissolve all advance with time, not with input.
+ * A preview that only steps when something is clicked is therefore frozen in a
+ * way the real module never is. This loop advances the virtual clock by the
+ * wall-clock delta and repaints, so the module on screen behaves like the one
+ * on the desk.
+ *
+ * The delta is clamped: after a background tab or a long task the device should
+ * resume, not fast-forward through half a minute of animation in one frame.
+ */
+let simFrame = 0;
+let simFrameTs = 0;
+let simFrameScene = null;
+const SIM_MAX_FRAME_MS = 50;
+
+function simFrameTick(ts) {
+  if (simFrame === 0) return;
+  simFrame = requestAnimationFrame(simFrameTick);
+  if (simulatorState === 'failed') {
+    cancelAnimationFrame(simFrame);
+    simFrame = 0;
+    return;
+  }
+  if (simulatorState !== 'ready' || !simulator || !simulatorBooted) {
+    simFrameTs = ts;
+    return;
+  }
+  if (simFrameTs === 0) {
+    simFrameTs = ts;
+    return;
+  }
+  const advance = Math.min(ts - simFrameTs, SIM_MAX_FRAME_MS);
+  simFrameTs = ts;
+  if (advance <= 0) return;
+  try {
+    simulator.step(simulator.now + advance);
+    paintPanel(elements.canvas, simulator.readPanel());
+    // A held joystick can move the firmware to another page; the page list has
+    // to follow the screen during the hold, not only after a scripted tap.
+    const scene = simSceneOnScreen();
+    if (scene !== simFrameScene) {
+      simFrameScene = scene;
+      syncActiveSceneFromSimulator();
+    }
+  } catch (error) {
+    simulatorState = 'failed';
+    simulatorError = error;
+    console.error('simulator clock failed, falling back to the static preview', error);
+    simStatus(t('simulatorUnavailable'));
+    cancelAnimationFrame(simFrame);
+    simFrame = 0;
+    renderStaticPreview();
+  }
+}
+
+/* ------------------------------------------------------- five-way joystick */
+
+/*
+ * Pointer input is a live hold, not a tap: the level stays on the rung of the
+ * resistor ladder for as long as the stick is deflected, and the firmware's own
+ * debounce (3 samples), auto-repeat (500 ms, then every 140 ms) and long-press
+ * (800 ms) run at their real timings while the clock loop above advances.
+ *
+ * The five buttons stay in the DOM as the accessible and keyboard path; a mouse
+ * press is handled here and its synthetic click is ignored (click.detail is 0
+ * only for keyboard and assistive activation).
+ */
+let joyPointer = null;
+let joyKey = null;
+
+function setJoystickVisual(key) {
+  const el = elements.joystick;
+  if (!el) return;
+  if (!key) {
+    delete el.dataset.active;
+    el.style.setProperty('--knob-x', '0px');
+    el.style.setProperty('--knob-y', '0px');
+    return;
+  }
+  const offset = knobOffset(key);
+  el.dataset.active = key;
+  el.style.setProperty('--knob-x', `${offset.x}px`);
+  el.style.setProperty('--knob-y', `${offset.y}px`);
+}
+
+function holdJoystickKey(key) {
+  if (simulatorState !== 'ready' || !simulator) return;
+  if (key === joyKey) return;
+  try {
+    if (joyKey) simulator.keyUp();
+    joyKey = key;
+    simulator.keyDown(key);
+    setJoystickVisual(key);
+  } catch (error) {
+    simulatorState = 'failed';
+    simulatorError = error;
+    console.error('joystick hold failed', error);
+    simStatus(t('simulatorUnavailable'));
+  }
+}
+
+function releaseJoystickKey() {
+  joyPointer = null;
+  setJoystickVisual(null);
+  if (!joyKey) return;
+  joyKey = null;
+  try {
+    simulator?.keyUp();
+    syncActiveSceneFromSimulator();
+  } catch (error) {
+    console.error('joystick release failed', error);
+  }
+}
+
+function joystickOffset(event) {
+  const rect = elements.joystick.getBoundingClientRect();
+  return {
+    dx: event.clientX - (rect.left + rect.width / 2),
+    dy: event.clientY - (rect.top + rect.height / 2),
+  };
+}
+
 /*
  * The screen is the source of truth for which page is showing: after a key
  * press the firmware may have moved, and the left-hand order list must follow
@@ -799,8 +926,42 @@ function scheduleSimulatorReboot(delayMs = 70) {
   }, delayMs);
 }
 
+/*
+ * Mouse/pen/touch: the pointer position picks one of the five contacts, and the
+ * level is held until the pointer is released. Keyboard and assistive
+ * activation reach the same keys through the buttons' click event, which fires
+ * with detail 0 - so the two paths never double-fire.
+ */
+elements.joystick?.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || joyPointer !== null) return;
+  event.preventDefault();
+  joyPointer = event.pointerId;
+  elements.joystick.setPointerCapture(event.pointerId);
+  const { dx, dy } = joystickOffset(event);
+  holdJoystickKey(joystickKey(dx, dy));
+});
+
+elements.joystick?.addEventListener('pointermove', (event) => {
+  if (event.pointerId !== joyPointer) return;
+  const { dx, dy } = joystickOffset(event);
+  holdJoystickKey(joystickKey(dx, dy));
+});
+
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  elements.joystick?.addEventListener(type, (event) => {
+    if (event.pointerId !== undefined && joyPointer !== null &&
+        event.pointerId !== joyPointer) return;
+    releaseJoystickKey();
+  });
+}
+
 document.querySelectorAll('.dpad').forEach((button) => {
-  button.addEventListener('click', () => pressKey(button.dataset.key));
+  button.addEventListener('click', (event) => {
+    // detail !== 0 means a pointer produced this click; pointerdown already
+    // held the key for the duration of the press.
+    if (event.detail !== 0) return;
+    pressKey(button.dataset.key);
+  });
 });
 
 // Keyboard access: arrows and Enter drive the same five-way, so the preview is
@@ -815,9 +976,21 @@ document.addEventListener('keydown', (event) => {
   // Do not steal keys from form controls.
   const tag = document.activeElement?.tagName;
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  // A focused dpad button turns Space/Enter into its own click; letting the
+  // global handler run too would press two keys at once.
+  if (document.activeElement?.classList?.contains('dpad') &&
+      (event.key === 'Enter' || event.key === ' ')) return;
   event.preventDefault();
   pressKey(key, event.shiftKey ? 900 : 0);
 });
+
+// A hidden tab stops rAF; reset the delta so the first frame after returning
+// does not look like a long stall (it is clamped anyway).
+document.addEventListener('visibilitychange', () => {
+  simFrameTs = 0;
+});
+
+simFrame = requestAnimationFrame(simFrameTick);
 
 elements.pickBtn.addEventListener('click', () => elements.fileInput.click());
 

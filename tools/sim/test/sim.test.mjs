@@ -95,6 +95,48 @@ test('every key changes the screen', async () => {
         'different keys produced identical screens');
 });
 
+test('a held key auto-repeats, and releasing stops it', async () => {
+    const { ex, step } = await boot();
+    ex.sim_boot();
+    ex.sim_clear_script();
+    ex.sim_load_params();
+    step(2000);                              // past the 1200 ms splash
+    assert.equal(ex.sim_scene(), 5, 'expected the device page after boot');
+
+    // A quick RIGHT tap opens the first quick page. LEFT/RIGHT act on press
+    // only in the firmware, so this must not be mistaken for a repeat.
+    ex.sim_add_press(2000, 120, KEY.right);
+    step(2400);
+    assert.equal(ex.sim_scene(), 7, `expected the quick scene, got ${ex.sim_scene()}`);
+    const page = ex.sim_quick_page();
+    assert.ok(page >= 0 && page < 6, `expected a quick page id, got ${page}`);
+
+    // Hold the stick down. The firmware sees one continuous level: PRESS after
+    // three debounce samples, then REPEAT after 500 ms and every 140 ms.
+    ex.sim_key_down(KEY.down);
+    const rows = [];
+    for (let t = 2420; t <= 3400; t += 20) {
+        step(t);
+        rows.push(ex.sim_quick_row());
+    }
+    let changes = 0;
+    for (let i = 1; i < rows.length; i++) if (rows[i] !== rows[i - 1]) changes++;
+    assert.ok(changes >= 3,
+        `holding DOWN moved the selected row ${changes} time(s); expected auto-repeat`);
+    assert.ok(new Set(rows).size >= 2, 'the selection never left its first row');
+
+    // Release. The same key must stop moving the selection.
+    ex.sim_key_up();
+    const settled = ex.sim_quick_row();
+    const checkedAt = [];
+    for (let t = 3500; t <= 4600; t += 20) {
+        step(t);
+        if (ex.sim_quick_row() !== settled) checkedAt.push(t);
+    }
+    assert.deepEqual(checkedAt, [], 'the selection kept moving after the key was released');
+});
+
+
 test('stepping does not leak the wasm stack', async () => {
     const { ex, step } = await boot();
     ex.sim_boot();

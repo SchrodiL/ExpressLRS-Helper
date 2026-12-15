@@ -153,6 +153,25 @@ export class Simulator {
         this.press(key, atMs, 900);
     }
 
+    /*
+     * Interactive hold: the key stays down until keyUp(). Unlike press(), this
+     * is not scheduled in the virtual timeline; the ADC shim reports the level
+     * on every sample, so the firmware's own debounce (3 samples), auto-repeat
+     * (500 ms then every 140 ms) and long-press (800 ms) all run at their real
+     * timings while the caller steps the clock forward.
+     */
+    keyDown(key) {
+        const adc = KEY_ADC[key];
+        if (adc === undefined) {
+            throw new Error(`simulator: unknown key "${key}"`);
+        }
+        this.ex.sim_key_down(adc);
+    }
+
+    keyUp() {
+        this.ex.sim_key_up();
+    }
+
     /* The 240x135 panel as RGB565, a copy so callers cannot alias wasm memory. */
     readPanel() {
         const ptr = this.ex.panel_fb();
@@ -168,13 +187,33 @@ export class Simulator {
 /*
  * Paint RGB565 words into a canvas. Uses ImageData directly: a 240x135 blit at
  * 60 fps is small, and going through a second canvas would only add copies.
+ *
+ * The preview repaints from a requestAnimationFrame loop, but the firmware only
+ * refreshes the panel every 33 ms and not at all on a static page. The ImageData
+ * is therefore cached per canvas and put only when a word actually changed, so
+ * a still screen costs a comparison instead of a full upload.
  */
+const panelImages = new WeakMap();
+
 export function paintPanel(canvas, pixels) {
     const ctx = canvas.getContext('2d');
-    const image = ctx.createImageData(PANEL_W, PANEL_H);
-    const out = image.data;
+    let state = panelImages.get(canvas);
+    if (!state) {
+        state = {
+            image: ctx.createImageData(PANEL_W, PANEL_H),
+            last: new Uint16Array(PANEL_W * PANEL_H),
+        };
+        panelImages.set(canvas, state);
+    }
+    const out = state.image.data;
+    const last = state.last;
+    let changed = false;
     for (let i = 0; i < pixels.length; i++) {
         const v = pixels[i];
+        if (v !== last[i]) {
+            changed = true;
+            last[i] = v;
+        }
         const r = (v >> 11) & 0x1f;
         const g = (v >> 5) & 0x3f;
         const b = v & 0x1f;
@@ -185,5 +224,5 @@ export function paintPanel(canvas, pixels) {
         out[o + 2] = (b << 3) | (b >> 2);
         out[o + 3] = 255;
     }
-    ctx.putImageData(image, 0, 0);
+    if (changed) ctx.putImageData(state.image, 0, 0);
 }

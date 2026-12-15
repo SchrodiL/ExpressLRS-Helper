@@ -338,45 +338,142 @@ h2 {
 }
 
 .device-controls {
-  display: grid;
-  grid-template-columns: repeat(3, 34px);
-  grid-template-rows: repeat(3, 34px);
-  gap: 2px;
-  justify-content: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+/*
+ * Five-way joystick. The base is a recessed dish; the knob is a separate layer
+ * that JS translates toward the held direction, so a pointer hold looks like a
+ * tilted stick. The five real buttons sit on top as invisible hit zones (they
+ * stay focusable for keyboard and screen-reader use).
+ */
+.joystick {
+  position: relative;
+  width: 120px;
+  height: 120px;
+  border-radius: 50%;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.joystick-base {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 38%, #232733 0, #161922 55%, #0c0e13 100%);
+  border: 1px solid #2e3340;
+  box-shadow:
+    inset 0 3px 12px rgba(0, 0, 0, 0.8),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+/* Four faint detents, so the contact points read as a stick's gate. */
+.joystick::before,
+.joystick::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  pointer-events: none;
+  background: #2a2f3b;
+  transform: translate(-50%, -50%);
+}
+
+.joystick::before {
+  width: 2px;
+  height: 86px;
+  opacity: 0.55;
+}
+
+.joystick::after {
+  width: 86px;
+  height: 2px;
+  opacity: 0.55;
 }
 
 .dpad {
+  position: absolute;
   display: flex;
   align-items: center;
   justify-content: center;
+  width: 34px;
+  height: 34px;
   padding: 0;
-  font-size: 13px;
+  font-size: 11px;
   line-height: 1;
-  color: #c8c8d4;
-  background: #16161c;
-  border: 1px solid #2e2e38;
-  border-radius: 6px;
+  color: #565d6d;
+  background: transparent;
+  border: 0;
+  border-radius: 50%;
   cursor: pointer;
   user-select: none;
-  transition: background 90ms ease, border-color 90ms ease;
+  transition: color 90ms ease, background 90ms ease;
 }
 
 .dpad:hover {
-  background: #1e1e26;
-  border-color: #464654;
+  color: #c8c8d4;
+  background: rgba(255, 255, 255, 0.06);
 }
 
-.dpad:active {
-  background: #ff601c;
-  border-color: #ff601c;
-  color: #12121a;
+.dpad:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
-.dpad-up    { grid-area: 1 / 2; }
-.dpad-left  { grid-area: 2 / 1; }
-.dpad-center{ grid-area: 2 / 2; border-radius: 50%; }
-.dpad-right { grid-area: 2 / 3; }
-.dpad-down  { grid-area: 3 / 2; }
+.dpad-up    { top: 1px;    left: 50%; margin-left: -17px; }
+.dpad-down  { bottom: 1px; left: 50%; margin-left: -17px; }
+.dpad-left  { left: 1px;   top: 50%;  margin-top: -17px; }
+.dpad-right { right: 1px;  top: 50%;  margin-top: -17px; }
+.dpad-center{ top: 50%; left: 50%; margin: -17px 0 0 -17px; color: #3c4250; }
+
+.joystick-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 46px;
+  height: 46px;
+  margin: -23px 0 0 -23px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle at 38% 30%, #4d5364, #242831 68%, #1a1d25 100%);
+  border: 1px solid #474e5e;
+  box-shadow:
+    0 5px 12px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -2px 4px rgba(0, 0, 0, 0.5);
+  transform: translate(var(--knob-x, 0), var(--knob-y, 0));
+  transition: transform 90ms ease-out;
+}
+
+.joystick[data-active] .joystick-knob {
+  transition-duration: 35ms;
+}
+
+.joystick[data-active="center"] .joystick-knob {
+  transform: scale(0.88);
+}
+
+/* The held direction lights up, matching the knob travel. */
+.joystick[data-active="up"] .dpad-up,
+.joystick[data-active="down"] .dpad-down,
+.joystick[data-active="left"] .dpad-left,
+.joystick[data-active="right"] .dpad-right,
+.joystick[data-active="center"] .dpad-center {
+  color: var(--accent);
+  background: rgba(255, 106, 44, 0.16);
+}
+
+.device-hint {
+  margin: 0;
+  font-size: 11px;
+  text-align: center;
+}
 
 .device-status {
   min-height: 1.2em;
