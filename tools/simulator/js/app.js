@@ -911,6 +911,9 @@ function scheduleSimulatorReboot(delayMs = 70) {
   const seq = ++simRebootSeq;
   simRebootTimer = setTimeout(async () => {
     try {
+      // The old instance is about to be thrown away; a knob still shown as
+      // tilted would belong to a key the new firmware never saw.
+      releaseJoystickKey();
       const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
       const fresh = await Simulator.load(wasmUrl);
       if (seq !== simRebootSeq) return;   // a newer edit superseded this one
@@ -989,6 +992,11 @@ document.addEventListener('keydown', (event) => {
 document.addEventListener('visibilitychange', () => {
   simFrameTs = 0;
 });
+
+// If the window loses focus mid-drag (Alt+Tab, a modal), the pointerup may never
+// arrive. Releasing here is what keeps the firmware from seeing a stuck key and
+// auto-repeating forever.
+window.addEventListener('blur', releaseJoystickKey);
 
 simFrame = requestAnimationFrame(simFrameTick);
 

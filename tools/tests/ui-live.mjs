@@ -10,6 +10,8 @@
  *   - the held level reaches the firmware, not just the CSS (the device page
  *     leaves home, which only a real key event does);
  *   - releasing clears the contact (the panel must not stay stuck);
+ *   - losing window focus mid-hold releases it too, because Alt-Tab never
+ *     delivers a pointerup and the firmware would otherwise repeat forever;
  *   - the keyboard still drives the same five-way;
  *   - the page logs no errors.
  *
@@ -317,6 +319,59 @@ try {
     check('releasing clears the contact and centres the knob',
         released.active === null && released.knob === 'matrix(1, 0, 0, 1, 0, 0)',
         JSON.stringify(released));
+
+    /* ------------------------------------------------- a real focus change */
+    /*
+     * Alt-Tab while holding a direction never delivers a pointerup, and the
+     * firmware would auto-repeat that level forever. The page releases the
+     * contact on blur; this activates a second tab, which is a real focus loss
+     * rather than a synthesized event, so the check fails if the guard is gone.
+     *
+     * The stick is grabbed at the top rather than at the centre: a press on the
+     * centre is itself a key, and this test is about the hold.
+     */
+    await mouse('mousePressed', cx, cy - 46, 1);
+    await sleep(150);
+    check('a second hold is active before the focus change',
+        (await evaluate(`document.getElementById('joystick').dataset.active ?? null`)) === 'up');
+
+    const otherTab = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    await cdp.send('Target.activateTarget', { targetId: otherTab.targetId });
+    // A hidden document does not advance CSS transitions, so the knob stays at
+    // its last computed offset here; only the contact state can be asserted.
+    const blurred = await waitFor('the stick to release on blur', async () => {
+        const state = await evaluate(`(() => {
+            const joy = document.getElementById('joystick');
+            return {
+                focused: document.hasFocus(),
+                visible: document.visibilityState,
+                active: joy.dataset.active ?? null,
+            };
+        })()`);
+        return state.focused === false && state.active === null ? state : null;
+    }, 5000);
+    check('losing focus releases the held contact', blurred.focused === false && blurred.active === null,
+        JSON.stringify(blurred));
+
+    await cdp.send('Target.closeTarget', { targetId: otherTab.targetId });
+    await cdp.send('Target.activateTarget', { targetId: target.id });
+    await waitFor('the app to regain focus', async () => (await evaluate('document.hasFocus()')) === true);
+    // The pointerup is delivered here, after the guard already fired: a second
+    // release must be harmless.
+    await mouse('mouseReleased', cx, cy - 46, 0);
+    const settled = await waitFor('the knob to settle after focus returns', async () => {
+        const knob = await evaluate(`getComputedStyle(document.getElementById('joystick').querySelector('.joystick-knob')).transform`);
+        return knob === 'matrix(1, 0, 0, 1, 0, 0)' ? knob : null;
+    }, 3000);
+    check('the knob settles back once the tab is visible again', settled === 'matrix(1, 0, 0, 1, 0, 0)', settled);
+
+    // Pointer input has to work again once the tab is back in front.
+    await mouse('mousePressed', cx, cy, 1);
+    await sleep(120);
+    const recovered = await evaluate(`document.getElementById('joystick').dataset.active ?? null`);
+    await mouse('mouseReleased', cx, cy, 0);
+    check('the stick responds again after the tab regains focus', recovered === 'center',
+        `active: ${recovered}`);
 
     /* ------------------------------------------------------------ errors */
     const errors = cdp.events
