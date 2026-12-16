@@ -366,6 +366,10 @@ int sim_quick_page(void) { return (int)v2_ui_current_quick_page(); }
 __attribute__((export_name("sim_quick_row")))
 int sim_quick_row(void) { return (int)v2_ui_current_quick_row(); }
 
+/* 1 while the page dissolve is still revealing the new scene. */
+__attribute__((export_name("sim_slide_active")))
+int sim_slide_active(void) { return (int)v2_ui_slide_active(); }
+
 /* The layout the firmware resolved from the theme (0 classic, 1 ELRS). */
 __attribute__((export_name("sim_ui_style")))
 int sim_ui_style(void) { return (int)v2_theme_ui_style(); }

@@ -25,6 +25,10 @@ uint8_t v2_ui_current_quick_page(void);
 /* The quick page's selected row. Exposed for the simulator's input tests. */
 int8_t v2_ui_current_quick_row(void);
 
+/* 1 while a page transition is still revealing the new scene. Exposed so a
+ * host can tell a finished dissolve from a running one while the pages animate. */
+uint8_t v2_ui_slide_active(void);
+
 /*
  * Re-resolve the dashboard's name-matched parameters (Rate, Power, Telem, Temp,
  * Dynamic). The device reaches this through the parameter-loaded event; a host

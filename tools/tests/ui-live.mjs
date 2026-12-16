@@ -249,8 +249,25 @@ try {
         await sleep(180);
     }
     const distinct = new Set(frames).size;
-    check('the module animates with no input at all', distinct >= 2,
-        `${distinct} distinct frames: ${frames.join(', ')}`);
+    // The ELRS pages carry continuous motion (header highlight, breathing band,
+    // pip and signal wave), so almost every sample has to be a new frame.
+    check('the device page animates with no input at all', distinct >= 5,
+        `${distinct} of 6 distinct frames`);
+
+    await pressKey('ArrowRight', 'ArrowRight', 39);
+    await sleep(450);
+    const quickFrames = [];
+    for (let i = 0; i < 4; i++) {
+        quickFrames.push(await evaluate(HASH));
+        await sleep(160);
+    }
+    const quickDistinct = new Set(quickFrames).size;
+    check('a quick page animates too, not just the device page', quickDistinct >= 3,
+        `${quickDistinct} of 4 distinct frames`);
+    await pressKey('ArrowLeft', 'ArrowLeft', 37);
+    await sleep(450);
+    check('the keyboard is back on the device page',
+        (await evaluate(`document.querySelector('.mission-card.active')?.dataset.scene ?? null`)) === 'device');
 
     /* ---------------------------------------------------------- joystick */
     const geom = await evaluate(`(() => {

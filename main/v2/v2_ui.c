@@ -1058,6 +1058,27 @@ static v2_color_t elrs_blend(v2_color_t a, v2_color_t b, int weight)
     return (v2_color_t)((r << 11) | (g << 5) | bl);
 }
 
+/*
+ * 0..span triangle wave over `period` ms. Integer-only, so a device and the
+ * simulator advance the ELRS ambient animations in exact agreement. This is the
+ * shape behind every breathing tint and the gliding header highlight.
+ */
+static int elrs_tri(uint32_t now, uint32_t period, int span)
+{
+    if (period == 0) {
+        return 0;
+    }
+    const uint32_t half = period / 2;
+    if (half == 0) {
+        return 0;
+    }
+    uint32_t ph = now % period;
+    if (ph >= half) {
+        ph = period - ph;
+    }
+    return (int)((ph * (uint32_t)span) / half);
+}
+
 static void draw_toast(void)
 {
     if (s.toast[0] == '\0' || time_due(now_ms(), s.toast_until)) {
@@ -1864,34 +1885,66 @@ static void elrs_rule(int y)
     v2_display_hline(6, y, LCD_H_RES - 12, V2_G1);
 }
 
+#define ELRS_SWEEP_W 40
+#define ELRS_SWEEP_MS 2400
+
+/*
+ * The header's activity highlight: a short bar that glides left to right and
+ * back along the bottom edge of the header. It runs on every ELRS page whether
+ * or not a module is linked, so the screen never looks frozen. The title sits
+ * in rows 3..16 and the right label in 7..13, leaving rows 17..18 free.
+ */
+static void elrs_header_sweep(uint32_t now)
+{
+    const int travel = LCD_H_RES - ELRS_SWEEP_W;
+    const int x = elrs_tri(now, ELRS_SWEEP_MS, travel);
+    const v2_color_t core = elrs_blend(elrs_on_panel(), V2_ORANGE, 110);
+    const v2_color_t tail = elrs_blend(V2_ORANGE, V2_PANEL, 140);
+    v2_display_fill(x, ELRS_HDR_H - 2, 10, 2, tail);
+    v2_display_fill(x + 10, ELRS_HDR_H - 2, ELRS_SWEEP_W - 20, 2, core);
+    v2_display_fill(x + ELRS_SWEEP_W - 10, ELRS_HDR_H - 2, 10, 2, tail);
+}
+
 static void elrs_header(const char *title, const char *right, bool live)
 {
+    const uint32_t now = now_ms();
     v2_display_fill(0, 0, LCD_H_RES, ELRS_HDR_H, V2_PANEL);
     const v2_color_t ink = elrs_on_panel();
     int x = ELRS_LABEL_X;
     if (live) {
-        /* a small "connected" pip, as the tool shows next to the device name */
-        v2_display_fill(x, 6, 7, 7, V2_GREEN);
+        /* a small "connected" pip, as the tool shows next to the device name;
+         * it breathes between dim and full green so a live link looks alive */
+        const int breath = elrs_tri(now, 1200, 256);
+        v2_display_fill(x, 6, 7, 7,
+                        elrs_blend(V2_GREEN, V2_PANEL, 120 + (breath * 136) / 256));
         x += 11;
     }
     v2_display_text(x, 3, title, 2, ink);
     if (right && right[0]) {
         v2_display_text_right(234, 7, right, 1, ink);
     }
+    elrs_header_sweep(now);
 }
 
 /*
- * Four ascending signal bars, the active one bright: the header's ambient
- * animation on the ELRS device page (the classic page has the antenna arc
- * sweep, which the ELRS layout has no room for).
+ * Four ascending signal bars with a brightness crest that climbs through them:
+ * each bar brightens and fades in turn, so the wave reads as live traffic
+ * rather than a blinking dot. The classic page has the antenna arc sweep, which
+ * the ELRS layout has no room for.
  */
-static void elrs_signal_bars(int x, int y_base, int hi)
+static void elrs_signal_bars(int x, int y_base, uint32_t now)
 {
     const v2_color_t lit = elrs_on_panel();
-    const v2_color_t dim = elrs_blend(lit, v2_theme_color_panel(), 96);
+    const v2_color_t panel = v2_theme_color_panel();
     for (int i = 0; i < 4; i++) {
         const int h = 4 + i * 3;
-        v2_display_fill(x + i * 6, y_base - h, 4, h, i == hi ? lit : dim);
+        int ph = (int)((now / 80u + (uint32_t)i * 3u) % 24u);
+        if (ph > 12) {
+            ph = 24 - ph;
+        }
+        /* dim enough to read as "unlit" at 0, full ink at the crest */
+        const int w = 88 + (ph * 168) / 12;
+        v2_display_fill(x + i * 6, y_base - h, 4, h, elrs_blend(lit, panel, w));
     }
 }
 
@@ -1910,9 +1963,12 @@ static void elrs_row(int y, const char *label, const char *value, bool selected,
 {
     if (selected) {
         /* Band starts at y, not y-1: y-1 is the separator rule of the row above,
-         * and painting over it made selected rows lose their top divider. */
+         * and painting over it made selected rows lose their top divider. The
+         * tint breathes slowly; the chip outline stays solid so the selection
+         * never becomes ambiguous. */
+        const int breath = elrs_tri(now_ms(), 2800, 28);
         v2_display_fill(2, y, LCD_H_RES - 4, ELRS_ROW_H - 1,
-                        elrs_blend(V2_ORANGE, V2_BG, 40));
+                        elrs_blend(V2_ORANGE, V2_BG, 28 + breath));
     }
     /*
      * Label ink is the theme text colour for both selected and unselected rows.
@@ -2046,7 +2102,7 @@ static void draw_device_elrs(void)
     snprintf(head, sizeof(head), "%.10s", name);
     elrs_header(head, right, ok);
     if (ok) {
-        elrs_signal_bars(152, 16, (int)((now_ms() / V2_UI_ANT_STEP_MS) % 4));
+        elrs_signal_bars(152, 16, now_ms());
     }
 
     char rate[24] = "--";
@@ -2168,8 +2224,13 @@ static void draw_quick_elrs(void)
     const int hy = 70;
     const int box_h = text_h + 18;
     v2_display_fill(6, hy, LCD_H_RES - 12, box_h, V2_BG);
+    /* while editing, the hero frame pulses: the static border was too quiet
+     * a cue next to the classic page's flowing hatch stripes */
     v2_display_rect(6, hy, LCD_H_RES - 12, box_h,
-                    s.quick_edit ? V2_ORANGE : V2_G1);
+                    s.quick_edit
+                        ? elrs_blend(V2_ORANGE, V2_BG,
+                                     148 + elrs_tri(now_ms(), 900, 108))
+                        : V2_G1);
     v2_display_text(10, hy + 4, quick_label(sel), 1, V2_G3);
     v2_display_text_clip(10 + vdx, hy + 14, LCD_H_RES - 8, big, scale, V2_ORANGE);
 
@@ -2202,7 +2263,12 @@ static void draw_model_elrs(void)
      * painted over their bottom third.
      */
     v2_display_fill(6, 58, LCD_H_RES - 12, 42, V2_BG);
-    v2_display_rect(6, 58, LCD_H_RES - 12, 42, id_sel ? V2_ORANGE : V2_G1);
+    v2_display_rect(6, 58, LCD_H_RES - 12, 42,
+                    id_sel ? (s.model_edit
+                                  ? elrs_blend(V2_ORANGE, V2_BG,
+                                               148 + elrs_tri(now_ms(), 900, 108))
+                                  : V2_ORANGE)
+                           : V2_G1);
     v2_display_text(12, 61, "MODEL ID", 1, V2_G3);
     v2_display_text(12, 70, id, 4, id_sel ? V2_ORANGE : V2_WHITE);
 
@@ -5261,6 +5327,16 @@ static void draw_splash(void)
     v2_display_text(24, 78, s.monitor ? "SILENT MONITOR" : "MASTER MODE", 2,
                     s.monitor ? V2_ORANGE : V2_GREEN);
     v2_display_text(24, 108, "ST7789 240x135", 1, V2_G3);
+    /* boot progress: fills over the splash's own lifetime, so the first thing
+     * the screen does is move rather than sit on a still logo */
+    const uint32_t now = now_ms();
+    uint32_t elapsed = now - (s.splash_until - V2_UI_SPLASH_MS);
+    if (elapsed > V2_UI_SPLASH_MS) {
+        elapsed = V2_UI_SPLASH_MS;
+    }
+    const int fill = (int)((elapsed * 120u) / V2_UI_SPLASH_MS);
+    v2_display_fill(24, 122, 120, 3, V2_G1);
+    v2_display_fill(24, 122, fill, 3, V2_ORANGE);
     v2_display_flush();
 }
 
@@ -6651,6 +6727,14 @@ uint8_t v2_ui_current_quick_page(void)
 int8_t v2_ui_current_quick_row(void)
 {
     return s.quick_sel;
+}
+
+/* Whether a page transition is still on screen. The ELRS pages animate all
+ * the time now, so "the last two frames are identical" no longer tells a
+ * finished dissolve from a running one; a test needs the firmware's own flag. */
+uint8_t v2_ui_slide_active(void)
+{
+    return s.slide_active ? 1 : 0;
 }
 
 void v2_ui_refresh_dashboard(void)
