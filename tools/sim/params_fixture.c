@@ -77,6 +77,8 @@ static const sim_field_t s_fields[] = {
     { 16, PARAM_FIELD_COMMAND, "ENABLE BACKPACK WIFI", 0, 0, 0, NULL, NULL },
     { 17, PARAM_FIELD_COMMAND, "ENABLE VRX WIFI", 0, 0, 0, NULL, NULL },
     { 18, PARAM_FIELD_COMMAND, "BLE JOYSTICK", 0, 0, 0, NULL, NULL },
+    /* The Binding page's BIND action looks this command up by name. */
+    { 27, PARAM_FIELD_COMMAND, "BIND", 0, 0, 0, NULL, NULL },
 
     /* --- page 5: backpack ------------------------------------------------ */
     { 19, PARAM_FIELD_SELECT, "BACKPACK", 0, 0, 0, "Off;On", NULL },

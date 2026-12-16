@@ -33,7 +33,8 @@ Write-Host "`n=== device simulator (real firmware in wasm) ==="
 node --test (Join-Path $root "tools\sim\test\sim.test.mjs") `
             (Join-Path $root "tools\sim\test\editor-simulator.test.mjs") `
             (Join-Path $root "tools\sim\test\theme-palette.test.mjs") `
-            (Join-Path $root "tools\sim\test\ui-style.test.mjs")
+            (Join-Path $root "tools\sim\test\ui-style.test.mjs") `
+            (Join-Path $root "tools\sim\test\elrs-submenus.test.mjs")
 if ($LASTEXITCODE -ne 0) { throw "the wasm simulator misbehaves" }
 
 # The editor ships as an installable app, so "works with no network" is a

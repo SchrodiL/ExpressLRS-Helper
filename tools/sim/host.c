@@ -147,21 +147,98 @@ int adc_oneshot_read(adc_oneshot_unit_handle_t h, adc_channel_t ch, int *out)
     return 0;
 }
 
-int nvs_open(const char *ns, int mode, nvs_handle_t *out) { (void)ns; (void)mode; *out = 1; return 0; }
+/*
+ * In-memory NVS: the device stores its three profile slots in flash NVS. The
+ * old stub always answered NOT_FOUND, so a profile saved on the Confirm page
+ * came back as EMPTY and could never be applied - the simulator's profile
+ * submenu looked broken. The UI only uses the "profiles" namespace, so a small
+ * keyed list is enough; the store survives reboots like flash does.
+ */
+#define SIM_ERR_NVS_INVALID_LENGTH 0x1103
+
+typedef struct nvs_sim_entry {
+    char key[16];
+    size_t len;
+    uint8_t *data;
+    struct nvs_sim_entry *next;
+} nvs_sim_entry_t;
+
+static nvs_sim_entry_t *s_nvs_entries;
+
+static nvs_sim_entry_t *nvs_sim_find(const char *k)
+{
+    for (nvs_sim_entry_t *e = s_nvs_entries; e != NULL; e = e->next) {
+        if (strncmp(e->key, k, sizeof(e->key)) == 0) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+int nvs_open(const char *ns, int mode, nvs_handle_t *out)
+{
+    (void)ns; (void)mode;
+    *out = 1;
+    return 0;
+}
 int nvs_get_blob(nvs_handle_t h, const char *k, void *o, size_t *len)
-{ (void)h; (void)k; (void)o; (void)len; return ESP_ERR_NVS_NOT_FOUND; }
+{
+    (void)h;
+    const nvs_sim_entry_t *e = nvs_sim_find(k);
+    if (e == NULL || len == NULL) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (o == NULL || *len < e->len) {
+        *len = e->len;
+        return SIM_ERR_NVS_INVALID_LENGTH;
+    }
+    memcpy(o, e->data, e->len);
+    *len = e->len;
+    return 0;
+}
 int nvs_set_blob(nvs_handle_t h, const char *k, const void *v, size_t len)
-{ (void)h; (void)k; (void)v; (void)len; return 0; }
+{
+    (void)h;
+    nvs_sim_entry_t *e = nvs_sim_find(k);
+    if (e == NULL) {
+        e = (nvs_sim_entry_t *)calloc(1, sizeof(*e));
+        if (e == NULL) {
+            return ESP_FAIL;
+        }
+        snprintf(e->key, sizeof(e->key), "%s", k);
+        e->next = s_nvs_entries;
+        s_nvs_entries = e;
+    }
+    uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);
+    if (copy == NULL) {
+        return ESP_FAIL;
+    }
+    if (len > 0) {
+        memcpy(copy, v, len);
+    }
+    free(e->data);
+    e->data = copy;
+    e->len = len;
+    return 0;
+}
 int nvs_commit(nvs_handle_t h) { (void)h; return 0; }
 void nvs_close(nvs_handle_t h) { (void)h; }
 
-bool ota_wifi_start(void) { return false; }
-void ota_wifi_stop(void) {}
-bool ota_wifi_running(void) { return false; }
-bool ota_wifi_busy(void) { return false; }
-bool ota_wifi_done(void) { return false; }
+/* Helper OTA hotspot: the preview starts and stops the hotspot like the device
+ * does, and sim_ota_set() lets a test step through uploading and done so the
+ * OTA page can be exercised. */
+static bool s_ota_running;
+static int s_ota_pct = -1;   /* -1 idle, 0..100 uploading */
+static bool s_ota_done;
+bool ota_wifi_start(void) { s_ota_running = true; s_ota_pct = -1; s_ota_done = false; return true; }
+void ota_wifi_stop(void) { s_ota_running = false; s_ota_pct = -1; s_ota_done = false; }
+bool ota_wifi_running(void) { return s_ota_running; }
+bool ota_wifi_busy(void) { return s_ota_running && s_ota_pct >= 0; }
+bool ota_wifi_done(void) { return s_ota_running && s_ota_done; }
 bool ota_wifi_take_failed(void) { return false; }
-int ota_wifi_percent(void) { return -1; }
+int ota_wifi_percent(void) { return s_ota_running && s_ota_pct >= 0 ? s_ota_pct : -1; }
+__attribute__((export_name("sim_ota_set")))
+void sim_ota_set(int pct, int done) { s_ota_pct = pct; s_ota_done = done != 0; }
 
 /* ---------------------------------------------------- CRSF fake module */
 
@@ -186,7 +263,24 @@ bool crsf_driver_request_uid(void) { return true; }
 bool crsf_driver_set_bind_phrase(const char *p, size_t n) { (void)p; (void)n; return true; }
 bool crsf_driver_trigger_param_load(void) { return true; }
 bool crsf_driver_write_param(uint8_t d, uint8_t f, const uint8_t *v, size_t n)
-{ (void)d; (void)f; (void)v; (void)n; return true; }
+{
+    crsf_param_field_t field;
+    if (v != NULL && n > 0 && crsf_params_get_field_snapshot(d, f, &field) &&
+        (field.type & 0x7F) == PARAM_FIELD_COMMAND) {
+        /*
+         * Commands are carried out by the module, not applied locally. The long
+         * running ENABLE WIFI and BLE JOYSTICK modes report "executing" (2) from
+         * the moment they are confirmed until lcsCancel (5) arrives; that is
+         * what holds the UI on its locked status page and lets OK STOP leave it
+         * again, the same way the real module does.
+         */
+        const bool mode_cmd = strstr(field.name, "ENABLE WIFI") != NULL ||
+                              strstr(field.name, "BLE JOYSTICK") != NULL;
+        const uint8_t status = (mode_cmd && v[0] != 5) ? 2 : 0;
+        crsf_params_apply_write(d, f, &status, 1);
+    }
+    return true;
+}
 uint32_t crsf_driver_get_current_baudrate(void) { return 3750000; }
 uint32_t crsf_driver_get_current_period_ms(void) { return 4; }
 
@@ -309,6 +403,42 @@ void sim_boot(void)
      * Telem) resolve instead of showing "--".
      */
     v2_ui_refresh_dashboard();
+}
+
+/* Unplug / attach the fake module. Call after sim_boot() and before stepping:
+ * the UI picks the change up on its next status poll (100 ms). */
+__attribute__((export_name("sim_set_connected")))
+void sim_set_connected(int on)
+{
+    s_status.connected = on != 0;
+    s_status.device_info_ready = on != 0;
+}
+
+/* The SW3 bypass switch: 1 = silent monitor (GPIO7 low), 0 = master. Call
+ * before sim_boot(), which samples the pin the way v2_ui_start() does. */
+__attribute__((export_name("sim_set_monitor")))
+void sim_set_monitor(int on) { s_gpio_mode_level = on ? 0 : 1; }
+
+/*
+ * Pretend the attached module is an ELRS 4.1 unit that exposes its UID, so the
+ * binding page's UID row and SET BINDING PHRASE keypad path can be exercised.
+ * Off by default: the host fixture is the ELRS 3.x module its parameter table
+ * was written for. Call after sim_boot() and before stepping.
+ */
+__attribute__((export_name("sim_enable_uid")))
+void sim_enable_uid(int on)
+{
+    if (on) {
+        s_status.fw_major = 4;
+        s_status.fw_minor = 1;
+        s_status.uid_valid = true;
+        static const uint8_t uid[6] = { 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC };
+        memcpy(s_status.uid, uid, sizeof(uid));
+    } else {
+        s_status.fw_major = 3;
+        s_status.fw_minor = 5;
+        s_status.uid_valid = false;
+    }
 }
 
 /*

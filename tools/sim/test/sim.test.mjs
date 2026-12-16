@@ -152,7 +152,8 @@ test('stepping does not leak the wasm stack', async () => {
 test('the parameter fixture loads through the real CRSF parser', async () => {
     const { ex } = await boot();
     const n = ex.sim_load_params();
-    assert.equal(n, 26, `the ELRS 3.x fixture has 26 fields, parser accepted ${n}`);
+    // param_count is highest field id + 1; BIND is id 27.
+    assert.equal(n, 28, `the fixture has 26 fields with highest id 27, parser accepted ${n}`);
     assert.equal(ex.sim_params_loaded(), 1);
 });
 
