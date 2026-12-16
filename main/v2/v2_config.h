@@ -55,6 +55,11 @@
 #define V2_MODE_BYPASS_LEVEL 0
 // PL18 Ultra drives its bay at 416000 baud; bypass mode taps that stream.
 #define V2_LISTEN_BAUDRATE   416000
+// 1 = CRSF2 (PL18 Ultra) virtual telemetry test firmware. Off in normal
+// builds; enabled with -DCRSF2_TELEMETRY_TEST=ON (see main/v2/v2_crsf2_test.c).
+#ifndef V2_CRSF2_TELEMETRY_TEST
+#define V2_CRSF2_TELEMETRY_TEST 0
+#endif
 
 // ---- UI timing ----
 #define V2_UI_TICK_MS        5
@@ -69,7 +74,6 @@
 #define V2_UI_DISSOLVE_STEPS 20
 #define V2_UI_SEL_MS         100
 #define V2_UI_VAL_MS         120   // option chip slide-in
-#define V2_UI_SPLASH_MS      1200
 #define V2_UI_HISTORY_LEN    120
 #define V2_UI_HISTORY_MS     250
 #define V2_UI_STALE_MS       2000

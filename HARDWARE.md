@@ -74,15 +74,25 @@ idf.py -p COM13 flash monitor
 idf.py -p COMx flash
 ```
 
-或直接 esptool：
+或直接 esptool（偏移与 `partitions.csv` / `build/flash_args` 一致）：
 
 ```bash
 python -m esptool --chip esp32c3 -p COMx -b 460800 \
   write_flash --flash_mode dio --flash_size 4MB --flash_freq 80m \
   0x0 build\bootloader\bootloader.bin \
   0x8000 build\partition_table\partition-table.bin \
-  0x10000 build\elrshelper.bin
+  0xf000 build\ota_data_initial.bin \
+  0x20000 build\elrshelper.bin
 ```
+
+CRSF2 虚拟回传测试固件（`CRSF2_TELEMETRY_TEST=ON`）默认编到独立目录
+`build_crsf2test/`，有线烧录时指定该目录和选项：
+
+```bash
+idf.py -B build_crsf2test -DCRSF2_TELEMETRY_TEST=ON -p COMx flash
+```
+
+不指定 `-B` 时 `idf.py -p COMx flash` 烧的是普通固件（`build/`）。
 
 烧录用 esptool / `idf.py flash` 就够，**不需要 OpenOCD**。VSCode 里请用
 ESP-IDF 的 “Build, Flash and Monitor”（UART），不要点 OpenOCD/JTAG 调试。

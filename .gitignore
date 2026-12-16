@@ -23,6 +23,7 @@ chat-export.jsonl
 **/build/
 build/
 build-v2/
+build_crsf2test/
 *.o
 *.a
 *.out

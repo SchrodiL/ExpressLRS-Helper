@@ -16,6 +16,9 @@
 #include "user_config.h"
 
 #include "v2_config.h"
+#if V2_CRSF2_TELEMETRY_TEST
+#include "v2_crsf2_test.h"
+#endif
 #include "v2_key.h"
 #include "v2_ui.h"
 
@@ -77,6 +80,9 @@ void board_app_main(void)
 	if (gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL) {
 		crsf_driver_set_listen_only(true);
 		halfduplex_uart_set_baudrate(V2_LISTEN_BAUDRATE);
+#if V2_CRSF2_TELEMETRY_TEST
+		v2_crsf2_test_set_enabled(true);
+#endif
 	}
 
 	ESP_LOGI(TAG,

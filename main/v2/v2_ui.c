@@ -24,6 +24,9 @@
 
 #include "qrcodegen.h"
 #include "v2_config.h"
+#if V2_CRSF2_TELEMETRY_TEST
+#include "v2_crsf2_test.h"
+#endif
 #include "v2_display.h"
 #include "v2_key.h"
 
@@ -43,8 +46,7 @@ static const char *TAG = "ui";
 #define HDR_H   20
 
 typedef enum {
-    SC_SPLASH = 0,
-    SC_DEVICE,
+    SC_DEVICE = 0,
     SC_MODEL,
     SC_QUICK,
     SC_BINDING,
@@ -70,7 +72,6 @@ typedef struct {
     bool monitor;
     scene_t scene;
     uint32_t scene_ms;
-    uint32_t splash_until;
     uint32_t last_draw_ms;
     uint32_t last_poll_ms;
     uint32_t last_hist_ms;
@@ -100,6 +101,7 @@ typedef struct {
     bool refresh_quiet;
     uint32_t reload_due_ms;
     uint32_t params_rev;
+    uint32_t params_load_seq;    // incremented on every CRSF_EVT_PARAMS_LOADED
     uint8_t menu_ids[MENU_MAX];
     char menu_names[MENU_MAX][24];
     int menu_n;
@@ -621,6 +623,14 @@ static const char *select_option(const char *values, int idx, char *buf, size_t 
         while (len > 0 && buf[len - 1] == ' ') {
             buf[--len] = 0;
         }
+    }
+
+    // Compact the ELRS 4.x switch-mode choices so the value editor keeps the
+    // common scale 4: "16ch Rate/2" -> "16ch 1/2", "12ch Mixed" -> "12ch M".
+    if (strcmp(buf, "16ch Rate/2") == 0) {
+        snprintf(buf, n, "16ch 1/2");
+    } else if (strcmp(buf, "12ch Mixed") == 0) {
+        snprintf(buf, n, "12ch M");
     }
 
     return buf;
@@ -3190,7 +3200,7 @@ typedef struct __attribute__((packed)) {
     uint8_t version;
     uint8_t count;
     uint8_t model;      // model id at save time (informational only)
-    uint8_t band;       // 1 = 2.4 GHz, 2 = 900 MHz, 0 = unknown
+    uint8_t band;       // 1 = 2.4 GHz, 2 = 900 MHz, 3 = X-Band, 0 = unknown
     uint8_t fw_major;
     uint8_t fw_minor;
     uint8_t fw_revision;
@@ -3350,17 +3360,47 @@ static bool profile_name_matches(const char *a, const char *b)
     return ant_a && ant_b;
 }
 
-static uint8_t profile_band_token(const char *s)
+enum {
+    PROFILE_BAND_UNKNOWN = 0,
+    PROFILE_BAND_24G = 1,
+    PROFILE_BAND_SUB = 2,
+    PROFILE_BAND_X = 3,
+};
+
+// Map an RF Band / device label to a band class. Sub-GHz matches any
+// regulatory frequency ("915MHz", "868MHz", "433MHz", ...), never a
+// specific frequency literal.
+static uint8_t profile_band_class(const char *s)
 {
-    char n[32];
+    if (!s) {
+        return PROFILE_BAND_UNKNOWN;
+    }
+    char n[48];
     profile_norm(n, sizeof(n), s);
+    if (!n[0]) {
+        return PROFILE_BAND_UNKNOWN;
+    }
+    if (strstr(n, "xband")) {
+        return PROFILE_BAND_X;
+    }
     if (strstr(n, "24ghz") || strstr(n, "24g")) {
-        return 1;
+        return PROFILE_BAND_24G;
     }
-    if (strstr(n, "900") || strstr(n, "915") || strstr(n, "868")) {
-        return 2;
+    if (strstr(n, "subg") || strstr(n, "subghz")) {
+        return PROFILE_BAND_SUB;
     }
-    return 0;
+    if (strstr(n, "mhz")) {
+        for (const char *p = n; *p; p++) {
+            if (*p >= '0' && *p <= '9') {
+                return PROFILE_BAND_SUB;
+            }
+        }
+    }
+    if (strstr(n, "900") || strstr(n, "915") || strstr(n, "868") ||
+        strstr(n, "866") || strstr(n, "433")) {
+        return PROFILE_BAND_SUB;
+    }
+    return PROFILE_BAND_UNKNOWN;
 }
 
 static bool profile_select_label(const crsf_param_field_t *f, uint8_t index,
@@ -3392,6 +3432,548 @@ static bool profile_select_label(const crsf_param_field_t *f, uint8_t index,
         }
         p = sep + 1;
     }
+}
+
+// ---- packet-rate / band / mode helpers
+//
+// ExpressLRS filters Packet Rate options by RF Band and handset baud rate
+// while keeping the ';' separators of filtered slots. The CRSF value is a
+// slot index into that list (empty slots included), never a compressed
+// visible-option ordinal. All resolvers below therefore walk slots with
+// profile_select_label() and return the real slot index.
+
+typedef struct {
+    uint16_t hz;
+    uint8_t full;     // "Full" (10-bit / OTA8) rate
+    uint8_t dvda;     // D / DK prefix (repeated sends)
+    uint8_t family;   // 0 = LoRa, 1 = high-speed (FLRC/GFSK)
+    uint8_t mode;     // 0 LoRa, 1 LoRa-DVDA, 2 FLRC, 3 FLRC-DVDA, 4 GFSK, 5 GFSK-DVDA
+} profile_rate_info_t;
+
+// Copy an option label, trim whitespace and drop a trailing "(...)" note such
+// as "(-112dBm)".
+static void profile_strip_note(const char *src, char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return;
+    }
+    out[0] = 0;
+    if (!src) {
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, src, n);
+    out[n] = 0;
+    char *p = out;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (p != out) {
+        memmove(out, p, strlen(p) + 1);
+    }
+    size_t len = strlen(out);
+    while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) {
+        out[--len] = 0;
+    }
+    if (len > 0 && out[len - 1] == ')') {
+        char *open = strrchr(out, '(');
+        if (open) {
+            *open = 0;
+            len = (size_t)(open - out);
+            while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) {
+                out[--len] = 0;
+            }
+        }
+    }
+}
+
+static bool profile_parse_rate_label(const char *src, profile_rate_info_t *out)
+{
+    if (!src || !out) {
+        return false;
+    }
+    char buf[PROFILE_LABEL_LEN + 8];
+    profile_strip_note(src, buf, sizeof(buf));
+    char *p = buf;
+    uint8_t prefix = 0;   // 0 none, 1 D, 2 DK, 3 F, 4 K
+    if ((p[0] == 'D' || p[0] == 'd') && (p[1] == 'K' || p[1] == 'k')) {
+        prefix = 2;
+        p += 2;
+    } else if (p[0] == 'D' || p[0] == 'd') {
+        prefix = 1;
+        p++;
+    } else if (p[0] == 'F' || p[0] == 'f') {
+        prefix = 3;
+        p++;
+    } else if (p[0] == 'K' || p[0] == 'k') {
+        prefix = 4;
+        p++;
+    }
+    if (!(p[0] >= '0' && p[0] <= '9')) {
+        return false;
+    }
+    uint32_t hz = 0;
+    while (*p >= '0' && *p <= '9') {
+        hz = hz * 10U + (uint32_t)(*p - '0');
+        if (hz > 100000U) {
+            return false;
+        }
+        p++;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if ((p[0] == 'H' || p[0] == 'h') && (p[1] == 'z' || p[1] == 'Z')) {
+        p += 2;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    bool full = false;
+    if (*p) {
+        if (strcasecmp(p, "Full") == 0) {
+            full = true;
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p || hz == 0) {
+        return false;
+    }
+    out->hz = (uint16_t)hz;
+    out->full = full ? 1 : 0;
+    switch (prefix) {
+    case 1:   // D50Hz = LoRa DVDA; D250/D500 = FLRC DVDA
+        out->dvda = 1;
+        if (hz == 50) {
+            out->family = 0;
+            out->mode = 1;
+        } else {
+            out->family = 1;
+            out->mode = 3;
+        }
+        break;
+    case 2:
+        out->dvda = 1;
+        out->family = 1;
+        out->mode = 5;
+        break;
+    case 3:
+        out->dvda = 0;
+        out->family = 1;
+        out->mode = 2;
+        break;
+    case 4:
+        out->dvda = 0;
+        out->family = 1;
+        out->mode = 4;
+        break;
+    default:
+        out->dvda = 0;
+        out->family = 0;
+        out->mode = 0;
+        break;
+    }
+    return true;
+}
+
+// Band implied by an exclusive rate label; 0 for shared labels (50Hz,
+// 100Hz Full, 250Hz) and the dual-band X modes (caller uses RF Band for X).
+static uint8_t profile_rate_label_band(const char *label)
+{
+    profile_rate_info_t r;
+    if (!profile_parse_rate_label(label, &r)) {
+        return PROFILE_BAND_UNKNOWN;
+    }
+    if (r.mode == 1) {
+        return PROFILE_BAND_SUB;       // D50Hz
+    }
+    if (r.mode == 0) {
+        if (r.hz == 25 || r.hz == 200) {
+            return PROFILE_BAND_SUB;
+        }
+        if (r.hz == 100 && !r.full) {
+            return PROFILE_BAND_SUB;
+        }
+        if (r.hz == 150 || r.hz == 500 || (r.hz == 333 && r.full)) {
+            return PROFILE_BAND_24G;
+        }
+        return PROFILE_BAND_UNKNOWN;
+    }
+    if (r.mode == 4) {                 // K1000 Full is 900M; K1000 is 2.4G
+        if (r.hz == 1000 && r.full) {
+            return PROFILE_BAND_SUB;
+        }
+        return r.hz == 1000 ? PROFILE_BAND_24G : PROFILE_BAND_UNKNOWN;
+    }
+    return PROFILE_BAND_24G;           // FLRC / FLRC-DVDA / GFSK-DVDA
+}
+
+static bool profile_rate_at(const crsf_param_field_t *f, int slot,
+                            profile_rate_info_t *out)
+{
+    char raw[PROFILE_LABEL_LEN + 1];
+    if (!profile_select_label(f, (uint8_t)slot, raw, sizeof(raw)) || !raw[0]) {
+        return false;   // empty slot
+    }
+    return profile_parse_rate_label(raw, out);
+}
+
+static int profile_rate_score(const profile_rate_info_t *src,
+                              const profile_rate_info_t *cand)
+{
+    int score = 0;
+    if (cand->full == src->full) {
+        score += 4;
+    }
+    if (cand->family == src->family) {
+        score += 2;
+    }
+    if (cand->dvda == src->dvda) {
+        score += 1;
+    }
+    return score;
+}
+
+// Resolve a Packet Rate option on the target module:
+//   T1 exact canonical label (Hz + Full + mode)
+//   T2 same Hz, best Full/family/DVDA match, then lowest slot index
+//   T3 numeric fallback: clamp to max/min Hz, otherwise nearest Hz; ties
+//      prefer the lower Hz; then the same attribute ranking
+// Returns the CRSF slot index (empty slots included) or -1.
+static int profile_rate_index(const crsf_param_field_t *f, const char *label)
+{
+    if (!f || !label) {
+        return -1;
+    }
+    profile_rate_info_t src;
+    if (!profile_parse_rate_label(label, &src)) {
+        return -1;
+    }
+    const int count = select_count(f->values);
+    if (count <= 0) {
+        return -1;
+    }
+    profile_rate_info_t r;
+
+    for (int i = 0; i < count; i++) {
+        if (!profile_rate_at(f, i, &r)) {
+            continue;
+        }
+        if (r.hz == src.hz && r.full == src.full && r.mode == src.mode) {
+            return i;
+        }
+    }
+
+    int best = -1;
+    int best_score = -1;
+    for (int i = 0; i < count; i++) {
+        if (!profile_rate_at(f, i, &r) || r.hz != src.hz) {
+            continue;
+        }
+        const int score = profile_rate_score(&src, &r);
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    if (best >= 0) {
+        return best;
+    }
+
+    bool found = false;
+    uint16_t min_hz = 0;
+    uint16_t max_hz = 0;
+    for (int i = 0; i < count; i++) {
+        if (!profile_rate_at(f, i, &r)) {
+            continue;
+        }
+        if (!found || r.hz < min_hz) {
+            min_hz = r.hz;
+        }
+        if (!found || r.hz > max_hz) {
+            max_hz = r.hz;
+        }
+        found = true;
+    }
+    if (!found) {
+        return -1;
+    }
+
+    uint16_t want_hz;
+    if (src.hz > max_hz) {
+        want_hz = max_hz;
+    } else if (src.hz < min_hz) {
+        want_hz = min_hz;
+    } else {
+        uint32_t best_diff = UINT32_MAX;
+        want_hz = min_hz;
+        for (int i = 0; i < count; i++) {
+            if (!profile_rate_at(f, i, &r)) {
+                continue;
+            }
+            const uint32_t diff = r.hz > src.hz
+                                      ? (uint32_t)(r.hz - src.hz)
+                                      : (uint32_t)(src.hz - r.hz);
+            if (diff < best_diff || (diff == best_diff && r.hz < want_hz)) {
+                best_diff = diff;
+                want_hz = r.hz;
+            }
+        }
+    }
+
+    best = -1;
+    best_score = -1;
+    for (int i = 0; i < count; i++) {
+        if (!profile_rate_at(f, i, &r) || r.hz != want_hz) {
+            continue;
+        }
+        const int score = profile_rate_score(&src, &r);
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static bool profile_is_rf_band_name(const char *name)
+{
+    char norm[24];
+    profile_norm(norm, sizeof(norm), name);
+    return strcmp(norm, "band") == 0 || strcmp(norm, "rfband") == 0 ||
+           strcmp(norm, "radioband") == 0;
+}
+
+static bool profile_is_rate_field_name(const char *name)
+{
+    char norm[24];
+    profile_norm(norm, sizeof(norm), name);
+    return strcmp(norm, "packetrate") == 0 || strcmp(norm, "airrate") == 0;
+}
+
+static bool profile_is_linkmode_field_name(const char *name)
+{
+    char norm[24];
+    profile_norm(norm, sizeof(norm), name);
+    return strcmp(norm, "linkmode") == 0;
+}
+
+static bool profile_is_switch_field_name(const char *name)
+{
+    char norm[24];
+    profile_norm(norm, sizeof(norm), name);
+    return strcmp(norm, "switchmode") == 0;
+}
+
+static bool profile_is_antenna_field_name(const char *name)
+{
+    char norm[24];
+    profile_norm(norm, sizeof(norm), name);
+    return strcmp(norm, "antennamode") == 0 || strcmp(norm, "antmode") == 0;
+}
+
+static bool profile_field_has_rf_bands(const crsf_param_field_t *f)
+{
+    const int count = select_count(f->values);
+    char opt[PROFILE_LABEL_LEN + 1];
+    for (int i = 0; i < count; i++) {
+        if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+            break;
+        }
+        if (opt[0] && profile_band_class(opt) != PROFILE_BAND_UNKNOWN) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int profile_band_option_index(const crsf_param_field_t *f, uint8_t band)
+{
+    if (!f || band == PROFILE_BAND_UNKNOWN) {
+        return -1;
+    }
+    const int count = select_count(f->values);
+    char opt[PROFILE_LABEL_LEN + 1];
+    for (int i = 0; i < count; i++) {
+        if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+            break;
+        }
+        if (opt[0] && profile_band_class(opt) == band) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int profile_exact_label_index(const crsf_param_field_t *f,
+                                     const char *label)
+{
+    if (!f || !label) {
+        return -1;
+    }
+    char want[PROFILE_LABEL_LEN + 4];
+    profile_strip_note(label, want, sizeof(want));
+    char wn[PROFILE_LABEL_LEN + 4];
+    profile_norm(wn, sizeof(wn), want);
+    if (!wn[0]) {
+        return -1;
+    }
+    const int count = select_count(f->values);
+    char opt[PROFILE_LABEL_LEN + 1];
+    for (int i = 0; i < count; i++) {
+        if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+            break;
+        }
+        if (!opt[0]) {
+            continue;
+        }
+        char on[PROFILE_LABEL_LEN + 4];
+        profile_norm(on, sizeof(on), opt);
+        if (strcmp(on, wn) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Power settings are hardware dependent: a profile saved on a device with a
+// wider range must clamp to the target device's available min/max instead of
+// being dropped. "Fan Thresh" uses the same mW scale and clamping rules.
+static bool profile_is_power_field(const char *name)
+{
+    char norm[24];
+    profile_norm(norm, sizeof(norm), name);
+    return strcmp(norm, "maxpower") == 0 ||
+           strcmp(norm, "fanthresh") == 0 ||
+           strcmp(norm, "fanthreshold") == 0;
+}
+
+// Parse a power option label into milliwatts: "1000", "1000mW" and dual-band
+// pairs such as "25/1000" (the UI shows the part after '/', so the last
+// number wins). Non-numeric modes like "MatchTX" / "Never" return false.
+static bool profile_power_mw(const char *label, uint32_t *out)
+{
+    if (!label || !out) {
+        return false;
+    }
+    const char *p = label;
+    uint32_t last = 0;
+    bool found = false;
+    while (*p) {
+        if (*p >= '0' && *p <= '9') {
+            uint32_t v = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (v > (UINT32_MAX - 9U) / 10U) {
+                    return false;
+                }
+                v = v * 10U + (uint32_t)(*p - '0');
+                p++;
+            }
+            last = v;
+            found = true;
+        } else {
+            p++;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    *out = last;
+    return true;
+}
+
+// Resolve a stored power option on the target module: exact label first
+// (MatchTX, Never, dual-band pairs), then numeric value. Values above the
+// target's maximum fall back to its maximum, below its minimum to its
+// minimum; an in-range value missing from a sparse list takes the nearest
+// step (ties prefer the lower power).
+static int profile_select_power_index(const crsf_param_field_t *f,
+                                      const char *label)
+{
+    if (!f || !label) {
+        return -1;
+    }
+    const int count = select_count(f->values);
+    if (count <= 0) {
+        return -1;
+    }
+
+    char want[PROFILE_LABEL_LEN + 1];
+    profile_norm(want, sizeof(want), label);
+    char opt[PROFILE_LABEL_LEN + 1];
+    if (want[0]) {
+        for (int i = 0; i < count; i++) {
+            if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+                break;
+            }
+            char norm[PROFILE_LABEL_LEN + 1];
+            profile_norm(norm, sizeof(norm), opt);
+            if (strcmp(norm, want) == 0) {
+                return i;
+            }
+        }
+    }
+
+    uint32_t src_mw;
+    if (!profile_power_mw(label, &src_mw)) {
+        return -1;
+    }
+    int exact = -1;
+    int nearest = -1;
+    int min_idx = -1;
+    int max_idx = -1;
+    uint32_t min_mw = 0;
+    uint32_t max_mw = 0;
+    uint32_t nearest_mw = 0;
+    uint32_t nearest_diff = 0;
+    for (int i = 0; i < count; i++) {
+        if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+            break;
+        }
+        uint32_t mw;
+        if (!profile_power_mw(opt, &mw)) {
+            continue;
+        }
+        if (min_idx < 0 || mw < min_mw) {
+            min_idx = i;
+            min_mw = mw;
+        }
+        if (max_idx < 0 || mw > max_mw) {
+            max_idx = i;
+            max_mw = mw;
+        }
+        if (mw == src_mw && exact < 0) {
+            exact = i;
+        }
+        const uint32_t diff = mw > src_mw ? mw - src_mw : src_mw - mw;
+        if (nearest < 0 || diff < nearest_diff ||
+            (diff == nearest_diff && mw < nearest_mw)) {
+            nearest = i;
+            nearest_diff = diff;
+            nearest_mw = mw;
+        }
+    }
+    if (exact >= 0) {
+        return exact;
+    }
+    if (min_idx < 0) {
+        return -1;   // target has no numeric power options
+    }
+    if (src_mw > max_mw) {
+        return max_idx;
+    }
+    if (src_mw < min_mw) {
+        return min_idx;
+    }
+    return nearest;
 }
 
 // Resolve an option label on the target device. Exact labels win; otherwise
@@ -3434,7 +4016,7 @@ static int profile_label_index(const crsf_param_field_t *f, const char *label,
             continue;
         }
         if (prefer_band) {
-            const uint8_t tok = profile_band_token(opt);
+            const uint8_t tok = profile_band_class(opt);
             if (tok == prefer_band) {
                 score += 3;
             } else if (tok != 0) {
@@ -3449,42 +4031,46 @@ static int profile_label_index(const crsf_param_field_t *f, const char *label,
     return best;
 }
 
-static int profile_option_contains(const crsf_param_field_t *f, const char *needle)
+// Band of the source packet-rate field, derived from the option-set
+// fingerprint (works for LR1121 sub-GHz-only builds where a "contains 1000"
+// heuristic would wrongly say 2.4 GHz).
+static uint8_t profile_rate_band(const crsf_param_field_t *f)
 {
+    if (!f) {
+        return PROFILE_BAND_UNKNOWN;
+    }
     const int count = select_count(f->values);
+    bool has24 = false;
+    bool hasSub = false;
     char opt[PROFILE_LABEL_LEN + 1];
     for (int i = 0; i < count; i++) {
         if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
             break;
         }
-        char norm[PROFILE_LABEL_LEN + 1];
-        profile_norm(norm, sizeof(norm), opt);
-        if (strstr(norm, needle)) {
-            return i;
+        if (!opt[0]) {
+            continue;
+        }
+        const uint8_t b = profile_rate_label_band(opt);
+        if (b == PROFILE_BAND_24G) {
+            has24 = true;
+        } else if (b == PROFILE_BAND_SUB) {
+            hasSub = true;
         }
     }
-    return -1;
-}
-
-// Band of the source device: option labels first, then a packet-rate
-// heuristic (2.4 GHz builds offer 500 Hz and faster, 900 MHz tops out at
-// 200 Hz).
-static uint8_t profile_rate_band(const crsf_param_field_t *f)
-{
+    if (has24 && !hasSub) {
+        return PROFILE_BAND_24G;
+    }
+    if (hasSub && !has24) {
+        return PROFILE_BAND_SUB;
+    }
     char lbl[PROFILE_LABEL_LEN + 1];
     if (profile_select_label(f, (uint8_t)f->value, lbl, sizeof(lbl))) {
-        const uint8_t tok = profile_band_token(lbl);
-        if (tok) {
-            return tok;
+        const uint8_t b = profile_rate_label_band(lbl);
+        if (b) {
+            return b;
         }
     }
-    if (strstr(f->values, "500") || strstr(f->values, "1000")) {
-        return 1;
-    }
-    if (strstr(f->values, "200")) {
-        return 2;
-    }
-    return 0;
+    return PROFILE_BAND_UNKNOWN;
 }
 
 static bool profile_collect(profile_blob_t *b)
@@ -3499,7 +4085,7 @@ static bool profile_collect(profile_blob_t *b)
         b->fw_minor = st->fw_minor;
         b->fw_revision = st->fw_revision;
     }
-    b->band = profile_band_token(b->device);
+    b->band = profile_band_class(b->device);
 
     const uint8_t n = crsf_params_get_count(MODULE_ID);
     bool rate_seen = false;
@@ -3523,11 +4109,21 @@ static bool profile_collect(profile_blob_t *b)
         if (strcmp(norm, "modelmatch") == 0 || strcmp(norm, "modelid") == 0) {
             continue;   // device-local binding setting, not portable
         }
-        if (!rate_seen && strcmp(norm, "packetrate") == 0) {
+        if (type == PARAM_FIELD_SELECT && !rate_seen &&
+            profile_is_rate_field_name(f.name)) {
             rate_seen = true;
             const uint8_t rb = profile_rate_band(&f);
-            if (rb) {
+            if (rb && b->band != PROFILE_BAND_X) {
                 b->band = rb;
+            }
+        }
+        if (type == PARAM_FIELD_SELECT && profile_is_rf_band_name(f.name)) {
+            char blabel[PROFILE_LABEL_LEN + 1];
+            blabel[0] = 0;
+            profile_select_label(&f, (uint8_t)f.value, blabel, sizeof(blabel));
+            const uint8_t bb = profile_band_class(blabel);
+            if (bb != PROFILE_BAND_UNKNOWN) {
+                b->band = bb;
             }
         }
 
@@ -3596,7 +4192,9 @@ static int profile_lookup_field(const char *name, uint8_t type, const char *labe
             continue;
         }
         if (type == PARAM_FIELD_SELECT) {
-            const int idx = profile_label_index(&f, label, band);
+            const int idx = profile_is_power_field(name)
+                                ? profile_select_power_index(&f, label)
+                                : profile_label_index(&f, label, band);
             if (idx < 0) {
                 continue;
             }
@@ -3610,6 +4208,47 @@ static int profile_lookup_field(const char *name, uint8_t type, const char *labe
         return id;
     }
     return -1;
+}
+
+static bool profile_decode_value(uint8_t type, const uint8_t *v, uint8_t len,
+                                 int64_t *out)
+{
+    const uint32_t be32 = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) |
+                          ((uint32_t)v[2] << 8) | v[3];
+    switch (type) {
+    case PARAM_FIELD_UINT8:
+        *out = v[0];
+        return true;
+    case PARAM_FIELD_INT8:
+        *out = (int8_t)v[0];
+        return true;
+    case PARAM_FIELD_UINT16:
+        if (len < 2) {
+            return false;
+        }
+        *out = ((uint16_t)v[0] << 8) | v[1];
+        return true;
+    case PARAM_FIELD_INT16:
+        if (len < 2) {
+            return false;
+        }
+        *out = (int16_t)(((uint16_t)v[0] << 8) | v[1]);
+        return true;
+    case PARAM_FIELD_UINT32:
+        if (len < 4) {
+            return false;
+        }
+        *out = (int64_t)(uint32_t)be32;
+        return true;
+    case PARAM_FIELD_INT32:
+        if (len < 4) {
+            return false;
+        }
+        *out = (int32_t)be32;
+        return true;
+    default:
+        return false;
+    }
 }
 
 static bool profile_value_in_range(uint8_t type, const uint8_t *v, uint8_t len,
@@ -3658,50 +4297,105 @@ static bool profile_value_in_range(uint8_t type, const uint8_t *v, uint8_t len,
     return x >= (int64_t)f->min && x <= (int64_t)f->max;
 }
 
-static bool profile_has_antenna_entry(const profile_blob_t *b)
+// ---- profile apply helpers
+
+enum {
+    PROFILE_E_BAND = 0,
+    PROFILE_E_RATE,
+    PROFILE_E_LINK,
+    PROFILE_E_SWITCH,
+    PROFILE_E_ANT,
+    PROFILE_E_COUNT,
+};
+
+enum {
+    PROFILE_AP_BAND = 0,
+    PROFILE_AP_WAIT_RELOAD,
+    PROFILE_AP_RATE,
+    PROFILE_AP_LINK,
+    PROFILE_AP_SWITCH,
+    PROFILE_AP_ANTENNA,
+    PROFILE_AP_REST,
+};
+
+#define PROFILE_RELOAD_SETTLE_MS 45
+#define PROFILE_RELOAD_TIMEOUT_MS 8000
+
+static int16_t s_apply_e[PROFILE_E_COUNT];
+static uint8_t s_apply_phase;
+static uint8_t s_apply_rest_idx;
+static uint8_t s_apply_source_band;
+static uint8_t s_apply_target_band;
+static uint8_t s_apply_wait_next_phase;
+static uint8_t s_apply_wait_stage;
+static uint32_t s_apply_wait_seq;
+static uint32_t s_apply_wait_deadline_ms;
+
+static int profile_classify_entry(const uint8_t *e)
 {
-    for (uint8_t i = 0; i < b->count; i++) {
-        char norm[24];
-        profile_norm(norm, sizeof(norm), (const char *)b->e[i]);
-        if (strstr(norm, "antenna")) {
-            return true;
-        }
+    if (!e || (e[P_OFF_TYPE] & 0x7F) != PARAM_FIELD_SELECT) {
+        return -1;
     }
-    return false;
+    const char *name = (const char *)e;
+    const char *label = (const char *)(e + PROFILE_NAME_LEN);
+    if (profile_is_rf_band_name(name) &&
+        profile_band_class(label) != PROFILE_BAND_UNKNOWN) {
+        return PROFILE_E_BAND;
+    }
+    if (profile_is_rate_field_name(name)) {
+        return PROFILE_E_RATE;
+    }
+    if (profile_is_linkmode_field_name(name)) {
+        return PROFILE_E_LINK;
+    }
+    if (profile_is_switch_field_name(name)) {
+        return PROFILE_E_SWITCH;
+    }
+    if (profile_is_antenna_field_name(name)) {
+        return PROFILE_E_ANT;
+    }
+    return -1;
 }
 
-static bool profile_has_band_entry(const profile_blob_t *b)
+static uint8_t profile_blob_band(const profile_blob_t *b)
 {
+    if (!b) {
+        return PROFILE_BAND_UNKNOWN;
+    }
     for (uint8_t i = 0; i < b->count; i++) {
         const uint8_t *e = b->e[i];
-        char norm[24];
-        profile_norm(norm, sizeof(norm), (const char *)e);
-        if (strcmp(norm, "band") && strcmp(norm, "rfband") &&
-            strcmp(norm, "radioband")) {
+        if ((e[P_OFF_TYPE] & 0x7F) != PARAM_FIELD_SELECT) {
             continue;
         }
-        if (profile_band_token((const char *)(e + PROFILE_NAME_LEN)) != 0) {
-            return true;
+        if (profile_is_rf_band_name((const char *)e)) {
+            const uint8_t bb = profile_band_class((const char *)(e + PROFILE_NAME_LEN));
+            if (bb != PROFILE_BAND_UNKNOWN) {
+                return bb;
+            }
         }
     }
-    return false;
-}
-
-static void profile_queue_select(uint8_t id, uint8_t index)
-{
-    uint8_t v = index;
-    if (crsf_driver_write_param(MODULE_ID, id, &v, 1)) {
-        crsf_params_apply_write(MODULE_ID, id, &v, 1);
+    for (uint8_t i = 0; i < b->count; i++) {
+        const uint8_t *e = b->e[i];
+        if ((e[P_OFF_TYPE] & 0x7F) != PARAM_FIELD_SELECT) {
+            continue;
+        }
+        if (profile_is_rate_field_name((const char *)e)) {
+            const uint8_t rb =
+                profile_rate_label_band((const char *)(e + PROFILE_NAME_LEN));
+            if (rb) {
+                return rb;
+            }
+        }
     }
+    if (b->band == PROFILE_BAND_24G || b->band == PROFILE_BAND_SUB ||
+        b->band == PROFILE_BAND_X) {
+        return b->band;
+    }
+    return profile_band_class(b->device);
 }
 
-// Fill in settings the source device did not have: a single-antenna source
-// leaves the target's antenna mode at "Switch", and a single-band source
-// keeps its band when the target exposes an RF band select.
-static void profile_apply_defaults(const profile_blob_t *b)
+static int profile_find_target_field(int kind, crsf_param_field_t *out)
 {
-    bool band_done = profile_has_band_entry(b);
-    bool ant_done = profile_has_antenna_entry(b);
     const uint8_t n = crsf_params_get_count(MODULE_ID);
     for (uint8_t id = 1; id <= n && id < CRSF_PARAM_MAX; id++) {
         crsf_param_field_t f;
@@ -3711,33 +4405,223 @@ static void profile_apply_defaults(const profile_blob_t *b)
         if (field_type(&f) != PARAM_FIELD_SELECT) {
             continue;
         }
-        char norm[24];
-        profile_norm(norm, sizeof(norm), f.name);
-
-        if (!ant_done && strstr(norm, "antenna")) {
-            ant_done = true;
-            const int idx = profile_option_contains(&f, "switch");
-            if (idx >= 0 && (int)f.value != idx) {
-                profile_queue_select(id, (uint8_t)idx);
-            }
+        bool match = false;
+        switch (kind) {
+        case PROFILE_E_BAND:
+            match = profile_is_rf_band_name(f.name) &&
+                    profile_field_has_rf_bands(&f);
+            break;
+        case PROFILE_E_RATE:
+            match = profile_is_rate_field_name(f.name);
+            break;
+        case PROFILE_E_LINK:
+            match = profile_is_linkmode_field_name(f.name);
+            break;
+        case PROFILE_E_SWITCH:
+            match = profile_is_switch_field_name(f.name);
+            break;
+        case PROFILE_E_ANT:
+            match = profile_is_antenna_field_name(f.name);
+            break;
+        default:
+            break;
+        }
+        if (!match) {
             continue;
         }
-        if (!band_done && b->band != 0 &&
-            (strcmp(norm, "band") == 0 || strcmp(norm, "rfband") == 0 ||
-             strcmp(norm, "radioband") == 0)) {
-            band_done = true;
-            const int idx = profile_label_index(
-                &f, b->band == 1 ? "2.4G" : "900M", b->band);
-            if (idx < 0 || (int)f.value == idx) {
-                continue;
-            }
-            char opt[PROFILE_LABEL_LEN + 1];
-            if (profile_select_label(&f, (uint8_t)idx, opt, sizeof(opt)) &&
-                profile_band_token(opt) == b->band) {
-                profile_queue_select(id, (uint8_t)idx);
-            }
+        if (out) {
+            *out = f;
+        }
+        return id;
+    }
+    return -1;
+}
+
+static uint8_t profile_selected_band_class(const crsf_param_field_t *f)
+{
+    char opt[PROFILE_LABEL_LEN + 1];
+    if (profile_select_label(f, (uint8_t)f->value, opt, sizeof(opt))) {
+        return profile_band_class(opt);
+    }
+    return PROFILE_BAND_UNKNOWN;
+}
+
+static uint8_t profile_choose_target_band(const crsf_param_field_t *bandf,
+                                          uint8_t src_band)
+{
+    const bool has24 = profile_band_option_index(bandf, PROFILE_BAND_24G) >= 0;
+    const bool hasSub = profile_band_option_index(bandf, PROFILE_BAND_SUB) >= 0;
+    const bool hasX = profile_band_option_index(bandf, PROFILE_BAND_X) >= 0;
+    if (src_band == PROFILE_BAND_X) {
+        if (hasX) {
+            return PROFILE_BAND_X;
+        }
+        if (has24) {
+            return PROFILE_BAND_24G;
+        }
+        if (hasSub) {
+            return PROFILE_BAND_SUB;
+        }
+    } else if (src_band == PROFILE_BAND_24G) {
+        if (has24) {
+            return PROFILE_BAND_24G;
+        }
+        if (hasSub) {
+            return PROFILE_BAND_SUB;
+        }
+        if (hasX) {
+            return PROFILE_BAND_X;
+        }
+    } else if (src_band == PROFILE_BAND_SUB) {
+        if (hasSub) {
+            return PROFILE_BAND_SUB;
+        }
+        if (has24) {
+            return PROFILE_BAND_24G;
+        }
+        if (hasX) {
+            return PROFILE_BAND_X;
+        }
+    } else {
+        if (has24) {
+            return PROFILE_BAND_24G;
+        }
+        if (hasSub) {
+            return PROFILE_BAND_SUB;
+        }
+        if (hasX) {
+            return PROFILE_BAND_X;
         }
     }
+    return PROFILE_BAND_UNKNOWN;
+}
+
+// Switch Mode option families depend on whether the current rate is a Full
+// (OTA8) rate:
+//   Full:     8ch;16ch Rate/2;12ch Mixed
+//   non-Full: Wide;Hybrid
+// 12ch Mixed has no non-Full mode; ExpressLRS's adjustSwitchModeForAirRate()
+// resets it to smWideOr8ch (Wide), which is what we map to here.
+static int profile_switch_target_index(const crsf_param_field_t *f,
+                                       const char *src_label)
+{
+    char norm[PROFILE_LABEL_LEN + 4];
+    profile_norm(norm, sizeof(norm), src_label);
+    int src_kind = -1;   // 0 = 8ch/Wide, 1 = 16ch/Hybrid, 2 = 12ch Mixed
+    if (strcmp(norm, "wide") == 0 || strcmp(norm, "8ch") == 0) {
+        src_kind = 0;
+    } else if (strcmp(norm, "hybrid") == 0 || strcmp(norm, "16chrate2") == 0 ||
+               strcmp(norm, "16ch12") == 0) {
+        src_kind = 1;
+    } else if (strcmp(norm, "12chmixed") == 0 || strcmp(norm, "12chm") == 0) {
+        src_kind = 2;
+    } else {
+        return -1;
+    }
+
+    const int count = select_count(f->values);
+    bool has_full = false;
+    bool has_4ch = false;
+    char opt[PROFILE_LABEL_LEN + 1];
+    for (int i = 0; i < count; i++) {
+        if (!profile_select_label(f, (uint8_t)i, opt, sizeof(opt))) {
+            break;
+        }
+        if (!opt[0]) {
+            continue;
+        }
+        char on[PROFILE_LABEL_LEN + 4];
+        profile_norm(on, sizeof(on), opt);
+        if (strcmp(on, "8ch") == 0 || strcmp(on, "16chrate2") == 0 ||
+            strcmp(on, "12chmixed") == 0) {
+            has_full = true;
+        } else if (strcmp(on, "wide") == 0 || strcmp(on, "hybrid") == 0) {
+            has_4ch = true;
+        }
+    }
+    if (!has_full && !has_4ch) {
+        return -1;
+    }
+    const bool target_full = has_full;
+    const char *want;
+    if (target_full) {
+        want = src_kind == 0 ? "8ch"
+               : src_kind == 1 ? "16ch Rate/2"
+                               : "12ch Mixed";
+    } else {
+        want = src_kind == 1 ? "Hybrid" : "Wide";
+    }
+    return profile_exact_label_index(f, want);
+}
+
+static int profile_antenna_target_index(const crsf_param_field_t *f,
+                                        const char *src_label,
+                                        bool force_gemini, bool has_src)
+{
+    if (force_gemini) {
+        return profile_exact_label_index(f, "Gemini");
+    }
+    if (has_src && src_label && src_label[0]) {
+        return profile_exact_label_index(f, src_label);
+    }
+    return profile_exact_label_index(f, "Switch");
+}
+
+static bool profile_write_select_index(uint8_t id, int sel)
+{
+    if (sel < 0 || sel > 255) {
+        return false;
+    }
+    uint8_t v = (uint8_t)sel;
+    if (!crsf_driver_write_param(MODULE_ID, id, &v, 1)) {
+        return false;
+    }
+    crsf_params_apply_write(MODULE_ID, id, &v, 1);
+    return true;
+}
+
+// Returns true when the phase should advance (write sent, or retries
+// exhausted); false means the write queue was full and the phase must retry.
+static bool profile_apply_select(uint8_t id, int idx, uint32_t now, bool *wrote)
+{
+    *wrote = false;
+    if (profile_write_select_index(id, idx)) {
+        s_apply_tries = 0;
+        *wrote = true;
+        return true;
+    }
+    if (++s_apply_tries > 50) {
+        s_apply_tries = 0;
+        return true;
+    }
+    s_apply_next_ms = now + 20;
+    return false;
+}
+
+static void profile_apply_mark_entry(int idx)
+{
+    if (idx < 0) {
+        return;
+    }
+    if (s_apply_idx < s_apply_blob.count) {
+        s_apply_idx++;
+    }
+}
+
+static void profile_apply_set_phase(uint8_t phase, uint32_t now, uint32_t delay)
+{
+    s_apply_phase = phase;
+    s_apply_next_ms = now + delay;
+    s_apply_tries = 0;
+}
+
+static void profile_apply_wait_reload(uint8_t next_phase, uint32_t now)
+{
+    s_apply_wait_next_phase = next_phase;
+    s_apply_wait_stage = 0;
+    s_apply_phase = PROFILE_AP_WAIT_RELOAD;
+    s_apply_next_ms = now + PROFILE_RELOAD_SETTLE_MS;
+    s_apply_tries = 0;
 }
 
 static void profile_start_apply(void)
@@ -3745,21 +4629,43 @@ static void profile_start_apply(void)
     s_apply_idx = 0;
     s_apply_ok = 0;
     s_apply_tries = 0;
+    s_apply_rest_idx = 0;
+    s_apply_wait_next_phase = 0;
+    s_apply_wait_stage = 0;
+    s_apply_wait_seq = s.params_load_seq;
+    s_apply_wait_deadline_ms = 0;
+    for (int k = 0; k < PROFILE_E_COUNT; k++) {
+        s_apply_e[k] = -1;
+    }
+    for (uint8_t i = 0; i < s_apply_blob.count; i++) {
+        const int kind = profile_classify_entry(s_apply_blob.e[i]);
+        if (kind >= 0 && kind < PROFILE_E_COUNT && s_apply_e[kind] < 0) {
+            s_apply_e[kind] = (int16_t)i;
+        }
+    }
+    s_apply_source_band = profile_blob_band(&s_apply_blob);
+    s_apply_target_band = PROFILE_BAND_UNKNOWN;
+    s.reload_scheduled = false;   // apply owns its own reloads
     s_apply_active = true;
-    s_apply_next_ms = now_ms();
-    profile_apply_defaults(&s_apply_blob);
+    profile_apply_set_phase(PROFILE_AP_BAND, now_ms(), 0);
 }
 
 static void profile_apply_abort(const char *msg)
 {
     s_apply_active = false;
     s_apply_tries = 0;
+    s_apply_wait_stage = 0;
+    s.refresh_quiet = false;
     toast(msg);
     scene_slide(SC_PROFILE, 1, -1);
 }
 
-// Paced restore: the CRSF write queue is only four deep, so one entry is
-// queued every ~35 ms and the UI shows the progress.
+// Ordered restore: RF Band -> Packet Rate -> Link Mode -> Switch Mode ->
+// Antenna Mode -> remaining entries. The module recomputes option lists when
+// RF Band / Packet Rate / Link Mode change, so those phases reload parameters
+// and wait for CRSF_EVT_PARAMS_LOADED before resolving the next dependent
+// field. Profile entries that are not part of this chain keep their paced
+// 35 ms restore.
 static void profile_apply_step(uint32_t now)
 {
     if (!s_apply_active) {
@@ -3772,54 +4678,266 @@ static void profile_apply_step(uint32_t now)
         profile_apply_abort("DISCONNECTED");
         return;
     }
-    if (s_apply_idx >= s_apply_blob.count) {
-        s_apply_active = false;
-        toast("APPLIED");
-        schedule_param_refresh();
-        scene_slide(SC_PROFILE, 1, -1);
+
+    switch (s_apply_phase) {
+    case PROFILE_AP_WAIT_RELOAD:
+        if (s_apply_wait_stage == 0) {
+            s.refresh_quiet = true;
+            crsf_driver_trigger_param_load();
+            s_apply_wait_seq = s.params_load_seq;
+            s_apply_wait_deadline_ms = now + PROFILE_RELOAD_TIMEOUT_MS;
+            s_apply_wait_stage = 1;
+            return;
+        }
+        if (s.params_load_seq != s_apply_wait_seq) {
+            s_apply_phase = s_apply_wait_next_phase;
+            s_apply_next_ms = now + 5;
+            s_apply_tries = 0;
+            return;
+        }
+        if ((int32_t)(now - s_apply_wait_deadline_ms) >= 0) {
+            profile_apply_abort("RELOAD TIMEOUT");
+        }
+        return;
+
+    case PROFILE_AP_BAND: {
+        const int eidx = s_apply_e[PROFILE_E_BAND];
+        uint8_t src_band = s_apply_source_band;
+        if (eidx >= 0) {
+            const char *label =
+                (const char *)(s_apply_blob.e[eidx] + PROFILE_NAME_LEN);
+            const uint8_t bb = profile_band_class(label);
+            if (bb) {
+                src_band = bb;
+            }
+        }
+        crsf_param_field_t f;
+        const int id = profile_find_target_field(PROFILE_E_BAND, &f);
+        if (id >= 0) {
+            const uint8_t want = profile_choose_target_band(&f, src_band);
+            if (want != PROFILE_BAND_UNKNOWN) {
+                const int idx = profile_band_option_index(&f, want);
+                if (idx >= 0) {
+                    if ((int)f.value == idx) {
+                        s_apply_target_band = want;
+                    } else {
+                        bool wrote = false;
+                        if (!profile_apply_select((uint8_t)id, idx, now, &wrote)) {
+                            return;
+                        }
+                        if (wrote) {
+                            s_apply_target_band = want;
+                            s_apply_ok++;
+                            profile_apply_mark_entry(eidx);
+                            profile_apply_wait_reload(PROFILE_AP_RATE, now);
+                            return;
+                        }
+                        s_apply_target_band = profile_selected_band_class(&f);
+                    }
+                }
+            }
+        }
+        profile_apply_mark_entry(eidx);
+        profile_apply_set_phase(PROFILE_AP_RATE, now, 0);
         return;
     }
 
-    const uint8_t *e = s_apply_blob.e[s_apply_idx];
-    const uint8_t type = e[P_OFF_TYPE];
-    const uint8_t len = e[P_OFF_LEN];
-    crsf_param_field_t f;
-    int sel = -1;
-    const int id = profile_lookup_field(
-        (const char *)e, type,
-        type == PARAM_FIELD_SELECT ? (const char *)(e + PROFILE_NAME_LEN) : NULL,
-        s_apply_blob.band, &f, &sel);
-    uint8_t payload[4] = {0};
-    uint8_t out_len = 0;
-    if (id >= 0) {
-        if (type == PARAM_FIELD_SELECT) {
-            payload[0] = (uint8_t)sel;
-            out_len = 1;
-        } else if (len >= 1 && len <= 4 &&
-                   profile_value_in_range(type, e + P_OFF_VALUE, len, &f)) {
-            memcpy(payload, e + P_OFF_VALUE, len);
-            out_len = len;
+    case PROFILE_AP_RATE: {
+        const int eidx = s_apply_e[PROFILE_E_RATE];
+        if (eidx >= 0) {
+            const char *label =
+                (const char *)(s_apply_blob.e[eidx] + PROFILE_NAME_LEN);
+            crsf_param_field_t f;
+            const int id = profile_find_target_field(PROFILE_E_RATE, &f);
+            if (id >= 0) {
+                const int idx = profile_rate_index(&f, label);
+                if (idx >= 0 && (int)f.value != idx) {
+                    bool wrote = false;
+                    if (!profile_apply_select((uint8_t)id, idx, now, &wrote)) {
+                        return;
+                    }
+                    if (wrote) {
+                        s_apply_ok++;
+                        profile_apply_mark_entry(eidx);
+                        profile_apply_wait_reload(PROFILE_AP_LINK, now);
+                        return;
+                    }
+                }
+            }
         }
-    }
-    if (id < 0 || out_len == 0) {
-        s_apply_idx++;
-        s_apply_next_ms = now + 10;
+        profile_apply_mark_entry(eidx);
+        profile_apply_set_phase(PROFILE_AP_LINK, now, 0);
         return;
     }
-    if (!crsf_driver_write_param(MODULE_ID, (uint8_t)id, payload, out_len)) {
-        // queue full: retry, but do not let one entry stall the whole apply
-        if (++s_apply_tries > 50) {
-            s_apply_tries = 0;
-            s_apply_idx++;
+
+    case PROFILE_AP_LINK: {
+        const int eidx = s_apply_e[PROFILE_E_LINK];
+        if (eidx >= 0) {
+            const char *label =
+                (const char *)(s_apply_blob.e[eidx] + PROFILE_NAME_LEN);
+            crsf_param_field_t f;
+            const int id = profile_find_target_field(PROFILE_E_LINK, &f);
+            if (id >= 0) {
+                const int idx = profile_exact_label_index(&f, label);
+                if (idx >= 0 && (int)f.value != idx) {
+                    bool wrote = false;
+                    if (!profile_apply_select((uint8_t)id, idx, now, &wrote)) {
+                        return;
+                    }
+                    if (wrote) {
+                        s_apply_ok++;
+                        profile_apply_mark_entry(eidx);
+                        profile_apply_wait_reload(PROFILE_AP_SWITCH, now);
+                        return;
+                    }
+                }
+            }
         }
-        s_apply_next_ms = now + 20;
+        profile_apply_mark_entry(eidx);
+        profile_apply_set_phase(PROFILE_AP_SWITCH, now, 0);
         return;
     }
-    s_apply_tries = 0;
-    crsf_params_apply_write(MODULE_ID, (uint8_t)id, payload, out_len);
-    s_apply_ok++;
-    s_apply_idx++;
-    s_apply_next_ms = now + 35;
+
+    case PROFILE_AP_SWITCH: {
+        const int eidx = s_apply_e[PROFILE_E_SWITCH];
+        if (eidx >= 0) {
+            const char *label =
+                (const char *)(s_apply_blob.e[eidx] + PROFILE_NAME_LEN);
+            crsf_param_field_t f;
+            const int id = profile_find_target_field(PROFILE_E_SWITCH, &f);
+            if (id >= 0) {
+                const int idx = profile_switch_target_index(&f, label);
+                if (idx >= 0 && (int)f.value != idx) {
+                    bool wrote = false;
+                    if (!profile_apply_select((uint8_t)id, idx, now, &wrote)) {
+                        return;
+                    }
+                    if (wrote) {
+                        s_apply_ok++;
+                        profile_apply_mark_entry(eidx);
+                        profile_apply_set_phase(PROFILE_AP_ANTENNA, now, 5);
+                        return;
+                    }
+                }
+            }
+        }
+        profile_apply_mark_entry(eidx);
+        profile_apply_set_phase(PROFILE_AP_ANTENNA, now, 5);
+        return;
+    }
+
+    case PROFILE_AP_ANTENNA: {
+        const int eidx = s_apply_e[PROFILE_E_ANT];
+        crsf_param_field_t f;
+        const int id = profile_find_target_field(PROFILE_E_ANT, &f);
+        if (id >= 0) {
+            const bool force_gemini = (s_apply_target_band == PROFILE_BAND_X);
+            const char *src_label =
+                eidx >= 0
+                    ? (const char *)(s_apply_blob.e[eidx] + PROFILE_NAME_LEN)
+                    : NULL;
+            const int idx = profile_antenna_target_index(
+                &f, src_label, force_gemini, eidx >= 0);
+            if (idx >= 0 && (int)f.value != idx) {
+                bool wrote = false;
+                if (!profile_apply_select((uint8_t)id, idx, now, &wrote)) {
+                    return;
+                }
+                if (wrote) {
+                    if (eidx >= 0) {
+                        s_apply_ok++;
+                    }
+                    profile_apply_mark_entry(eidx);
+                    profile_apply_set_phase(PROFILE_AP_REST, now, 5);
+                    return;
+                }
+            }
+        }
+        profile_apply_mark_entry(eidx);
+        profile_apply_set_phase(PROFILE_AP_REST, now, 5);
+        return;
+    }
+
+    case PROFILE_AP_REST: {
+        while (s_apply_rest_idx < s_apply_blob.count &&
+               profile_classify_entry(s_apply_blob.e[s_apply_rest_idx]) >= 0) {
+            s_apply_rest_idx++;
+        }
+        if (s_apply_rest_idx >= s_apply_blob.count) {
+            s_apply_active = false;
+            s_apply_idx = s_apply_blob.count;
+            toast("APPLIED");
+            schedule_param_refresh();
+            scene_slide(SC_PROFILE, 1, -1);
+            return;
+        }
+
+        const uint8_t i = s_apply_rest_idx;
+        const uint8_t *e = s_apply_blob.e[i];
+        const uint8_t type = e[P_OFF_TYPE];
+        const uint8_t len = e[P_OFF_LEN];
+        crsf_param_field_t f;
+        int sel = -1;
+        const int id = profile_lookup_field(
+            (const char *)e, type,
+            type == PARAM_FIELD_SELECT ? (const char *)(e + PROFILE_NAME_LEN) : NULL,
+            s_apply_blob.band, &f, &sel);
+        uint8_t payload[4] = {0};
+        uint8_t out_len = 0;
+        if (id >= 0) {
+            if (type == PARAM_FIELD_SELECT) {
+                payload[0] = (uint8_t)sel;
+                out_len = 1;
+            } else if (len >= 1 && len <= 4) {
+                if (profile_is_power_field((const char *)e) && f.max > f.min) {
+                    int64_t x;
+                    if (profile_decode_value(type, e + P_OFF_VALUE, len, &x)) {
+                        if (x < (int64_t)f.min) {
+                            x = (int64_t)f.min;
+                        } else if (x > (int64_t)f.max) {
+                            x = (int64_t)f.max;
+                        }
+                        const uint32_t u = (uint32_t)x;
+                        for (uint8_t b = 0; b < len; b++) {
+                            payload[b] = (uint8_t)(u >> (8U * (len - 1U - b)));
+                        }
+                        out_len = len;
+                    }
+                } else if (profile_value_in_range(type, e + P_OFF_VALUE, len, &f)) {
+                    memcpy(payload, e + P_OFF_VALUE, len);
+                    out_len = len;
+                }
+            }
+        }
+        if (id < 0 || out_len == 0) {
+            s_apply_rest_idx++;
+            profile_apply_mark_entry((int)i);
+            s_apply_next_ms = now + 10;
+            return;
+        }
+        if (!crsf_driver_write_param(MODULE_ID, (uint8_t)id, payload, out_len)) {
+            // queue full: retry, but do not let one entry stall the whole apply
+            if (++s_apply_tries > 50) {
+                s_apply_tries = 0;
+                s_apply_rest_idx++;
+                profile_apply_mark_entry((int)i);
+            }
+            s_apply_next_ms = now + 20;
+            return;
+        }
+        s_apply_tries = 0;
+        crsf_params_apply_write(MODULE_ID, (uint8_t)id, payload, out_len);
+        s_apply_ok++;
+        s_apply_rest_idx++;
+        profile_apply_mark_entry((int)i);
+        s_apply_next_ms = now + 35;
+        return;
+    }
+
+    default:
+        profile_apply_abort("APPLY ERROR");
+        return;
+    }
 }
 
 static void profile_button_bg(int x, int y, int w, int h, v2_color_t ring)
@@ -4218,22 +5336,9 @@ static void draw_mon_raw(void)
     v2_display_text(6, 120, "UP/DN PAGE", 1, V2_G2);
 }
 
-static void draw_splash(void)
-{
-    v2_display_clear(V2_BG);
-    v2_display_fill(8, 30, 6, 60, V2_ORANGE);
-    v2_display_text(24, 26, "ELRS HELPER", 3, V2_WHITE);
-    v2_display_text(24, 62, "HANDSET / SNIFFER", 1, V2_G3);
-    v2_display_text(24, 78, s.monitor ? "SILENT MONITOR" : "MASTER MODE", 2,
-                    s.monitor ? V2_ORANGE : V2_GREEN);
-    v2_display_text(24, 108, "ST7789 240x135", 1, V2_G3);
-    v2_display_flush();
-}
-
 static void draw_scene(void)
 {
     switch (s.scene) {
-    case SC_SPLASH: draw_splash(); break;
     case SC_DEVICE: draw_device(); break;
     case SC_MODEL: draw_model(); break;
     case SC_QUICK: draw_quick(); break;
@@ -4268,6 +5373,10 @@ static void go_home(void)
 
 static void listen_baud_cycle(void)
 {
+#if V2_CRSF2_TELEMETRY_TEST
+    // The CRSF2 telemetry responder is fixed at 416000 baud.
+    return;
+#endif
     static const uint32_t table[] = {115200, 400000, 416000, 921600, 1870000, 3750000, 5250000};
     size_t idx = 0;
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
@@ -4662,7 +5771,7 @@ static void menu_enter(void)
 static void ota_scene_enter(uint32_t now)
 {
     s.ota_return_scene = s.scene;
-    if (s.ota_return_scene == SC_SPLASH || s.ota_return_scene == SC_OTA_WIFI) {
+    if (s.ota_return_scene == SC_OTA_WIFI) {
         s.ota_return_scene = SC_DEVICE;
     }
     if (!ota_wifi_start()) {
@@ -4680,7 +5789,7 @@ static void ota_scene_leave(void)
     ota_wifi_stop();
     s.ota_restart_ms = 0;
     scene_t back = s.ota_return_scene;
-    if (back == SC_OTA_WIFI || back == SC_SPLASH) {
+    if (back == SC_OTA_WIFI) {
         back = SC_DEVICE;
     }
     scene_slide(back, 1, -1);
@@ -4703,13 +5812,6 @@ static void handle_key(const v2_key_event_t *ev)
         }
         if (ev->key == V2_KEY_CENTER && press) {
             ota_scene_leave();
-        }
-        return;
-    }
-
-    if (s.scene == SC_SPLASH) {
-        if (press) {
-            go_home();
         }
         return;
     }
@@ -5154,7 +6256,15 @@ static void poll_mode(uint32_t now)
     if (raw) {
         crsf_driver_set_listen_only(true);
         halfduplex_uart_set_baudrate(s.listen_baud);
+#if V2_CRSF2_TELEMETRY_TEST
+        v2_crsf2_test_set_enabled(true);
+#endif
     } else {
+#if V2_CRSF2_TELEMETRY_TEST
+        // Stop the responder before the driver swaps back to master mode,
+        // so it cannot collide with a CRSF master frame.
+        v2_crsf2_test_set_enabled(false);
+#endif
         halfduplex_uart_set_baudrate(crsf_driver_get_current_baudrate());
         crsf_driver_set_listen_only(false);
         s.load_requested = false;
@@ -5212,6 +6322,7 @@ static void poll_crsf(uint32_t now)
             s.menu_stack_n = 0;
         } else if (evt.type == CRSF_EVT_PARAMS_LOADED) {
             s.rebuild_pending = true;
+            s.params_load_seq++;
         }
     }
 
@@ -5342,8 +6453,8 @@ static void poll_crsf(uint32_t now)
 static void v2_ui_task(void *arg)
 {
     uint32_t now = now_ms();
-    s.scene = SC_SPLASH;
-    s.splash_until = now + V2_UI_SPLASH_MS;
+    s.scene = s.monitor ? SC_MON_HOME : SC_DEVICE;
+    s.scene_ms = now;
     s.last_draw_ms = now;
     s.last_poll_ms = now;
     s.last_hist_ms = now;
@@ -5359,9 +6470,6 @@ static void v2_ui_task(void *arg)
             handle_key(&ev);
         }
 
-        if (s.scene == SC_SPLASH && time_due(now, s.splash_until)) {
-            go_home();
-        }
         if (s.scene == SC_BIND && (int32_t)(now - s.scene_ms) >= 15000) {
             go_home();
         }
@@ -5393,7 +6501,6 @@ static void v2_ui_task(void *arg)
                 toast("MODULE CONNECTED");
             }
         } else if (!s.monitor && !s.status.connected && !s.slide_active &&
-                   s.scene != SC_SPLASH &&
                    (uint32_t)(now - s.last_input_ms) >= V2_OTA_IDLE_MS) {
             ota_scene_enter(now);
         }
@@ -5447,15 +6554,13 @@ static void v2_ui_task(void *arg)
             (int32_t)(now - s.last_full_ms) >= V2_UI_FLOW_SYNC_MS;
         if ((int32_t)(now - s.last_draw_ms) >= (int32_t)frame_ms) {
             s.last_draw_ms = now;
-            if (hatch_flow && s.hatch_flush_on && !flow_sync &&
-                s.scene != SC_SPLASH) {
+            if (hatch_flow && s.hatch_flush_on && !flow_sync) {
                 // flow-only frame: repaint the hatch rect and flush just that
                 // band (a full-frame flush would take ~13 ms over SPI)
                 quick_draw_hatch(s.hatch_x, s.hatch_y, s.hatch_w, 7,
                                  (int)(now / V2_UI_HATCH_STEP_MS));
                 v2_display_flush_strip(s.hatch_x, s.hatch_y, s.hatch_w, 7, 0);
-            } else if (ant_flow && s.ant_flush_on && !flow_sync &&
-                       s.scene != SC_SPLASH) {
+            } else if (ant_flow && s.ant_flush_on && !flow_sync) {
                 // arc sweep frame: repaint the icon rect and push its four
                 // 8-row strips
                 draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
@@ -5463,8 +6568,7 @@ static void v2_ui_task(void *arg)
                 for (int ay = ANT_ICON_Y; ay < ANT_ICON_Y + ICON_H; ay += 8) {
                     v2_display_flush_strip(ANT_ICON_X, ay, ICON_W, 8, 0);
                 }
-            } else if (pad_flow && s.pad_flush_on && !flow_sync &&
-                       s.scene != SC_SPLASH) {
+            } else if (pad_flow && s.pad_flush_on && !flow_sync) {
                 // stick glide frame: the icon is large, so push it on every
                 // V2_UI_PAD_FLOW_MS tick; the LIVE hatch follows its phase
                 if ((uint32_t)(now - s.pad_last_ms) >= V2_UI_PAD_FLOW_MS) {
@@ -5484,67 +6588,65 @@ static void v2_ui_task(void *arg)
                 }
             } else {
                 draw_scene();
-                if (s.scene != SC_SPLASH) {
-                    if (s.slide_active) {
-                        // reveal the new page as a band; the rest of the panel
-                        // still shows the previous page (no second framebuffer).
-                        // Use a fresh tick: the key that started this transition
-                        // was handled after `now` was sampled, so subtracting
-                        // slide_start_ms from it underflows and ends the
-                        // transition on its first frame.
-                        const uint32_t draw_now = now_ms();
-                        const uint32_t el = draw_now - s.slide_start_ms;
-                        if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
-                            s.slide_active = false;
-                            v2_display_flush();
-                        } else {
-                            int stage = (int)((el * V2_UI_DISSOLVE_STEPS) /
-                                              V2_UI_SLIDE_MS);
-                            if (stage >= V2_UI_DISSOLVE_STEPS) {
-                                stage = V2_UI_DISSOLVE_STEPS - 1;
-                            }
-                            if (stage > s.slide_reveal) {
-                                const int prev = s.slide_reveal;
-                                for (int ty = 0; ty < DISS_ROWS; ty++) {
-                                    int tx = 0;
-                                    while (tx < DISS_COLS) {
-                                        uint8_t mask = 0;
-                                        const int act = diss_tile_action(
-                                            tx, ty, prev, stage, &mask);
-                                        if (act == 0) {
-                                            tx++;
-                                            continue;
-                                        }
-                                        int run = 1;
-                                        while (tx + run < DISS_COLS) {
-                                            uint8_t m2 = 0;
-                                            if (diss_tile_action(tx + run, ty, prev,
-                                                                 stage, &m2) != act ||
-                                                m2 != mask) {
-                                                break;
-                                            }
-                                            run++;
-                                        }
-                                        const int x = tx * DISS_TILE;
-                                        const int y = ty * DISS_TILE;
-                                        int w = run * DISS_TILE;
-                                        if (x + w > LCD_H_RES) {
-                                            w = LCD_H_RES - x;
-                                        }
-                                        const int h = (y + DISS_TILE <= LCD_V_RES)
-                                                          ? DISS_TILE
-                                                          : LCD_V_RES - y;
-                                        v2_display_flush_strip(
-                                            x, y, w, h, act == 2 ? mask : 0);
-                                        tx += run;
-                                    }
-                                }
-                                s.slide_reveal = stage;
-                            }
-                        }
-                    } else {
+                if (s.slide_active) {
+                    // reveal the new page as a band; the rest of the panel
+                    // still shows the previous page (no second framebuffer).
+                    // Use a fresh tick: the key that started this transition
+                    // was handled after `now` was sampled, so subtracting
+                    // slide_start_ms from it underflows and ends the
+                    // transition on its first frame.
+                    const uint32_t draw_now = now_ms();
+                    const uint32_t el = draw_now - s.slide_start_ms;
+                    if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
+                        s.slide_active = false;
                         v2_display_flush();
+                    } else {
+                        int stage = (int)((el * V2_UI_DISSOLVE_STEPS) /
+                                          V2_UI_SLIDE_MS);
+                        if (stage >= V2_UI_DISSOLVE_STEPS) {
+                            stage = V2_UI_DISSOLVE_STEPS - 1;
+                        }
+                        if (stage > s.slide_reveal) {
+                            const int prev = s.slide_reveal;
+                            for (int ty = 0; ty < DISS_ROWS; ty++) {
+                                int tx = 0;
+                                while (tx < DISS_COLS) {
+                                    uint8_t mask = 0;
+                                    const int act = diss_tile_action(
+                                        tx, ty, prev, stage, &mask);
+                                    if (act == 0) {
+                                        tx++;
+                                        continue;
+                                    }
+                                    int run = 1;
+                                    while (tx + run < DISS_COLS) {
+                                        uint8_t m2 = 0;
+                                        if (diss_tile_action(tx + run, ty, prev,
+                                                             stage, &m2) != act ||
+                                            m2 != mask) {
+                                            break;
+                                        }
+                                        run++;
+                                    }
+                                    const int x = tx * DISS_TILE;
+                                    const int y = ty * DISS_TILE;
+                                    int w = run * DISS_TILE;
+                                    if (x + w > LCD_H_RES) {
+                                        w = LCD_H_RES - x;
+                                    }
+                                    const int h = (y + DISS_TILE <= LCD_V_RES)
+                                                      ? DISS_TILE
+                                                      : LCD_V_RES - y;
+                                    v2_display_flush_strip(
+                                        x, y, w, h, act == 2 ? mask : 0);
+                                    tx += run;
+                                }
+                            }
+                            s.slide_reveal = stage;
+                        }
                     }
+                } else {
+                    v2_display_flush();
                 }
                 s.hatch_flush_on = hatch_flow;
                 s.ant_flush_on = ant_flow;
@@ -5582,6 +6684,9 @@ void v2_ui_start(void)
         crsf_driver_set_listen_only(true);
         halfduplex_uart_set_baudrate(s.listen_baud);
     }
+#if V2_CRSF2_TELEMETRY_TEST
+    v2_crsf2_test_set_enabled(s.monitor);
+#endif
 
     if (v2_display_init() != ESP_OK) {
         ESP_LOGW(TAG, "display init failed; UI will run without a panel");

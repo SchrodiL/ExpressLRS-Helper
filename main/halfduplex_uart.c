@@ -126,6 +126,15 @@ bool halfduplex_uart_get_inverted(void)
 	return g_inverted;
 }
 
+void halfduplex_uart_set_inverted(bool inverted)
+{
+	g_inverted = inverted;
+	halfduplex_bus_set_rx();
+	uart_flush_input(CRSF_UART_NUM);
+	ESP_LOGI(TAG, "UART polarity switched to %s",
+			 g_inverted ? "inverted (S.Port)" : "normal");
+}
+
 int halfduplex_uart_send_blocking(const uint8_t *buf, size_t len)
 {
 	if (!buf || len == 0U) {
