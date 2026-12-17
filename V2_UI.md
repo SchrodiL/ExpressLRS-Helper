@@ -76,12 +76,13 @@ UP/DOWN 翻页，LEFT 回 LINK，CENTER 进 SETTINGS。
   转发模式下的页面导航：设备首页与六个回传页组成横向循环页面环，RIGHT 前进、
   LEFT 后退，首尾循环（设备首页 ↔ 第 1 页 ↔ … ↔ 第 6 页），转场为对应方向的
   横向溶解；UP/DOWN 不翻页，其中 UP 进入 About 页（左侧 GitHub 项目二维码、
-  右侧 QQ 群二维码，DOWN 或 LEFT 返回进入前的页面），CENTER 短按仅在
+  右侧 QQ 群二维码，DOWN 返回进入前的页面），CENTER 短按仅在
   `CHANNELS` 页切换条形/数值视图（其余页面不动作），长按 CENTER 仍弹出进入设置
   确认页。
   About 页两个二维码均为白底 99×99 卡片，均由 `v2_config.h` 中的 URL 实时编码：
   左侧 `V2_ABOUT_GITHUB_URL`（`https://github.com/SchrodiL/ExpressLRS-Helper`），
-  右侧 `V2_ABOUT_QQ_URL`（`https://qm.qq.com/q/LIcQjd0Ec`），模块大小 3 px。
+  右侧 `V2_ABOUT_QQ_URL`（`https://qm.qq.com/q/LIcQjd0Ec`）；两者都强制为
+  Version 3（29×29 模块），模块大小 3 px，二维码外框同为 99×99。
   六个回传页（标题右上角为 `n/6` 页码）：
   - `LINK STATS`：左右两张卡片显示上行/下行大号 LQ（4 倍字体）与 10 段橙色分段条；
     下方两列网格（标签 2 倍灰色、数值右对齐）：`A1/A2` 上行双天线 RSSI（当前天线标签

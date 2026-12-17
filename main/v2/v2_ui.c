@@ -3644,18 +3644,21 @@ static void draw_bind(void)
 static uint8_t s_qr_temp[QR_CACHE_SLOTS][qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
 static uint8_t s_qr_code[QR_CACHE_SLOTS][qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
 static const char *s_qr_src[QR_CACHE_SLOTS];
+static int s_qr_minver[QR_CACHE_SLOTS];
 static bool s_qr_ok[QR_CACHE_SLOTS];
 
-// Encode once per payload and cache slot; the About page draws two different
-// QR codes on the same frame, so it needs two slots to avoid re-encoding.
-static bool qr_prepare(const char *text, int slot)
+// Encode once per payload, cache slot and minimum version; the About page
+// draws two different QR codes on the same frame and forces both to the same
+// version so their module grids match.
+static bool qr_prepare(const char *text, int slot, int min_version)
 {
-    if (s_qr_src[slot] != text) {
+    if (s_qr_src[slot] != text || s_qr_minver[slot] != min_version) {
         s_qr_ok[slot] = qrcodegen_encodeText(text, s_qr_temp[slot],
                                              s_qr_code[slot],
-                                             qrcodegen_Ecc_LOW, 1, 6,
+                                             qrcodegen_Ecc_LOW, min_version, 6,
                                              qrcodegen_Mask_AUTO, true);
         s_qr_src[slot] = text;
+        s_qr_minver[slot] = min_version;
     }
     return s_qr_ok[slot];
 }
@@ -3667,7 +3670,7 @@ static int draw_qr_block(const char *text)
     const int qx = 6;
     const int qy = 16;
     int qw = 74;   // fallback layout width if QR generation fails
-    if (qr_prepare(text, 0)) {
+    if (qr_prepare(text, 0, 1)) {
         const int size = qrcodegen_getSize(s_qr_code[0]);
         const int total = size + 4;   // 2-module quiet zone instead of 4
         int scale = 116 / total;      // as large as the left column allows
@@ -3767,18 +3770,20 @@ static void draw_ota_wifi(void)
 }
 
 // ---- About page (forwarding mode, UP) ----
-// Two 99x99 QR cards side by side: GitHub repository and QQ group. The URLs
-// fit version 2/3 QR codes, so both use 3 px modules.
+// Two 99x99 QR cards side by side: GitHub repository and QQ group. Both are
+// forced to version 3 (29x29 modules) so they render at the same 3 px module
+// size and identical 99x99 footprint.
 #define ABOUT_QR_BLOCK   99
 #define ABOUT_QR_Y       23
 #define ABOUT_LABEL_Y    125
 #define ABOUT_LEFT_X     15
 #define ABOUT_RIGHT_X    126
+#define ABOUT_QR_VERSION 3
 
 static void draw_qr_text_block(const char *text, int x, int y, int block,
-                               int slot)
+                               int slot, int min_version)
 {
-    if (!qr_prepare(text, slot)) {
+    if (!qr_prepare(text, slot, min_version)) {
         v2_display_fill(x, y, block, block, V2_WHITE);
         const int w = v2_display_text_width("ERROR", 2);
         v2_display_text(x + (block - w) / 2, y + block / 2 - 7, "ERROR", 2,
@@ -3814,9 +3819,9 @@ static void draw_about(void)
     v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
 
     draw_qr_text_block(V2_ABOUT_GITHUB_URL, ABOUT_LEFT_X, ABOUT_QR_Y,
-                       ABOUT_QR_BLOCK, 0);
+                       ABOUT_QR_BLOCK, 0, ABOUT_QR_VERSION);
     draw_qr_text_block(V2_ABOUT_QQ_URL, ABOUT_RIGHT_X, ABOUT_QR_Y,
-                       ABOUT_QR_BLOCK, 1);
+                       ABOUT_QR_BLOCK, 1, ABOUT_QR_VERSION);
 
     const char *left = "GITHUB";
     const char *right = "QQ";
@@ -7033,7 +7038,7 @@ static void handle_key(const v2_key_event_t *ev)
     }
 
     if (s.scene == SC_ABOUT) {
-        if ((ev->key == V2_KEY_DOWN || ev->key == V2_KEY_LEFT) && press) {
+        if (ev->key == V2_KEY_DOWN && press) {
             scene_t back = s.about_back;
             if (back == SC_ABOUT) {
                 back = SC_DEVICE;
