@@ -109,43 +109,29 @@ PL18 Ultra 另有一份《CRSF 链路协议》，只描述发射机 → 高频�
 
 ## 7 与当前固件的对应
 
-- `crsf_build_rc_frame()` / `crsf_parse_rc_channels()`（main/crsf_driver.c）
-  生成与解析的 0x16 帧与本协议逐字节一致。
+- `crsf_parse_rc_channels()`（main/crsf_driver.c）解析的 0x16 帧与本协议逐字节一致；
+  发送侧由 `main/v2/v2_radio_link.c` 用 RMT 产生 416000 baud / 8N0.5 波形。
 - `crsf_parse_link_stats()` 处理的 0x14 偏移与本协议第 4 节一致
   （帧内 frame[3..12] 即数据偏移 0..9）。
-- 0x08 电池帧目前未解析。
-- 旁路监听当前固定为反相、1 停止位（`CRSF_TXRX_INVERTED`），对应单向版 CRSF。
-  ESP32-C3 的 UART 没有 0.5 停止位（`uart_stop_bits_t` 只有 1 / 1.5 / 2），
-  用 8N1 接收 0.5 停止位的 0x16 帧会在停止位采样点遇到下一字节起始位而产生帧错误；
-  因此 CRSF2 回传测试固件不解析 0x16 内容，而是用 GPIO 边沿和空闲间隔判断帧起点。
-
-## 8 虚拟回传测试固件
-
-`main/v2/v2_crsf2_test.c` 仅在开启 `CRSF2_TELEMETRY_TEST` 时编译：
-
-```
-idf.py -B build_crsf2test -DCRSF2_TELEMETRY_TEST=ON build
-idf.py -B build_crsf2test -DCRSF2_TELEMETRY_TEST=ON -p COMx flash   # 有线烧录
-```
-
-- 仅在 SW3 旁路（静默监听）模式生效，波特率固定 416000。
-- 进入旁路时上拉采样总线自动判断极性（未接遥控时按 CRSF2 默认不反相处理）。
-- GPIO0 边沿中断记录边沿时间；空闲超过 200 µs 后的第一个边沿视为 0x16 帧起点
-  （帧内相邻边沿间隔不超过约 22 µs）。若该边沿只是毛刺、随后超过 60 µs 才出现
-  真正的突发，则以突发首边沿重新计时；任务延迟超过 5 ms 时放弃本帧，避免撞上
-  下一帧通道数据。等待 1000 µs（PL18 在约 800 µs 释放总线）后发送一帧回传。
-- ESP32 只能发 8N1：多出的 0.5 位高电平只是空闲位，PL18 在 0.5 停止位位置采样仍为高。
-- 每个 0x16 帧窗口只回一帧，0x14 与 0x08 交替（各约 33 Hz）：
-  - 0x14：`EA 0C 14 46 46 64 0A 00 02 02 46 64 0A 07`
-    （两天线 −70 dBm、LQ 100 %、SNR 10 dB、下行 −70 dBm / 100 % / 10 dB）
-  - 0x08：`EA 0A 08 00 7B 00 2D 00 02 01 50 4A`
-    （12.3 V、4.5 A、已用 513 mAh、剩余 80 %）
-- PL18 Ultra 只显示一路 RSSI：它读取 0x14 数据偏移 1（上行 RSSI 天线 2），
-  偏移 0（天线 1）文档未说明会被使用；测试帧两天线都填 0x46（−70 dBm）。
-- 实测（2026-12-15，PL18 Ultra）：虚拟回传在遥控上正常显示（RSSI −70 dBm，
-  电池 12.3 V / 4.5 A / 513 mAh）。确认 ESP32 的 8N1 发送可被 PL18 的 8N0.5
-  接收，帧起点后 1000 µs 的回复延迟可用；SW3 需拨到旁路档。
-- 正常构建不受影响：该源文件及相关钩子不参与编译。
+- `crsf_parse_battery()` 解析 0x08 电池帧（电压 0.1 V、电流 0.1 A、已用容量 mAh、
+  剩余百分比），结果存入 `crsf_telemetry_t.battery`。
+- 模块透传的标准 CRSF 遥测帧 0x02 GPS、0x03 GPS 时间、0x07 垂直速度、0x09 气压高度、
+  0x0A 空速、0x0C 转速、0x0D 温度、0x0E 单体电压、0x1E 姿态、0x21 飞行模式、0x3A 手台
+  同步时序也都会被动解析到 `crsf_telemetry_t`（转发模式下同样有效，
+  `crsf_driver_get_telemetry_snapshot()` 读取）。
+- 转发模式除了约每秒的设备 ping（0x28）外，还会在空闲间隙约每秒发一次 ELRS 状态请求
+  （参数 0 写 0，0x2D），模块回的 0x2E 状态帧解析到 `crsf_elrs_status_t`，同样不转发给
+  遥控器（与 ping 回复共用 50 ms 抑制窗口）。
+- 转发板固件（`main/v2/v2_radio_link.c` + `v2_bridge.c`）在 GPIO7 用 RMT 软件实现
+  完整的 416000 8N0.5 收发，因此可以正确解出并转发 0x16 帧内容；ESP32-C3 的 UART
+  没有 0.5 停止位（`uart_stop_bits_t` 只有 1 / 1.5 / 2），用 UART 8N1 接收 0.5 停止位
+  的 0x16 帧会在停止位采样点遇到下一字节起始位而产生帧错误。
+- 转发板把高频头侧（GPIO0，标准 CRSF 3.75 M 8N1 反相）的回复首字节 0xC8 改为
+  0xEA（CRC 从类型字节开始，不需要重算），只在转发板解出的遥控器窗口内发回；
+  遥控器的 0xEE 帧原样转给高频头。
+- 转发板设置模式（长按 CENTER 确认 `Closing RC`）：暂停把遥控器帧转发给高频头，
+  也不把模块回传发给遥控器；helper 在 GPIO0 上作为 CRSF 主机发送设备查询 / 参数读写
+  帧并消费模块回复。长按 CENTER 确认 `Opening RC` 后恢复转发。
 
 ## 附录 A C 参考代码
 

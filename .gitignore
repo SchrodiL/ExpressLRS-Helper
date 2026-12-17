@@ -22,8 +22,6 @@ chat-export.jsonl
 # Build artifacts and directories
 **/build/
 build/
-build-v2/
-build_crsf2test/
 *.o
 *.a
 *.out

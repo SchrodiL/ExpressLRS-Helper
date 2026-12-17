@@ -1,6 +1,6 @@
-# V2 新板 UI 使用说明
+# V2 转发板 UI 使用说明
 
-新板界面按 ExpressLRS PR #3884（`feature/cool-ui`，160×80 TFT）的参考图复刻：
+界面按 ExpressLRS PR #3884（`feature/cool-ui`，160×80 TFT）的参考图复刻：
 黑底、灰色细线、信号橙强调、红色告警；头部色块 + 标题，数值用大字号，右侧单位小字，
 底部曲线/刻度。参考布局按 1.5× 映射到 240×135（参考 160×80 → 240×120，余下 15 px
 分给底部区域）。
@@ -50,15 +50,75 @@ UP/DOWN 翻页，LEFT 回 LINK，CENTER 进 SETTINGS。
 - 名字含 `WIFI` 的 COMMAND 参数：左侧 WiFi 二维码（默认 AP
   `ExpressLRS TX` / `expresslrs` / `10.0.0.1`），右侧 SSID/PASSWORD/THEN OPEN。
 
-### SILENT MONITOR（SW3 旁路档）
+### BRIDGE 监视界面（转发板固定模式）
 
-- SNIFFER 主页：大号 LQ、分格条、RADIO/MOD/RSSI/SNR 帧率与信号、LQ 曲线；
-  无遥控器帧时显示 `NO HANDSET`。
-- STATS：两侧帧计数、CRC 错误、帧率、RX 字节、监听波特率、最后一帧时间；
-  CENTER 轮换监听波特率（115200/400k/921.6k/1.87M/3.75M/5.25M）。
-- CHANNELS：16 通道柱状图。
-- SNIFFER（原始帧）：地址/类型/长度/方向和十六进制。
-- DEVICE：模块设备信息。
+转发板开机直接进入转发界面并默认监视；固件转发遥控器与模块之间的帧，
+另在模块总线空闲间隙约每秒发一次设备 ping 获取模块名与固件版本（回复 0x29 不转发给遥控器）。
+
+- 原有回传相关页面（BRIDGE / STATS / CHANNELS / DEVICE）已全部删除，等待逐页重写；
+  转发模式和设置模式的主界面统一使用 `SC_DEVICE` 页面（模块名 / RF / ANT / FW / BAUD /
+  MODEL 编号在转发模式下只显示，不响应 CENTER、也不显示 PRESS TO SELECT；
+  设置模式下仍可通过 CENTER 进入模型设置页并保留 PRESS TO SELECT）。
+  右侧白框两种模式共用同一排版：`MODEL` 标签用 2 倍字号（58x14，y=12..25），
+  MODEL 编号用 6 倍字号（66x42，y=38..79），均为整体缩放、无额外字间距；
+  标签居中（左右各比编号窄 4 px），编号上下各留 12 px 空隙。
+  转发模式下编号下方从 y=92 起居中只显示当前 ELRS 状态（0x2E flags，全大写）：
+  `ARMED` > `MISMATCH`（仅 model mismatch 时）> `CONNECTED`，正常状态用橙色；
+  无状态/过期/未连接时显示灰色 `UNCONNECTED`；状态行用正常比例 2 倍字体（10x14），
+  `UNCONNECTED`/`CONNECTED`/`MISMATCH` 按音节加连字符分两行居中（`UNCON-`/`NECTED`、
+  `CON-`/`NECTED`、`MIS-`/`MATCH`），`ARMED` 单行居中；
+  设置模式下 PRESS / TO / SELECT 块位于 y=92/104/116，与编号下方 12 px 空隙对齐。
+  转发模式下左侧 RF / ANT 位置改为实时 `RSSI`（取当前 `active_antenna` 对应天线，
+  显示为 `-xx`）和 `LQ`（`uplink_lq`），无有效链路统计时显示 `---`；
+  原 FW / BAUD 两行改为横向两个参数并与上方两列对齐：左侧 `POWER`（0x14 `tx_power`
+  档位映射为 0/10/25/50/100/250/500/1000/2000mW）和右侧 `BAT`（0x08 电池电压，显示如 12.3），
+  LQ / BAT 一列位于 x=86（RSSI / POWER 一列位于 x=6）。
+  转发模式下的页面导航：设备首页与六个回传页组成横向循环页面环，RIGHT 前进、
+  LEFT 后退，首尾循环（设备首页 ↔ 第 1 页 ↔ … ↔ 第 6 页），转场为对应方向的
+  横向溶解；UP/DOWN 不翻页，其中 UP 进入 About 页（左侧 GitHub 项目二维码、
+  右侧 QQ 群二维码，DOWN 或 LEFT 返回进入前的页面），CENTER 短按仅在
+  `CHANNELS` 页切换条形/数值视图（其余页面不动作），长按 CENTER 仍弹出进入设置
+  确认页。
+  About 页两个二维码均为白底 99×99 卡片，均由 `v2_config.h` 中的 URL 实时编码：
+  左侧 `V2_ABOUT_GITHUB_URL`（`https://github.com/SchrodiL/ExpressLRS-Helper`），
+  右侧 `V2_ABOUT_QQ_URL`（`https://qm.qq.com/q/LIcQjd0Ec`），模块大小 3 px。
+  六个回传页（标题右上角为 `n/6` 页码）：
+  - `LINK STATS`：左右两张卡片显示上行/下行大号 LQ（4 倍字体）与 10 段橙色分段条；
+    下方两列网格（标签 2 倍灰色、数值右对齐）：`A1/A2` 上行双天线 RSSI（当前天线标签
+    橙色）、`RSSI` 下行 RSSI，`SNR` 上下行合并显示 `+上行/+下行`（两位数放不下时省略
+    正号），`MODE` CRSF 模式索引与 `PWR` 档位；缺失或过期统一显示灰色 `---`。
+  - `BATTERY`：2 倍标签 + 大号电压（V）与剩余电量百分比（4 倍字体）、10 段分段条
+    （≤20% 变红，>100 视为未知显示 `--` 且空条）；底部一行三列（均为 2 倍字体）：
+    `CELLS`（0x0E 单体节数，如 `4S`）、`CURRENT`（A）与 `USED`（mAh）。
+  - `CHANNELS`：默认视图为 16 条并排竖向条形图（从左到右 CH1–CH16，橙色填充、
+    深灰底轨，高度按 172–1811 归一化），底部同一行以 5×7 单倍像素字体（每字素 1 px
+    宽，两位数宽 11 px）标注通道号 1–16；短按 CENTER 切换到数值视图：4×4 网格显示
+    `CHn` 标签与 2 倍字号原始 11-bit 值（无进度条、无卡片灰色背景），再按一次切回
+    条形视图。仅当最近 2 s 内收到过 0x16 通道帧时显示数据：条形视图只保留空底轨
+    （不叠加 `---`），数值视图各通道显示灰色 `---`。
+  - `GPS`：LAT/LON（5 位小数，带符号，3 倍字体右对齐）、四列 `SAT/ALT/SPD/HDG`
+    （2 倍），底部显示 0x03 GPS 时间 `YYYY-MM-DD HH:MM:SS`（日期灰色、时间白色 2 倍）。
+  - `ATTITUDE`：PITCH/ROLL/YAW（度，0.1° 精度，3 倍字体右对齐）和大号 `FLIGHT MODE`
+    （3 倍字体，超长截断）。
+  - `MONITOR`：全部 2 倍字体。上半部分：`MODULE` 状态 `ONLINE/OFFLINE`（在线时右侧
+    紧跟模块固件版本）、ELRS `RX LINK` 状态（与设备页同优先级 `ARMED` > `MISMATCH` >
+    `CONNECTED` > `UNCONNECTED`，单行右对齐）、`MODEL` 编号与 `PKT 正常/坏包`（坏包
+    非 0 时红色）；下半部分：`RADIO/MODULE` 帧数与每秒速率、`CRC` 与右侧 `OTH` 计数、
+    底部 `LAST` 最近帧龄 `R x M x`。
+  各遥测字段按各自 `valid + last_tick` 判断 2 s 新鲜度（ELRS 状态 3 s），
+  缺失或过期时统一显示灰色 `---`。通道帧时间戳 `s.mon.channels_tick` 由
+  `crsf_parse_rc_channels()` 更新，用于判断 0x16 数据是否过期。
+- 设置模式：任意页面（OTA 页除外）长按 CENTER 弹出确认页，进入时标题显示 `ENTERING SETUP`，
+  退出时显示 `EXITING SETUP`（标题字母两端与按钮左右边缘对齐）；下方为上下两个按钮 `CONFIRM` / `EXIT`，橙色预选框随 UP/DOWN
+  在按钮间滑动切换，CENTER 执行当前选项、LEFT 直接取消。确认页的进入与退出（确认、EXIT、LEFT）都播放全屏粒子转场：
+  当前页按 4x4 像素块打散成全屏粒子并淡出（220 ms），随后目标页从全屏散点汇聚、放大回亮（260 ms），
+  转场期间忽略按键。确认进入后关闭遥控转发，helper 作为
+  CRSF 主机在模块侧做设备查询、参数读取/写入，界面切到旧的设置页面（`SC_DEVICE` 为首页，
+  短按 CENTER 进模型页、UP 配置档、DOWN 绑定、LEFT/RIGHT 快速设置页）。再次长按 CENTER
+  弹出 `EXITING SETUP` 确认页，确认后恢复转发并回到 `SC_DEVICE`。
+- CENTER 短按改为释放时触发，长按不会先触发页面动作。
+- 无任何链路活动且 60 s 无按键时（仅监视模式）仍会自动打开 OTA WiFi 热点，链路恢复或按
+  CENTER 关闭，关闭后回到 `SC_DEVICE`。
 
 ## 与参考的差异（受数据源限制）
 

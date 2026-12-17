@@ -1,6 +1,10 @@
 # Reproducible defaults for a fresh checkout (sdkconfig is generated/ignored).
 CONFIG_IDF_TARGET="esp32c3"
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+# New bridge board: console / logs on USB-Serial-JTAG (GPIO18/19).
+# UART0 (GPIO20/21) is unused on this board, so never select it for the console.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
 # Serial logs stay silent until the PC sends "read" over USB-Serial-JTAG
@@ -25,3 +29,6 @@ CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF=2
+
+# Latency-sensitive bridge/UI code: -O2 instead of the default -Og.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

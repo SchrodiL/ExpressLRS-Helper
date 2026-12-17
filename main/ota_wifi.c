@@ -21,7 +21,8 @@ static const char *TAG = "ota_wifi";
 
 static bool s_inited;
 static bool s_running;
-static bool s_dns_started;
+static volatile bool s_dns_started;
+static volatile bool s_dns_stop;
 static esp_netif_t *s_netif;
 static httpd_handle_t s_httpd;
 
@@ -34,6 +35,7 @@ static void dns_task(void *arg)
 	int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if (sock < 0) {
 		ESP_LOGE(TAG, "dns socket: errno %d", errno);
+		s_dns_started = false;
 		vTaskDelete(NULL);
 		return;
 	}
@@ -45,19 +47,25 @@ static void dns_task(void *arg)
 	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
 		ESP_LOGE(TAG, "dns bind: errno %d", errno);
 		close(sock);
+		s_dns_started = false;
 		vTaskDelete(NULL);
 		return;
 	}
-	struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+	// Short timeout so ota_wifi_stop() can retire this task and free its
+	// stack/socket without waiting a full second.
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
 	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	ESP_LOGI(TAG, "dns hijack listening on udp/53");
 
 	uint8_t buf[512];
-	while (1) {
+	while (!s_dns_stop) {
 		struct sockaddr_in src;
 		socklen_t slen = sizeof(src);
 		int n = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr *)&src,
 		                 &slen);
+		if (s_dns_stop) {
+			break;
+		}
 		if (n < 12 || (buf[2] & 0x80)) {
 			continue; /* timeout or a response, not a query */
 		}
@@ -74,10 +82,19 @@ static void dns_task(void *arg)
 		if (i >= n || buf[i] != 0 || i + 5 > n) {
 			continue;
 		}
+		static const uint8_t ans[16] = {
+			0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+			0x00, 0x3C, 0x00, 0x04, 10, 0, 0, 1,
+		};
 		uint16_t qtype = (uint16_t)((buf[i + 1] << 8) | buf[i + 2]);
 		uint16_t qclass = (uint16_t)((buf[i + 3] << 8) | buf[i + 4]);
 		int len = i + 5;
 		bool answer = (qtype == 1 && qclass == 1);
+		// A maximum-size query leaves no room for the 16-byte answer in
+		// buf[512]; answer only when it fits (otherwise return NOERROR/0).
+		if (answer && len + (int)sizeof(ans) > (int)sizeof(buf)) {
+			answer = false;
+		}
 
 		buf[2] = (uint8_t)(0x84 | (buf[2] & 0x01)); /* QR + AA, copy RD */
 		buf[3] = 0;
@@ -88,15 +105,14 @@ static void dns_task(void *arg)
 		buf[10] = 0;
 		buf[11] = 0;
 		if (answer) {
-			static const uint8_t ans[16] = {
-				0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
-				0x00, 0x3C, 0x00, 0x04, 10, 0, 0, 1,
-			};
 			memcpy(buf + len, ans, sizeof(ans));
-			len += sizeof(ans);
+			len += (int)sizeof(ans);
 		}
 		sendto(sock, buf, len, 0, (struct sockaddr *)&src, slen);
 	}
+	close(sock);
+	s_dns_started = false;
+	vTaskDelete(NULL);
 }
 
 // One-shot check that the hijack answers: query our own AP address through
@@ -169,10 +185,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
 	esp_err_t herr = esp_netif_dhcps_start(s_netif);
 	ESP_LOGI(TAG, "AP address %s (%s), dhcps %s", OTA_WIFI_ADDR,
 	         esp_err_to_name(err), esp_err_to_name(herr));
-	if (!s_dns_started &&
-	    xTaskCreate(dns_task, "dns", 3072, NULL, 3, NULL) == pdPASS) {
+	if (!s_dns_started) {
+		s_dns_stop = false;
 		s_dns_started = true;
-		xTaskCreate(dns_selftest_task, "dns_test", 3072, NULL, 2, NULL);
+		if (xTaskCreate(dns_task, "dns", 3072, NULL, 3, NULL) == pdPASS) {
+			xTaskCreate(dns_selftest_task, "dns_test", 3072, NULL, 2, NULL);
+		} else {
+			s_dns_started = false;
+		}
 	}
 }
 
@@ -181,6 +201,14 @@ static volatile bool s_done;
 static volatile bool s_failed;
 static volatile uint32_t s_written;
 static volatile int32_t s_total;
+static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void ota_set_busy(bool busy)
+{
+	portENTER_CRITICAL(&s_state_lock);
+	s_busy = busy;
+	portEXIT_CRITICAL(&s_state_lock);
+}
 
 static uint8_t s_buf[4096];
 
@@ -280,13 +308,23 @@ static esp_err_t success_get(httpd_req_t *req)
 
 static esp_err_t update_post(httpd_req_t *req)
 {
-	if (s_busy) {
+	// Claim the upload slot atomically: each HTTP session runs in its own
+	// task, so two simultaneous POSTs must not both pass the busy check.
+	bool busy;
+	portENTER_CRITICAL(&s_state_lock);
+	busy = s_busy;
+	if (!busy) {
+		s_busy = true;
+	}
+	portEXIT_CRITICAL(&s_state_lock);
+	if (busy) {
 		httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "busy");
 		return ESP_FAIL;
 	}
 
 	const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
 	if (!part) {
+		ota_set_busy(false);
 		httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
 		                    "no OTA partition");
 		return ESP_FAIL;
@@ -296,7 +334,6 @@ static esp_err_t update_post(httpd_req_t *req)
 	s_done = false;
 	s_written = 0;
 	s_total = req->content_len > 0 ? (int32_t)req->content_len : -1;
-	s_busy = true;
 
 	esp_ota_handle_t handle = 0;
 	esp_err_t err = esp_ota_begin(
@@ -305,8 +342,8 @@ static esp_err_t update_post(httpd_req_t *req)
 	    &handle);
 	if (err != ESP_OK) {
 		ESP_LOGE(TAG, "esp_ota_begin: %s", esp_err_to_name(err));
-		s_busy = false;
 		s_failed = true;
+		ota_set_busy(false);
 		httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
 		                    "ota begin failed");
 		return ESP_FAIL;
@@ -323,9 +360,9 @@ static esp_err_t update_post(httpd_req_t *req)
 			continue;
 		}
 		if (r <= 0) {
-			if (r < 0) {
-				err = ESP_FAIL;
-			}
+			// r == 0 means the client closed the connection before sending
+			// the whole content_len; that is a truncated upload, not success.
+			err = ESP_FAIL;
 			break;
 		}
 		timeouts = 0;
@@ -337,6 +374,12 @@ static esp_err_t update_post(httpd_req_t *req)
 		s_written += (uint32_t)r;
 	}
 
+	if (err == ESP_OK && req->content_len > 0 &&
+	    (size_t)s_written != req->content_len) {
+		ESP_LOGE(TAG, "short upload: %lu of %lu bytes",
+		         (unsigned long)s_written, (unsigned long)req->content_len);
+		err = ESP_ERR_INVALID_SIZE;
+	}
 	if (err == ESP_OK) {
 		err = esp_ota_end(handle);
 	} else {
@@ -346,7 +389,7 @@ static esp_err_t update_post(httpd_req_t *req)
 		err = esp_ota_set_boot_partition(part);
 	}
 
-	s_busy = false;
+	ota_set_busy(false);
 	if (err == ESP_OK) {
 		ESP_LOGI(TAG, "image accepted (%lu bytes), rebooting shortly",
 		         (unsigned long)s_written);
@@ -509,7 +552,7 @@ bool ota_wifi_start(void)
 	}
 	esp_wifi_set_ps(WIFI_PS_NONE);
 
-	s_busy = false;
+	ota_set_busy(false);
 	s_done = false;
 	s_failed = false;
 	s_written = 0;
@@ -553,7 +596,18 @@ void ota_wifi_stop(void)
 		esp_wifi_stop();
 		s_running = false;
 	}
-	s_busy = false;
+	// Retire the DNS task and release its stack/socket. It notices the
+	// stop flag within one 100 ms socket timeout.
+	if (s_dns_started) {
+		s_dns_stop = true;
+		for (int i = 0; i < 25 && s_dns_started; i++) {
+			vTaskDelay(pdMS_TO_TICKS(10));
+		}
+		if (s_dns_started) {
+			ESP_LOGW(TAG, "dns task did not stop in time");
+		}
+	}
+	ota_set_busy(false);
 	s_done = false;
 	s_failed = false;
 	s_written = 0;
@@ -568,7 +622,11 @@ bool ota_wifi_running(void)
 
 bool ota_wifi_busy(void)
 {
-	return s_busy;
+	bool busy;
+	portENTER_CRITICAL(&s_state_lock);
+	busy = s_busy;
+	portEXIT_CRITICAL(&s_state_lock);
+	return busy;
 }
 
 bool ota_wifi_done(void)

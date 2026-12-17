@@ -8,12 +8,19 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "sdkconfig.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
 
 static const char *TAG = "log_gate";
 
+// Primary USB-Serial-JTAG console registers /dev/usbserjtag; when it was
+// only the secondary console the device showed up as /dev/secondary.
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#define LOG_GATE_PORT      "/dev/usbserjtag"
+#else
 #define LOG_GATE_PORT      "/dev/secondary"
+#endif
 #define LOG_GATE_POLL_MS   20
 #define LOG_GATE_LINE_LEN  16
 

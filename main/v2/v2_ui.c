@@ -23,10 +23,8 @@
 #include "ota_wifi.h"
 
 #include "qrcodegen.h"
+#include "v2_bridge.h"
 #include "v2_config.h"
-#if V2_CRSF2_TELEMETRY_TEST
-#include "v2_crsf2_test.h"
-#endif
 #include "v2_display.h"
 #include "v2_key.h"
 
@@ -61,16 +59,27 @@ typedef enum {
     SC_PROFILE,
     SC_PROFILE_SLOT,
     SC_PROFILE_CONFIRM,
-    SC_MON_HOME,
-    SC_MON_STATS,
-    SC_MON_CHANNELS,
-    SC_MON_RAW,
-    SC_MON_DEVICE,
+    SC_MODE_CONFIRM,
+    SC_TLM_LINK,
+    SC_TLM_BAT,
+    SC_TLM_CH,
+    SC_TLM_GPS,
+    SC_TLM_ATT,
+    SC_TLM_MON,
+    SC_ABOUT,
 } scene_t;
+
+#define MONITOR_TLM_PAGE_COUNT 6
 
 typedef struct {
     bool monitor;
+    bool mode_confirm_exit;   // true: leaving settings (reopen RC)
+    scene_t mode_confirm_back; // scene restored when the dialog is cancelled
+    uint8_t mode_confirm_sel;  // 0 = CONFIRM, 1 = EXIT
+    uint8_t mode_confirm_from; // previous preselection, animates the ring
+    uint32_t mode_confirm_ms;
     scene_t scene;
+    scene_t about_back;        // monitor page restored when About closes
     uint32_t scene_ms;
     uint32_t last_draw_ms;
     uint32_t last_poll_ms;
@@ -80,15 +89,16 @@ typedef struct {
     bool prev_connected;       // module link edge detection
     scene_t ota_return_scene;  // page restored when the hotspot closes
     uint32_t ota_restart_ms;   // 0 = none; deadline to reboot after OTA
+    bool ch_numeric;           // CHANNELS page: false = bars, true = values
 
     crsf_status_t status;
     crsf_link_stats_t link;
     crsf_monitor_t mon;
+    crsf_telemetry_t tlm;
     uint32_t prev_radio_frames;
     uint32_t prev_module_frames;
     uint32_t radio_fps;
     uint32_t module_fps;
-    uint32_t listen_baud;
 
     uint8_t hist_lq[V2_UI_HISTORY_LEN];
     uint16_t hist_head;
@@ -194,6 +204,10 @@ typedef struct {
     int32_t live_phase;        // LAST hatch phase painted on the LIVE banner
     bool pad_flush_on;         // gamepad icon is being updated strip-wise
 
+    bool particle_active;      // confirm-page particle transition in progress
+    bool particle_assemble;    // false: old page scatters, true: new page gathers
+    uint32_t particle_start_ms;
+    uint32_t particle_seed;
     bool slide_active;         // page transition in progress
     int8_t slide_axis;         // kept for the call sites, dissolve is uniform
     int8_t slide_dir;
@@ -211,7 +225,9 @@ typedef struct {
 
 static ui_state_t s;
 
+static void draw_scene(void);
 static void draw_stredit(void);
+static bool tlm_fresh(bool valid, TickType_t tick);
 
 // ---------------------------------------------------------------- helpers
 
@@ -259,7 +275,17 @@ static void slide_begin(int axis, int dir)
 #define RIPPLE_CX 195
 #define RIPPLE_CY 67
 
-static uint8_t s_rip_stage[DISS_ROWS][DISS_COLS];
+// Ripple stages and particle tile palette indices share one 4x4 tile grid
+// and are never live at the same time, so a single buffer serves both
+// transitions. Tile colours go through a small palette so the particle
+// capture costs no extra RAM on this tight build.
+#define PART_PAL_MAX 16
+static union {
+    uint8_t rip_stage[DISS_ROWS][DISS_COLS];
+    uint8_t part_idx[DISS_ROWS][DISS_COLS];
+} s_effect;
+static v2_color_t s_part_pal[PART_PAL_MAX];
+static uint8_t s_part_npal;
 
 static void ripple_table_build(int cx0, int cy0)
 {
@@ -285,7 +311,7 @@ static void ripple_table_build(int cx0, int cy0)
             if (stage >= V2_UI_DISSOLVE_STEPS) {
                 stage = V2_UI_DISSOLVE_STEPS - 1;
             }
-            s_rip_stage[ty][tx] = (uint8_t)stage;
+            s_effect.rip_stage[ty][tx] = (uint8_t)stage;
         }
     }
 }
@@ -308,7 +334,7 @@ static int diss_stage(int tx, int ty)
         // ripple: stage follows the distance from the model box centre -
         // rings expand outwards on the way in, and contract inwards on the
         // way out (the farthest tiles go first)
-        int stage = s_rip_stage[ty][tx];
+        int stage = s_effect.rip_stage[ty][tx];
         if (s.slide_dir < 0) {
             stage = V2_UI_DISSOLVE_STEPS - 1 - stage;
         }
@@ -395,6 +421,198 @@ static void scene_ripple(scene_t target, int dir)
     scene_ripple_at(target, dir, RIPPLE_CX, RIPPLE_CY);
 }
 
+// ---------------------------------------------------------------- particles
+// Full-screen particle transition for the confirmation page. The outgoing
+// page in the framebuffer is reduced to one colour per 4x4 tile; each lit
+// tile becomes a particle that flies outwards and fades. The incoming page
+// is then drawn and captured the same way, and its particles fly in from
+// scattered positions, growing and brightening back into tiles.
+#define PART_CELL DISS_TILE
+#define PART_DELAY_MAX 31
+#define PART_T_SPAN 287u   // 256 progress + PART_DELAY_MAX stagger
+
+static uint32_t part_hash(int idx)
+{
+    uint32_t h = s.particle_seed ^ ((uint32_t)idx * 0x9E3779B1u);
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    return h;
+}
+
+static uint8_t part_pal_index(v2_color_t c)
+{
+    if (c == V2_BG) {
+        return 0;
+    }
+    for (uint8_t k = 1; k < s_part_npal; k++) {
+        if (s_part_pal[k] == c) {
+            return k;
+        }
+    }
+    if (s_part_npal < PART_PAL_MAX) {
+        s_part_pal[s_part_npal] = c;
+        return s_part_npal++;
+    }
+    // pages use well under 16 colours; fall back to the nearest match
+    const int cr = (c >> 11) & 0x1F;
+    const int cg = (c >> 5) & 0x3F;
+    const int cb = c & 0x1F;
+    int best = 1;
+    int best_d = 0x7fffffff;
+    for (int k = 1; k < PART_PAL_MAX; k++) {
+        const v2_color_t p = s_part_pal[k];
+        const int dr = cr - ((p >> 11) & 0x1F);
+        const int dg = cg - ((p >> 5) & 0x3F);
+        const int db = cb - (p & 0x1F);
+        const int d = dr * dr + dg * dg + db * db;
+        if (d < best_d) {
+            best_d = d;
+            best = k;
+        }
+    }
+    return (uint8_t)best;
+}
+
+static void particle_capture(void)
+{
+    s_part_npal = 1;
+    s_part_pal[0] = V2_BG;
+    for (int ty = 0; ty < DISS_ROWS; ty++) {
+        const int y = ty * PART_CELL;
+        const int h = (y + PART_CELL <= LCD_V_RES) ? PART_CELL
+                                                   : LCD_V_RES - y;
+        for (int tx = 0; tx < DISS_COLS; tx++) {
+            s_effect.part_idx[ty][tx] = part_pal_index(
+                v2_display_block_color(tx * PART_CELL, y, PART_CELL, h));
+        }
+    }
+}
+
+static void particle_transition_start(void)
+{
+    s.particle_active = true;
+    s.particle_assemble = false;
+    s.particle_start_ms = now_ms();
+    s.particle_seed = now_ms() * 2654435761u + 0x5A17C3u;
+    s.slide_active = false;
+    s.hatch_flush_on = false;
+    s.ant_flush_on = false;
+    s.pad_flush_on = false;
+}
+
+static v2_color_t part_dim(v2_color_t c, int f)
+{
+    if (f >= 256) {
+        return c;
+    }
+    if (f <= 0) {
+        return V2_BG;
+    }
+    uint32_t r = (uint32_t)((c >> 11) & 0x1F);
+    uint32_t g = (uint32_t)((c >> 5) & 0x3F);
+    uint32_t b = (uint32_t)(c & 0x1F);
+    r = (r * (uint32_t)f) >> 8;
+    g = (g * (uint32_t)f) >> 8;
+    b = (b * (uint32_t)f) >> 8;
+    return (v2_color_t)((r << 11) | (g << 5) | b);
+}
+
+// t is the Q8 progress (0..PART_T_SPAN) common to all particles; each
+// particle starts after its own small delay so the cloud is staggered.
+static void particle_render(bool assemble, int t)
+{
+    v2_display_clear(V2_BG);
+    for (int ty = 0; ty < DISS_ROWS; ty++) {
+        const int y0 = ty * PART_CELL;
+        for (int tx = 0; tx < DISS_COLS; tx++) {
+            const uint8_t pi = s_effect.part_idx[ty][tx];
+            if (pi == 0) {
+                continue;
+            }
+            const v2_color_t color = s_part_pal[pi];
+            const uint32_t h = part_hash(ty * DISS_COLS + tx);
+            const int delay = (int)(h & PART_DELAY_MAX);
+            // scattered position anywhere on the panel (dissolve endpoint
+            // for the outgoing page, reassembly origin for the incoming one)
+            const int sx = (int)(((h >> 5) & 0xFFu) * LCD_H_RES) >> 8;
+            const int sy = (int)(((h >> 13) & 0xFFu) * LCD_V_RES) >> 8;
+            int p = t - delay;
+            if (p < 0) {
+                p = 0;
+            } else if (p > 256) {
+                p = 256;
+            }
+            const int ease = (p * (512 - p)) >> 8;   // 0..256, ease-out
+            const int x0 = tx * PART_CELL;
+            int x;
+            int y;
+            if (assemble) {
+                // scattered dot -> tile
+                x = sx + (((x0 - sx) * ease) >> 8);
+                y = sy + (((y0 - sy) * ease) >> 8);
+            } else {
+                // tile -> scattered dust
+                x = x0 + (((sx - x0) * ease) >> 8);
+                y = y0 + (((sy - y0) * ease) >> 8);
+            }
+            const int q = (p * p) >> 8;
+            const int fade = assemble ? 96 + ((q * 160) >> 8) : 256 - q;
+            const int sz = assemble ? 1 + ((p * 3) >> 8)
+                                    : 4 - ((p * 3) >> 8);
+            x += (PART_CELL - sz) >> 1;
+            y += (PART_CELL - sz) >> 1;
+            if (x >= LCD_H_RES || y >= LCD_V_RES ||
+                x + sz <= 0 || y + sz <= 0) {
+                continue;
+            }
+            const v2_color_t c = part_dim(color, fade);
+            if (c != V2_BG) {
+                v2_display_fill(x, y, sz, sz, c);
+            }
+        }
+    }
+}
+
+// Advance the particle transition; returns false once the crisp target
+// page has been drawn and normal rendering can resume.
+static bool particle_frame(uint32_t now)
+{
+    const uint32_t el = now - s.particle_start_ms;
+    if (!s.particle_assemble) {
+        if ((int32_t)(el - V2_UI_PARTICLE_DISSOLVE_MS) >= 0) {
+            // outgoing page is gone: render the incoming page, capture its
+            // tiles and start the reassembly pass on the same frame
+            s.particle_assemble = true;
+            s.particle_start_ms = now;
+            s.particle_seed = now * 2654435761u + 0x5A17C3u;
+            draw_scene();
+            particle_capture();
+            particle_render(true, 0);
+            v2_display_flush();
+            s.last_full_ms = now;
+            return true;
+        }
+        const int t = (int)((el * PART_T_SPAN) / V2_UI_PARTICLE_DISSOLVE_MS);
+        particle_render(false, t);
+        v2_display_flush();
+        s.last_full_ms = now;
+        return true;
+    }
+    if ((int32_t)(el - V2_UI_PARTICLE_ASSEMBLE_MS) >= 0) {
+        s.particle_active = false;
+        draw_scene();
+        v2_display_flush();
+        s.last_full_ms = now;
+        return false;
+    }
+    const int t = (int)((el * PART_T_SPAN) / V2_UI_PARTICLE_ASSEMBLE_MS);
+    particle_render(true, t);
+    v2_display_flush();
+    s.last_full_ms = now;
+    return true;
+}
+
 static void schedule_param_refresh(void)
 {
     s.reload_scheduled = true;
@@ -408,66 +626,7 @@ static bool link_fresh(void)
            (TickType_t)(xTaskGetTickCount() - s.link.last_tick) < pdMS_TO_TICKS(V2_UI_STALE_MS);
 }
 
-static TickType_t monitor_last_tick(void)
-{
-    const TickType_t a = s.mon.last_radio_tick;
-    const TickType_t b = s.mon.last_module_tick;
-    return (TickType_t)(a - b) > 0x80000000U ? b : a;
-}
-
-static bool monitor_fresh(void)
-{
-    return s.mon.total_frames > 0 &&
-           (TickType_t)(xTaskGetTickCount() - monitor_last_tick()) < pdMS_TO_TICKS(V2_UI_STALE_MS);
-}
-
-static bool rc_fresh(void)
-{
-    return s.mon.channels_valid &&
-           (TickType_t)(xTaskGetTickCount() - s.mon.last_radio_tick) < pdMS_TO_TICKS(V2_UI_STALE_MS);
-}
-
-static void fmt_baud(uint32_t baud, char *out, size_t n)
-{
-    if (baud % 1000000U == 0U) {
-        snprintf(out, n, "%luM", (unsigned long)(baud / 1000000U));
-    } else if (baud >= 1000000U) {
-        const uint32_t whole = baud / 1000000U;
-        const uint32_t frac = (baud % 1000000U) / 10000U;
-        if (frac % 10U == 0U) {
-            snprintf(out, n, "%lu.%01luM", (unsigned long)whole,
-                     (unsigned long)(frac / 10U));
-        } else {
-            snprintf(out, n, "%lu.%02luM", (unsigned long)whole,
-                     (unsigned long)frac);
-        }
-    } else {
-        snprintf(out, n, "%luK", (unsigned long)(baud / 1000U));
-    }
-}
-
-static void fmt_age(TickType_t tick, char *out, size_t n)
-{
-    if (tick == 0) {
-        snprintf(out, n, "--");
-        return;
-    }
-    const uint32_t age = (uint32_t)(xTaskGetTickCount() - tick) * portTICK_PERIOD_MS;
-    if (age < 1000U) {
-        snprintf(out, n, "%lums", (unsigned long)age);
-    } else {
-        snprintf(out, n, "%lu.%lus", (unsigned long)(age / 1000U),
-                 (unsigned long)((age % 1000U) / 100U));
-    }
-}
-
 // ---------------------------------------------------------------- history
-
-static int hist_get(const uint8_t *hist, int i)
-{
-    const int start = (s.hist_head + V2_UI_HISTORY_LEN - s.hist_count) % V2_UI_HISTORY_LEN;
-    return hist[(start + i) % V2_UI_HISTORY_LEN];
-}
 
 static void hist_push(uint8_t lq)
 {
@@ -527,8 +686,12 @@ static void menu_add(uint8_t id, const char *name)
         return;
     }
     s.menu_ids[s.menu_n] = id;
-    strncpy(s.menu_names[s.menu_n], name, sizeof(s.menu_names[0]) - 1);
-    s.menu_names[s.menu_n][sizeof(s.menu_names[0]) - 1] = '\0';
+    size_t copy = strlen(name);
+    if (copy >= sizeof(s.menu_names[0])) {
+        copy = sizeof(s.menu_names[0]) - 1;
+    }
+    memcpy(s.menu_names[s.menu_n], name, copy);
+    s.menu_names[s.menu_n][copy] = '\0';
     s.menu_n++;
 }
 
@@ -593,7 +756,7 @@ static int select_count(const char *values)
 
 static const char *select_option(const char *values, int idx, char *buf, size_t n)
 {
-    if (!values || idx < 0) {
+    if (!values || !buf || idx < 0 || n == 0) {
         return NULL;
     }
     const char *p = values;
@@ -656,6 +819,21 @@ static int select_step(const char *values, int cur, int dir, int count)
     return cur;
 }
 
+static void copy_bounded_text(char *out, size_t n, const char *src)
+{
+    if (!out || n == 0) {
+        return;
+    }
+    size_t len = 0;
+    while (len + 1 < n && src && src[len]) {
+        len++;
+    }
+    if (len > 0) {
+        memcpy(out, src, len);
+    }
+    out[len] = '\0';
+}
+
 static void param_value_text(const crsf_param_field_t *f, char *out, size_t n)
 {
     const uint8_t type = field_type(f);
@@ -694,10 +872,10 @@ static void param_value_text(const crsf_param_field_t *f, char *out, size_t n)
         snprintf(out, n, "RUN");
         break;
     case PARAM_FIELD_STRING:
-        snprintf(out, n, "%s", f->string_value);
+        copy_bounded_text(out, n, f->string_value);
         break;
     case PARAM_FIELD_INFO:
-        snprintf(out, n, "%s", f->info_value);
+        copy_bounded_text(out, n, f->info_value);
         break;
     default:
         snprintf(out, n, "?");
@@ -706,31 +884,6 @@ static void param_value_text(const crsf_param_field_t *f, char *out, size_t n)
 }
 
 // ---------------------------------------------------------------- primitives
-
-static void draw_line(int x0, int y0, int x1, int y1, v2_color_t color)
-{
-    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
-    int dy = y1 > y0 ? y1 - y0 : y0 - y1;
-    const int sx = x0 < x1 ? 1 : -1;
-    const int sy = y0 < y1 ? 1 : -1;
-    int err = dx - dy;
-
-    while (1) {
-        v2_display_pixel(x0, y0, color);
-        if (x0 == x1 && y0 == y1) {
-            break;
-        }
-        const int e2 = err * 2;
-        if (e2 > -dy) {
-            err -= dy;
-            x0 += sx;
-        }
-        if (e2 < dx) {
-            err += dx;
-            y0 += sy;
-        }
-    }
-}
 
 static void draw_circle(int cx, int cy, int r, v2_color_t color)
 {
@@ -778,25 +931,6 @@ static void dotted_vline(int x, int y, int h, int on, int off, v2_color_t color)
     }
 }
 
-static void seg_bar(int x, int y, int w, int h, int segs, int filled,
-                    v2_color_t on, v2_color_t off)
-{
-    if (segs <= 0 || w <= 0) {
-        return;
-    }
-    int step = w / segs;
-    if (step < 3) {
-        step = 3;
-    }
-    int segw = step - 2;
-    if (segw < 1) {
-        segw = 1;
-    }
-    for (int i = 0; i < segs; i++) {
-        v2_display_fill(x + i * step, y, segw, h, i < filled ? on : off);
-    }
-}
-
 static void tri_left(int x, int y, v2_color_t color)
 {
     for (int i = 0; i < 8; i++) {
@@ -818,40 +952,6 @@ static void draw_corner_brackets(void)
     v2_display_vline(LCD_H_RES - m - 1, LCD_V_RES - m - arm, arm, V2_G2);
 }
 
-static void draw_noise(int x, int y, int w, int h)
-{
-    for (int yy = y; yy < y + h; yy += 3) {
-        for (int xx = x; xx < x + w; xx += 3) {
-            if (((xx * 7 + yy * 13) % 7) < 2) {
-                v2_display_pixel(xx, yy, V2_G2);
-            }
-        }
-    }
-}
-
-static void draw_topbar(const char *title, v2_color_t dot,
-                        const char *right, v2_color_t right_color)
-{
-    v2_display_fill(5, 6, 7, 7, dot);
-    v2_display_text(16, 2, title, 2, V2_WHITE);
-    if (right && right[0]) {
-        v2_display_text_right(236, 2, right, 2, right_color);
-    }
-    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
-}
-
-static void draw_value_right(int x_right, int y, const char *text, int min_x)
-{
-    int scale = 3;
-    if (x_right - v2_display_text_width(text, scale) < min_x) {
-        scale = 2;
-    }
-    if (x_right - v2_display_text_width(text, scale) < min_x) {
-        scale = 1;
-    }
-    v2_display_text_right(x_right, y, text, scale, V2_WHITE);
-}
-
 static void draw_toast(void)
 {
     if (s.toast[0] == '\0' || time_due(now_ms(), s.toast_until)) {
@@ -860,32 +960,6 @@ static void draw_toast(void)
     v2_display_fill(0, LCD_V_RES - 18, LCD_H_RES, 18, V2_PANEL);
     v2_display_hline(0, LCD_V_RES - 18, LCD_H_RES, V2_ORANGE);
     v2_display_text_center(LCD_V_RES - 13, s.toast, 1, V2_ORANGE);
-}
-
-static void draw_graph(int x, int y, int w, int h, const uint8_t *hist,
-                       int lo, int hi, bool zero_is_gap, v2_color_t color)
-{
-    if (s.hist_count < 2) {
-        return;
-    }
-    const int n = s.hist_count;
-    int prev_x = -1, prev_y = 0;
-    for (int i = 0; i < n; i++) {
-        const int v = hist_get(hist, i);
-        const int px = x + (int)((long)i * (w - 1) / (n - 1));
-        if (zero_is_gap && v == 0) {
-            prev_x = -1;
-            continue;
-        }
-        int py = y + (v - lo) * (h - 1) / (hi - lo);
-        if (py < y) py = y;
-        if (py >= y + h) py = y + h - 1;
-        if (prev_x >= 0) {
-            draw_line(prev_x, prev_y, px, py, color);
-        }
-        prev_x = px;
-        prev_y = py;
-    }
 }
 
 // ---------------------------------------------------------------- device page
@@ -1238,6 +1312,23 @@ static int wrap_name(const char *name, int max_chars, char out[][24], int max_li
     return n;
 }
 
+static const char *crsf_power_text(uint8_t power)
+{
+    // CRSF link-stats Uplink TX Power index (ELRS powerToCrsfPower()).
+    switch (power) {
+    case 0: return "0mW";
+    case 1: return "10mW";
+    case 2: return "25mW";
+    case 3: return "100mW";
+    case 4: return "500mW";
+    case 5: return "1000mW";
+    case 6: return "2000mW";
+    case 7: return "250mW";
+    case 8: return "50mW";
+    default: return "--";
+    }
+}
+
 static void draw_device(void)
 {
     v2_display_clear(V2_BG);
@@ -1245,7 +1336,8 @@ static void draw_device(void)
 
     // No header bar: the name block owns the top of the screen.
     const char *name = (module_ok && s.status.device_name[0]) ? s.status.device_name
-                                                               : "NO MODULE";
+                                                               : (module_ok ? "MODULE"
+                                                                            : "NO MODULE");
     char lines[3][24];
     int nlines;
     int ns;
@@ -1288,40 +1380,708 @@ static void draw_device(void)
     }
 
     const int label_y = 64;
-    v2_display_text(6, label_y, "RF", 1, V2_G3);
-    v2_display_text(6, label_y + 13, s.rf_band, 3, V2_WHITE);   // centred on the icon
-    v2_display_text(100, label_y, "ANT", 1, V2_G3);
-    if (module_ok) {
-        draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
-                          (int)((now_ms() / V2_UI_ANT_STEP_MS) % 3));
+    if (s.monitor) {
+        // Forwarding mode: live link feedback instead of the unloaded
+        // RF band / antenna-mode parameters. RSSI follows the antenna the
+        // module currently reports as active (0 = ant 1, otherwise ant 2).
+        const bool live = module_ok && link_fresh();
+        const unsigned rssi = (unsigned)(s.link.active_antenna == 0
+                                             ? s.link.uplink_rssi1
+                                             : s.link.uplink_rssi2);
+        const bool rssi_ok = live && rssi > 0;
+        v2_display_text(6, label_y, "RSSI", 1, V2_G3);
+        v2_display_text(86, label_y, "LQ", 1, V2_G3);
+        char val[8];
+        if (rssi_ok) {
+            snprintf(val, sizeof(val), "-%u", rssi);
+        } else {
+            strcpy(val, "---");
+        }
+        v2_display_text(6, label_y + 13, val, 3, rssi_ok ? V2_WHITE : V2_G3);
+        if (live) {
+            snprintf(val, sizeof(val), "%u", (unsigned)s.link.uplink_lq);
+        } else {
+            strcpy(val, "---");
+        }
+        v2_display_text(86, label_y + 13, val, 3, live ? V2_WHITE : V2_G3);
     } else {
-        v2_display_fill(100, 86, 32, 2, V2_WHITE);   // "--" placeholder
+        v2_display_text(6, label_y, "RF", 1, V2_G3);
+        v2_display_text(6, label_y + 13, s.rf_band, 3, V2_WHITE);   // centred on the icon
+        v2_display_text(100, label_y, "ANT", 1, V2_G3);
+        if (module_ok) {
+            draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
+                              (int)((now_ms() / V2_UI_ANT_STEP_MS) % 3));
+        } else {
+            v2_display_fill(100, 86, 32, 2, V2_WHITE);   // "--" placeholder
+        }
     }
 
     char buf[24];
-    snprintf(buf, sizeof(buf), "FW %u.%u.%u", s.status.fw_major, s.status.fw_minor,
-             s.status.fw_revision);
-    v2_display_text(6, 108, buf, 1, V2_G3);
-    format_baud(buf, sizeof(buf), crsf_driver_get_current_baudrate());
-    char baud_line[32];
-    snprintf(baud_line, sizeof(baud_line), "BAUD %s", buf);
-    v2_display_text(6, 120, baud_line, 1, V2_G3);
+    if (s.monitor) {
+        // Forwarding mode: TX power and battery voltage under the two link
+        // columns (x=6 under RSSI, x=86 under LQ).
+        const bool live = module_ok && link_fresh();
+        const int ty = 102;
+        const int vy = 112;
+        v2_display_text(6, ty, "POWER", 1, V2_G3);
+        v2_display_text(86, ty, "BAT", 1, V2_G3);
+
+        const bool pwr_ok = live && s.link.tx_power <= 8;
+        const char *pwr = live ? crsf_power_text(s.link.tx_power) : "--";
+        v2_display_text(6, vy, pwr, 2, pwr_ok ? V2_WHITE : V2_G3);
+
+        const bool batt_ok = module_ok &&
+                             tlm_fresh(s.tlm.battery.valid,
+                                       s.tlm.battery.last_tick);
+        if (batt_ok) {
+            const int16_t dv = s.tlm.battery.voltage_dv;
+            const int av = dv < 0 ? -(int)dv : (int)dv;
+            snprintf(buf, sizeof(buf), "%s%d.%d", dv < 0 ? "-" : "",
+                     av / 10, av % 10);
+        } else {
+            strcpy(buf, "--");
+        }
+        v2_display_text(86, vy, buf, 2, batt_ok ? V2_WHITE : V2_G3);
+    } else {
+        snprintf(buf, sizeof(buf), "FW %u.%u.%u", s.status.fw_major, s.status.fw_minor,
+                 s.status.fw_revision);
+        v2_display_text(6, 108, buf, 1, V2_G3);
+        format_baud(buf, sizeof(buf), crsf_driver_get_current_baudrate());
+        char baud_line[32];
+        snprintf(baud_line, sizeof(baud_line), "BAUD %s", buf);
+        v2_display_text(6, 120, baud_line, 1, V2_G3);
+    }
 
     // white model box runs the full screen height
     v2_display_fill(150, 0, 90, LCD_V_RES, V2_WHITE);
-    box_text(150, 90, 8, "MODEL", 1, V2_BG);
-    int ms = 6;
     if (module_ok) {
         snprintf(buf, sizeof(buf), "%02u", (unsigned)(crsf_driver_get_model_id() % 64));
     } else {
         strcpy(buf, "--");
     }
-    // centre the number between the MODEL label (ends at 14) and the PRESS
-    // block (starts at 96): rows 15..95, centre 55
-    box_text(150, 90, 34 + (42 - ms * 7) / 2, buf, ms, module_ok ? V2_ORANGE : V2_G3);
-    box_text(150, 90, 96, "PRESS", 1, V2_BG);
-    box_text(150, 90, 108, "TO", 1, V2_BG);
-    box_text(150, 90, 120, "SELECT", 1, V2_BG);
+    // MODEL label and number use the same format/layout as settings mode.
+    // Label 2x (58x14, y=12..25) and number 6x (66x42, y=38..79) are uniform
+    // font scales; equal 12 px gaps sit above and below the number
+    // (status/PRESS block starts at y=92).
+    box_text(150, 90, 12, "MODEL", 2, V2_BG);
+    const int ms = 6;
+    box_text(150, 90, 38, buf, ms, module_ok ? V2_ORANGE : V2_G3);
+    if (s.monitor) {
+        // Forwarding mode: current ELRS state only, uppercase, with the normal
+        // 2x font (10x14 glyphs). The first line starts at y=92 so the model
+        // number keeps equal 12 px gaps above and below. Long state names wrap
+        // after a hyphen so they fit the 90 px box without a narrow font.
+        const bool elrs_fresh =
+            s.elrs.valid &&
+            (TickType_t)(xTaskGetTickCount() - s.elrs.last_tick) <
+                pdMS_TO_TICKS(3000);
+        const char *line1;
+        const char *line2 = NULL;
+        bool state_on;
+        if (!elrs_fresh) {
+            line1 = "UNCON-";
+            line2 = "NECTED";
+            state_on = false;
+        } else if (s.elrs.armed) {
+            line1 = "ARMED";
+            state_on = true;
+        } else if (s.elrs.model_mismatch) {
+            line1 = "MIS-";
+            line2 = "MATCH";
+            state_on = true;
+        } else if (s.elrs.connected) {
+            line1 = "CON-";
+            line2 = "NECTED";
+            state_on = true;
+        } else {
+            line1 = "UNCON-";
+            line2 = "NECTED";
+            state_on = false;
+        }
+        const v2_color_t state_color = state_on ? V2_ORANGE : V2_G3;
+        const int w1 = v2_display_text_width(line1, 2);
+        v2_display_text(150 + (90 - w1) / 2, 92, line1, 2, state_color);
+        if (line2 != NULL) {
+            const int w2 = v2_display_text_width(line2, 2);
+            v2_display_text(150 + (90 - w2) / 2, 110, line2, 2, state_color);
+        }
+    } else {
+        // Settings mode: model number is selectable. PRESS block starts at
+        // y=92 to match the 12 px gap below the model number.
+        box_text(150, 90, 92, "PRESS", 1, V2_BG);
+        box_text(150, 90, 104, "TO", 1, V2_BG);
+        box_text(150, 90, 116, "SELECT", 1, V2_BG);
+    }
+}
+
+// ---------------------------------------------------------------- telemetry pages
+
+static bool tlm_fresh(bool valid, TickType_t tick)
+{
+    return valid &&
+           (TickType_t)(xTaskGetTickCount() - tick) < pdMS_TO_TICKS(V2_UI_STALE_MS);
+}
+
+static bool elrs_status_fresh(void)
+{
+    return s.elrs.valid &&
+           (TickType_t)(xTaskGetTickCount() - s.elrs.last_tick) <
+               pdMS_TO_TICKS(3000);
+}
+
+static void tlm_header(const char *title, int idx)
+{
+    v2_display_fill(5, 6, 7, 7, V2_ORANGE);
+    v2_display_text(16, 2, title, 2, V2_WHITE);
+    char pos[16];
+    snprintf(pos, sizeof(pos), "%d/%d", idx + 1, MONITOR_TLM_PAGE_COUNT);
+    v2_display_text_right(236, 2, pos, 2, V2_G3);
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
+}
+
+static void tlm_card(int x, int y, int w, int h)
+{
+    v2_display_fill(x, y, w, h, V2_PANEL);
+    v2_display_rect(x, y, w, h, V2_G1);
+}
+
+static void draw_segbar(int x, int y, int w, int h, int pct, int segs,
+                        v2_color_t color)
+{
+    if (segs <= 0) {
+        return;
+    }
+    const int gap = w >= 200 ? 3 : 2;
+    const int sw = (w - gap * (segs - 1)) / segs;
+    if (sw <= 0) {
+        return;
+    }
+    if (pct < 0) {
+        pct = 0;
+    }
+    if (pct > 100) {
+        pct = 100;
+    }
+    for (int i = 0; i < segs; i++) {
+        const int sx = x + i * (sw + gap);
+        v2_display_fill(sx, y, sw, h, V2_G1);
+        const int lo = i * 100 / segs;
+        const int hi = (i + 1) * 100 / segs;
+        if (pct >= hi) {
+            v2_display_fill(sx, y, sw, h, color);
+        } else if (pct > lo) {
+            const int fw = sw * (pct - lo) / (hi - lo);
+            if (fw > 0) {
+                v2_display_fill(sx, y, fw, h, color);
+            }
+        }
+    }
+}
+
+static void fmt_age_ticks(TickType_t tick, char *out, size_t len)
+{
+    if (tick == 0) {
+        snprintf(out, len, "--");
+        return;
+    }
+    const uint32_t age_ms =
+        (uint32_t)(xTaskGetTickCount() - tick) * portTICK_PERIOD_MS;
+    if (age_ms < 1000) {
+        snprintf(out, len, "%lums", (unsigned long)age_ms);
+    } else if (age_ms < 10000) {
+        snprintf(out, len, "%lu.%lus", (unsigned long)(age_ms / 1000),
+                 (unsigned long)((age_ms % 1000) / 100));
+    } else {
+        snprintf(out, len, "%lus", (unsigned long)(age_ms / 1000));
+    }
+}
+
+static void fmt_signed_deci(int16_t v, const char *unit, char *out, size_t len)
+{
+    const int av = v < 0 ? -(int)v : (int)v;
+    snprintf(out, len, "%s%d.%d%s", v < 0 ? "-" : "", av / 10, av % 10, unit);
+}
+
+static void fmt_angle_deg(int16_t rad_x10000, char *out, size_t len)
+{
+    const int64_t num = (int64_t)rad_x10000 * 57296;
+    int64_t t = num >= 0 ? (num + 500000) / 1000000
+                         : (num - 500000) / 1000000;
+    const bool neg = t < 0;
+    if (neg) {
+        t = -t;
+    }
+    snprintf(out, len, "%s%u.%u", neg ? "-" : "", (unsigned)(t / 10),
+             (unsigned)(t % 10));
+}
+
+static void fmt_coord(int32_t v, char *out, size_t len)
+{
+    int64_t a = v < 0 ? -(int64_t)v : (int64_t)v;
+    a = (a + 50) / 100;   // 1e-7 deg -> rounded 1e-5 deg
+    const bool neg = v < 0 && a != 0;
+    snprintf(out, len, "%s%lu.%05lu", neg ? "-" : "",
+             (unsigned long)(a / 100000), (unsigned long)(a % 100000));
+}
+
+static void fmt_rssi(uint8_t v, bool fresh, char *out, size_t len)
+{
+    if (fresh && v > 0) {
+        snprintf(out, len, "-%u", (unsigned)v);
+    } else {
+        strcpy(out, "---");
+    }
+}
+
+static void draw_tlm_link(void)
+{
+    v2_display_clear(V2_BG);
+    tlm_header("LINK STATS", 0);
+
+    const bool fresh = link_fresh();
+    const int lq[2] = {
+        fresh ? (int)s.link.uplink_lq : -1,
+        fresh ? (int)s.link.downlink_lq : -1,
+    };
+    char num[16];
+    for (int i = 0; i < 2; i++) {
+        const int x = 6 + i * 117;
+        tlm_card(x, 21, 111, 58);
+        v2_display_text(x + 6, 23, i == 0 ? "UPLINK" : "DOWNLINK", 2, V2_G3);
+        if (lq[i] >= 0) {
+            snprintf(num, sizeof(num), "%d", lq[i]);
+        } else {
+            strcpy(num, "---");
+        }
+        v2_display_text(x + 6, 38, num, 4, lq[i] >= 0 ? V2_WHITE : V2_G3);
+        v2_display_text_right(x + 105, 46, "LQ", 2, V2_G3);
+        draw_segbar(x + 6, 69, 99, 6, lq[i], 10, V2_ORANGE);
+    }
+
+    char a1[8], a2[8], dr[8], usn[8], dsn[8];
+    fmt_rssi(s.link.uplink_rssi1, fresh, a1, sizeof(a1));
+    fmt_rssi(s.link.uplink_rssi2, fresh, a2, sizeof(a2));
+    fmt_rssi(s.link.downlink_rssi, fresh, dr, sizeof(dr));
+    if (fresh) {
+        snprintf(usn, sizeof(usn), "%+d", (int)s.link.uplink_snr);
+        snprintf(dsn, sizeof(dsn), "%+d", (int)s.link.downlink_snr);
+    } else {
+        strcpy(usn, "---");
+        strcpy(dsn, "---");
+    }
+
+    const int act = fresh ? (int)s.link.active_antenna : -1;
+    v2_display_text(6, 81, "A1", 2, act == 0 ? V2_ORANGE : V2_G3);
+    v2_display_text_right(114, 81, a1, 2,
+                          fresh && s.link.uplink_rssi1 > 0 ? V2_WHITE : V2_G3);
+    v2_display_text(124, 81, "A2", 2, act > 0 ? V2_ORANGE : V2_G3);
+    v2_display_text_right(234, 81, a2, 2,
+                          fresh && s.link.uplink_rssi2 > 0 ? V2_WHITE : V2_G3);
+
+    v2_display_text(6, 99, "RSSI", 2, V2_G3);
+    v2_display_text_right(114, 99, dr, 2,
+                          fresh && s.link.downlink_rssi > 0 ? V2_WHITE : V2_G3);
+    v2_display_text(124, 99, "SNR", 2, V2_G3);
+    if (fresh) {
+        const int ws = v2_display_text_width("/", 2);
+        int wu = v2_display_text_width(usn, 2);
+        int wd = v2_display_text_width(dsn, 2);
+        int total = wu + 2 + ws + 2 + wd;
+        if (total > 70) {
+            // Fallback without '+' signs so two-digit SNRs still fit.
+            snprintf(usn, sizeof(usn), "%d", (int)s.link.uplink_snr);
+            snprintf(dsn, sizeof(dsn), "%d", (int)s.link.downlink_snr);
+            wu = v2_display_text_width(usn, 2);
+            wd = v2_display_text_width(dsn, 2);
+            total = wu + 2 + ws + 2 + wd;
+        }
+        int x = 234 - total;
+        if (x < 164) {
+            x = 164;
+        }
+        v2_display_text(x, 99, usn, 2, V2_WHITE);
+        x += wu + 2;
+        v2_display_text(x, 99, "/", 2, V2_G3);
+        x += ws + 2;
+        v2_display_text(x, 99, dsn, 2, V2_WHITE);
+    } else {
+        v2_display_text_right(234, 99, "---", 2, V2_G3);
+    }
+
+    v2_display_text(6, 117, "MODE", 2, V2_G3);
+    if (fresh) {
+        snprintf(num, sizeof(num), "%u", (unsigned)s.link.rf_mode);
+    } else {
+        strcpy(num, "---");
+    }
+    v2_display_text_right(114, 117, num, 2, fresh ? V2_WHITE : V2_G3);
+    v2_display_text(124, 117, "PWR", 2, V2_G3);
+    v2_display_text_right(234, 117,
+                          fresh ? crsf_power_text(s.link.tx_power) : "---", 2,
+                          fresh ? V2_WHITE : V2_G3);
+    draw_toast();
+}
+
+static void draw_tlm_battery(void)
+{
+    v2_display_clear(V2_BG);
+    tlm_header("BATTERY", 1);
+
+    const crsf_battery_t *b = &s.tlm.battery;
+    const bool fresh = tlm_fresh(b->valid, b->last_tick);
+    char buf[32];
+
+    v2_display_text(6, 26, "VOLTAGE", 2, V2_G3);
+    v2_display_text_right(234, 26, "REMAIN", 2, V2_G3);
+
+    if (fresh) {
+        fmt_signed_deci(b->voltage_dv, "", buf, sizeof(buf));
+    } else {
+        strcpy(buf, "---");
+    }
+    v2_display_text(6, 46, buf, 4, fresh ? V2_WHITE : V2_G3);
+    if (fresh) {
+        const int vw = v2_display_text_width(buf, 4);
+        v2_display_text(6 + vw + 4, 60, "V", 2, V2_G3);
+    }
+
+    int pct = -1;
+    if (fresh && b->remaining_pct <= 100) {
+        pct = b->remaining_pct;
+        snprintf(buf, sizeof(buf), "%d%%", pct);
+        v2_display_text_right(234, 46, buf, 4, V2_WHITE);
+    } else {
+        // 0xFF is commonly sent for "no remaining estimate".
+        v2_display_text_right(234, 46, "--", 4, V2_G3);
+    }
+    draw_segbar(6, 80, 228, 8, pct, 10,
+                pct >= 0 && pct <= 20 ? V2_RED : V2_ORANGE);
+
+    // Bottom row: CELLS (cell count only), CURRENT and USED side by side.
+    v2_display_text(6, 94, "CELLS", 2, V2_G3);
+    v2_display_text(76, 94, "CURRENT", 2, V2_G3);
+    v2_display_text(170, 94, "USED", 2, V2_G3);
+
+    const crsf_cells_t *c = &s.tlm.cells;
+    const bool cfresh = tlm_fresh(c->valid, c->last_tick) && c->cell_count > 0;
+    if (cfresh) {
+        snprintf(buf, sizeof(buf), "%uS", (unsigned)c->cell_count);
+    } else {
+        strcpy(buf, "---");
+    }
+    const int cw = v2_display_text_width(buf, 2);
+    v2_display_text(35 - cw / 2, 114, buf, 2, cfresh ? V2_WHITE : V2_G3);
+
+    if (fresh) {
+        fmt_signed_deci(b->current_da, "", buf, sizeof(buf));
+    } else {
+        strcpy(buf, "---");
+    }
+    const int vw = v2_display_text_width(buf, 2);
+    const int uw = fresh ? v2_display_text_width("A", 2) : 0;
+    const int ugap = fresh ? 3 : 0;
+    const int ctot = vw + ugap + uw;
+    const int cx = 76 + (82 - ctot) / 2;
+    v2_display_text(cx, 114, buf, 2, fresh ? V2_WHITE : V2_G3);
+    if (fresh) {
+        v2_display_text(cx + vw + ugap, 114, "A", 2, V2_G3);
+    }
+
+    if (fresh) {
+        snprintf(buf, sizeof(buf), "%lu", (unsigned long)b->capacity_mah);
+    } else {
+        strcpy(buf, "---");
+    }
+    if (fresh) {
+        const int mw = v2_display_text_width(buf, 2);
+        const int mu = v2_display_text_width("mAh", 2);
+        const int x = 234 - (mw + 3 + mu);
+        v2_display_text(x, 114, buf, 2, V2_WHITE);
+        v2_display_text(x + mw + 3, 114, "mAh", 2, V2_G3);
+    } else {
+        const int mw = v2_display_text_width("---", 2);
+        v2_display_text(170 + (46 - mw) / 2, 114, "---", 2, V2_G3);
+    }
+    draw_toast();
+}
+
+static void draw_tlm_channels_bars(bool fresh)
+{
+    // 16 vertical bars: 16 * 12 + 15 * 2 = 222 px, centred (x = 9..230).
+    const int top = 26;
+    const int h = 90;   // bars span y = 26..115
+    const int w = 12;
+    const int gap = 2;
+    const int x0 = 9;
+    for (int i = 0; i < CRSF_CHANNELS_COUNT; i++) {
+        const int x = x0 + i * (w + gap);
+        v2_display_fill(x, top, w, h, V2_G1);
+        if (fresh) {
+            int v = (int)s.mon.channels[i];
+            if (v < 172) {
+                v = 172;
+            }
+            if (v > 1811) {
+                v = 1811;
+            }
+            const int pct = (v - 172) * 100 / (1811 - 172);
+            const int fh = (pct * h + 50) / 100;
+            if (fh > 0) {
+                v2_display_fill(x, top + h - fh, w, fh, V2_ORANGE);
+            }
+        }
+        // Channel numbers share one baseline row under the bars; the native
+        // 5x7 one-pixel-wide font (11 px for two digits) fits the 14 px pitch.
+        char num[4];
+        snprintf(num, sizeof(num), "%d", i + 1);
+        const int nw = v2_display_text_width_stretch(num, 1);
+        const int nx = x + (w - nw) / 2;
+        v2_display_text_stretch(nx, 122, num, 1, 1, V2_G3);
+    }
+}
+
+static void draw_tlm_channels_values(bool fresh)
+{
+    char buf[8];
+    for (int idx = 0; idx < CRSF_CHANNELS_COUNT; idx++) {
+        const int col = idx % 4;
+        const int row = idx / 4;
+        const int x = 6 + col * 58;
+        const int y = 25 + row * 27;
+        snprintf(buf, sizeof(buf), "CH%d", idx + 1);
+        v2_display_text(x, y, buf, 1, V2_G3);
+        if (fresh) {
+            snprintf(buf, sizeof(buf), "%u", (unsigned)s.mon.channels[idx]);
+        } else {
+            strcpy(buf, "---");
+        }
+        v2_display_text(x, y + 10, buf, 2, fresh ? V2_WHITE : V2_G3);
+    }
+}
+
+static void draw_tlm_channels(void)
+{
+    v2_display_clear(V2_BG);
+    tlm_header("CHANNELS", 2);
+
+    const bool fresh =
+        s.mon.channels_valid && tlm_fresh(true, s.mon.channels_tick);
+    if (s.ch_numeric) {
+        draw_tlm_channels_values(fresh);
+    } else {
+        draw_tlm_channels_bars(fresh);
+    }
+    draw_toast();
+}
+
+static void draw_tlm_gps(void)
+{
+    v2_display_clear(V2_BG);
+    tlm_header("GPS", 3);
+
+    const crsf_gps_t *g = &s.tlm.gps;
+    const bool fresh = tlm_fresh(g->valid, g->last_tick);
+    char buf[32];
+
+    v2_display_text(6, 26, "LAT", 2, V2_G3);
+    v2_display_text(6, 49, "LON", 2, V2_G3);
+    if (fresh) {
+        fmt_coord(g->latitude, buf, sizeof(buf));
+    } else {
+        strcpy(buf, "---");
+    }
+    v2_display_text_right(234, 22, buf, 3, fresh ? V2_WHITE : V2_G3);
+    if (fresh) {
+        fmt_coord(g->longitude, buf, sizeof(buf));
+    } else {
+        strcpy(buf, "---");
+    }
+    v2_display_text_right(234, 45, buf, 3, fresh ? V2_WHITE : V2_G3);
+    v2_display_hline(6, 68, 228, V2_G1);
+
+    const int cols[4] = {6, 56, 130, 192};
+    v2_display_text(cols[0], 74, "SAT", 2, V2_G3);
+    v2_display_text(cols[1], 74, "ALT", 2, V2_G3);
+    v2_display_text(cols[2], 74, "SPD", 2, V2_G3);
+    v2_display_text(cols[3], 74, "HDG", 2, V2_G3);
+    if (fresh) {
+        snprintf(buf, sizeof(buf), "%u", (unsigned)g->satellites);
+        v2_display_text(cols[0], 91, buf, 2, V2_WHITE);
+        snprintf(buf, sizeof(buf), "%dm", (int)g->altitude - 1000);
+        v2_display_text(cols[1], 91, buf, 2, V2_WHITE);
+        snprintf(buf, sizeof(buf), "%u.%u",
+                 (unsigned)(g->groundspeed / 10),
+                 (unsigned)(g->groundspeed % 10));
+        v2_display_text(cols[2], 91, buf, 2, V2_WHITE);
+        unsigned hdg = ((unsigned)g->heading + 50) / 100;
+        if (hdg >= 360) {
+            hdg %= 360;
+        }
+        snprintf(buf, sizeof(buf), "%03u", hdg);
+        v2_display_text(cols[3], 91, buf, 2, V2_WHITE);
+    } else {
+        for (int i = 0; i < 4; i++) {
+            v2_display_text(cols[i], 91, "---", 2, V2_G3);
+        }
+    }
+
+    const crsf_gps_time_t *t = &s.tlm.gps_time;
+    const bool tfresh = tlm_fresh(t->valid, t->last_tick);
+    if (tfresh) {
+        char date[16], time[16];
+        snprintf(date, sizeof(date), "%04d-%02u-%02u", (int)t->year,
+                 (unsigned)t->month, (unsigned)t->day);
+        snprintf(time, sizeof(time), "%02u:%02u:%02u", (unsigned)t->hour,
+                 (unsigned)t->minute, (unsigned)t->second);
+        v2_display_text(6, 117, date, 2, V2_G3);
+        v2_display_text_right(234, 117, time, 2, V2_WHITE);
+    } else {
+        v2_display_text_center(117, "---", 2, V2_G3);
+    }
+    draw_toast();
+}
+
+static void draw_tlm_attitude(void)
+{
+    v2_display_clear(V2_BG);
+    tlm_header("ATTITUDE", 4);
+
+    const crsf_attitude_t *a = &s.tlm.attitude;
+    const bool afresh = tlm_fresh(a->valid, a->last_tick);
+    char buf[16];
+    const char *labels[3] = {"PITCH", "ROLL", "YAW"};
+    const int16_t vals[3] = {a->pitch, a->roll, a->yaw};
+    for (int i = 0; i < 3; i++) {
+        const int y = 22 + i * 23;
+        v2_display_text(6, y + 4, labels[i], 2, V2_G3);
+        if (afresh) {
+            fmt_angle_deg(vals[i], buf, sizeof(buf));
+        } else {
+            strcpy(buf, "---");
+        }
+        v2_display_text_right(234, y, buf, 3, afresh ? V2_WHITE : V2_G3);
+    }
+    v2_display_hline(6, 91, 228, V2_G1);
+
+    v2_display_text(6, 95, "FLIGHT MODE", 2, V2_G3);
+    const crsf_flight_mode_t *m = &s.tlm.flight_mode;
+    const bool mfresh = tlm_fresh(m->valid, m->last_tick);
+    char mode[20];
+    bool has_mode = false;
+    if (mfresh) {
+        strncpy(mode, m->mode, sizeof(mode) - 1);
+        mode[sizeof(mode) - 1] = '\0';
+        size_t ml = strlen(mode);
+        while (ml > 0 && (mode[ml - 1] == ' ' || mode[ml - 1] == '\r' ||
+                          mode[ml - 1] == '\n')) {
+            mode[--ml] = '\0';
+        }
+        has_mode = ml > 0;
+    }
+    const char *shown = has_mode ? mode : "---";
+    v2_display_text_clip(6, 110, 234, shown, 3, has_mode ? V2_WHITE : V2_G3);
+    draw_toast();
+}
+
+static void draw_tlm_monitor(void)
+{
+    v2_display_clear(V2_BG);
+    tlm_header("MONITOR", 5);
+
+    const bool module_ok = s.status.connected;
+    v2_display_text(6, 21, "MODULE", 2, V2_G3);
+    const bool fw_ok = module_ok && s.status.device_info_ready;
+    if (fw_ok) {
+        char ver[16];
+        snprintf(ver, sizeof(ver), "%u.%u.%u", (unsigned)s.status.fw_major,
+                 (unsigned)s.status.fw_minor, (unsigned)s.status.fw_revision);
+        const int vw = v2_display_text_width(ver, 2);
+        v2_display_text_right(234, 21, ver, 2, V2_WHITE);
+        v2_display_text_right(234 - vw - 8, 21, "ONLINE", 2, V2_ORANGE);
+    } else {
+        v2_display_text_right(234, 21, module_ok ? "ONLINE" : "OFFLINE", 2,
+                              module_ok ? V2_ORANGE : V2_G3);
+    }
+
+    v2_display_text(6, 37, "RX LINK", 2, V2_G3);
+    const bool efresh = elrs_status_fresh();
+    const char *state = "UNCONNECTED";
+    bool active = false;
+    if (efresh) {
+        if (s.elrs.armed) {
+            state = "ARMED";
+            active = true;
+        } else if (s.elrs.model_mismatch) {
+            state = "MISMATCH";
+            active = true;
+        } else if (s.elrs.connected) {
+            state = "CONNECTED";
+            active = true;
+        }
+    }
+    v2_display_text_right(234, 37, state, 2, active ? V2_ORANGE : V2_G3);
+
+    v2_display_text(6, 53, "MODEL", 2, V2_G3);
+    char mid[8];
+    if (module_ok) {
+        snprintf(mid, sizeof(mid), "%02u",
+                 (unsigned)(crsf_driver_get_model_id() % 64));
+    } else {
+        strcpy(mid, "--");
+    }
+    v2_display_text(6 + v2_display_text_width("MODEL", 2) + 8, 53, mid, 2,
+                    module_ok ? V2_ORANGE : V2_G3);
+
+    char pgood[8], pbad[8];
+    if (efresh) {
+        snprintf(pgood, sizeof(pgood), "%u", (unsigned)s.elrs.pkts_good);
+        snprintf(pbad, sizeof(pbad), "%u", (unsigned)s.elrs.pkts_bad);
+        const int wg = v2_display_text_width(pgood, 2);
+        const int ws = v2_display_text_width("/", 2);
+        const int wb = v2_display_text_width(pbad, 2);
+        const int pvx = 234 - (wg + 2 + ws + 2 + wb);
+        v2_display_text_right(pvx - 6, 53, "PKT", 2, V2_G3);
+        v2_display_text(pvx, 53, pgood, 2, V2_WHITE);
+        int x = pvx + wg + 2;
+        v2_display_text(x, 53, "/", 2, V2_G3);
+        x += ws + 2;
+        v2_display_text(x, 53, pbad, 2, s.elrs.pkts_bad ? V2_RED : V2_G3);
+    } else {
+        const int pvx = 234 - v2_display_text_width("---", 2);
+        v2_display_text_right(pvx - 6, 53, "PKT", 2, V2_G3);
+        v2_display_text(pvx, 53, "---", 2, V2_G3);
+    }
+
+    v2_display_hline(6, 69, 228, V2_G1);
+
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%lu %lu/s",
+             (unsigned long)s.mon.radio_frames, (unsigned long)s.radio_fps);
+    v2_display_text(6, 71, "RADIO", 2, V2_G3);
+    v2_display_text_right(234, 71, buf, 2, V2_WHITE);
+    snprintf(buf, sizeof(buf), "%lu %lu/s",
+             (unsigned long)s.mon.module_frames,
+             (unsigned long)s.module_fps);
+    v2_display_text(6, 87, "MODULE", 2, V2_G3);
+    v2_display_text_right(234, 87, buf, 2, V2_WHITE);
+
+    snprintf(buf, sizeof(buf), "%lu", (unsigned long)s.mon.crc_errors);
+    v2_display_text(6, 103, "CRC", 2, V2_G3);
+    v2_display_text(6 + v2_display_text_width("CRC", 2) + 8, 103, buf, 2,
+                    s.mon.crc_errors ? V2_RED : V2_WHITE);
+    char oth[16];
+    snprintf(oth, sizeof(oth), "%lu", (unsigned long)s.mon.other_frames);
+    v2_display_text_right(234, 103, oth, 2, V2_WHITE);
+    v2_display_text_right(234 - v2_display_text_width(oth, 2) - 8, 103, "OTH",
+                          2, V2_G3);
+
+    char ar[12], am[12];
+    fmt_age_ticks(s.mon.last_radio_tick, ar, sizeof(ar));
+    fmt_age_ticks(s.mon.last_module_tick, am, sizeof(am));
+    snprintf(buf, sizeof(buf), "R %s M %s", ar, am);
+    v2_display_text(6, 119, "LAST", 2, V2_G3);
+    v2_display_text_right(234, 119, buf, 2, V2_G3);
+    draw_toast();
 }
 
 static void model_find_match(void)
@@ -2757,15 +3517,15 @@ static void draw_value(void)
         snprintf(left, sizeof(left), "%.*f", s.edit_field.decimals, (double)s.edit_field.float_min);
         snprintf(right, sizeof(right), "%.*f", s.edit_field.decimals, (double)s.edit_field.float_max);
         if (s.edit_field.max > s.edit_field.min) {
-            frac = (int)((int64_t)(s.edit_raw - s.edit_field.min) * 100 /
-                         (s.edit_field.max - s.edit_field.min));
+            frac = (int)(((int64_t)s.edit_raw - (int64_t)s.edit_field.min) * 100 /
+                         ((int64_t)s.edit_field.max - (int64_t)s.edit_field.min));
         }
     } else if (type != PARAM_FIELD_STRING && type != PARAM_FIELD_COMMAND) {
         snprintf(left, sizeof(left), "%ld", (long)s.edit_field.min);
         snprintf(right, sizeof(right), "%ld", (long)s.edit_field.max);
         if (s.edit_field.max > s.edit_field.min) {
-            frac = (int)((int64_t)(s.edit_raw - s.edit_field.min) * 100 /
-                         (s.edit_field.max - s.edit_field.min));
+            frac = (int)(((int64_t)s.edit_raw - (int64_t)s.edit_field.min) * 100 /
+                         ((int64_t)s.edit_field.max - (int64_t)s.edit_field.min));
         }
     }
 
@@ -2880,22 +3640,24 @@ static void draw_bind(void)
     draw_toast();
 }
 
-static uint8_t s_qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
-static uint8_t s_qr_code[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
-static const char *s_qr_src;
-static bool s_qr_ok;
+#define QR_CACHE_SLOTS 2
+static uint8_t s_qr_temp[QR_CACHE_SLOTS][qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+static uint8_t s_qr_code[QR_CACHE_SLOTS][qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+static const char *s_qr_src[QR_CACHE_SLOTS];
+static bool s_qr_ok[QR_CACHE_SLOTS];
 
-// Encode once per payload; the module WiFi page and the OTA page use
-// different texts, so the cache is keyed on the literal pointer.
-static bool qr_prepare(const char *text)
+// Encode once per payload and cache slot; the About page draws two different
+// QR codes on the same frame, so it needs two slots to avoid re-encoding.
+static bool qr_prepare(const char *text, int slot)
 {
-    if (s_qr_src != text) {
-        s_qr_ok = qrcodegen_encodeText(text, s_qr_temp, s_qr_code,
-                                       qrcodegen_Ecc_LOW, 1, 6,
-                                       qrcodegen_Mask_AUTO, true);
-        s_qr_src = text;
+    if (s_qr_src[slot] != text) {
+        s_qr_ok[slot] = qrcodegen_encodeText(text, s_qr_temp[slot],
+                                             s_qr_code[slot],
+                                             qrcodegen_Ecc_LOW, 1, 6,
+                                             qrcodegen_Mask_AUTO, true);
+        s_qr_src[slot] = text;
     }
-    return s_qr_ok;
+    return s_qr_ok[slot];
 }
 
 // Draw the QR block in the left column and return its width, so the text
@@ -2904,9 +3666,9 @@ static int draw_qr_block(const char *text)
 {
     const int qx = 6;
     const int qy = 16;
-    int qw = 74;   // fallback layout width if the encoder fails
-    if (qr_prepare(text)) {
-        const int size = qrcodegen_getSize(s_qr_code);
+    int qw = 74;   // fallback layout width if QR generation fails
+    if (qr_prepare(text, 0)) {
+        const int size = qrcodegen_getSize(s_qr_code[0]);
         const int total = size + 4;   // 2-module quiet zone instead of 4
         int scale = 116 / total;      // as large as the left column allows
         if (scale < 2) {
@@ -2916,7 +3678,7 @@ static int draw_qr_block(const char *text)
         v2_display_fill(qx, qy, qw, qw, V2_WHITE);
         for (int y = 0; y < size; y++) {
             for (int x = 0; x < size; x++) {
-                if (qrcodegen_getModule(s_qr_code, x, y)) {
+                if (qrcodegen_getModule(s_qr_code[0], x, y)) {
                     v2_display_fill(qx + (x + 2) * scale, qy + (y + 2) * scale,
                                     scale, scale, V2_BG);
                 }
@@ -3001,6 +3763,69 @@ static void draw_ota_wifi(void)
     } else {
         v2_display_text(6, 127, "OK CLOSE", 1, V2_G2);
     }
+    draw_toast();
+}
+
+// ---- About page (forwarding mode, UP) ----
+// Two 99x99 QR cards side by side: GitHub repository and QQ group. The URLs
+// fit version 2/3 QR codes, so both use 3 px modules.
+#define ABOUT_QR_BLOCK   99
+#define ABOUT_QR_Y       23
+#define ABOUT_LABEL_Y    125
+#define ABOUT_LEFT_X     15
+#define ABOUT_RIGHT_X    126
+
+static void draw_qr_text_block(const char *text, int x, int y, int block,
+                               int slot)
+{
+    if (!qr_prepare(text, slot)) {
+        v2_display_fill(x, y, block, block, V2_WHITE);
+        const int w = v2_display_text_width("ERROR", 2);
+        v2_display_text(x + (block - w) / 2, y + block / 2 - 7, "ERROR", 2,
+                        V2_RED);
+        return;
+    }
+    const int size = qrcodegen_getSize(s_qr_code[slot]);
+    const int total = size + 4;   // 2-module quiet zone instead of 4
+    int scale = block / total;
+    if (scale < 1) {
+        scale = 1;
+    }
+    const int qw = total * scale;
+    const int ox = x + (block - qw) / 2;
+    const int oy = y + (block - qw) / 2;
+    v2_display_fill(ox, oy, qw, qw, V2_WHITE);
+    for (int my = 0; my < size; my++) {
+        for (int mx = 0; mx < size; mx++) {
+            if (qrcodegen_getModule(s_qr_code[slot], mx, my)) {
+                v2_display_fill(ox + (mx + 2) * scale, oy + (my + 2) * scale,
+                                scale, scale, V2_BG);
+            }
+        }
+    }
+}
+
+static void draw_about(void)
+{
+    v2_display_clear(V2_BG);
+    v2_display_fill(5, 6, 7, 7, V2_ORANGE);
+    v2_display_text(16, 2, "ABOUT", 2, V2_WHITE);
+    v2_display_text_right(234, 5, "DOWN BACK", 1, V2_G3);
+    v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
+
+    draw_qr_text_block(V2_ABOUT_GITHUB_URL, ABOUT_LEFT_X, ABOUT_QR_Y,
+                       ABOUT_QR_BLOCK, 0);
+    draw_qr_text_block(V2_ABOUT_QQ_URL, ABOUT_RIGHT_X, ABOUT_QR_Y,
+                       ABOUT_QR_BLOCK, 1);
+
+    const char *left = "GITHUB";
+    const char *right = "QQ";
+    v2_display_text(ABOUT_LEFT_X +
+                        (ABOUT_QR_BLOCK - v2_display_text_width(left, 1)) / 2,
+                    ABOUT_LABEL_Y, left, 1, V2_G3);
+    v2_display_text(ABOUT_RIGHT_X +
+                        (ABOUT_QR_BLOCK - v2_display_text_width(right, 1)) / 2,
+                    ABOUT_LABEL_Y, right, 1, V2_G3);
     draw_toast();
 }
 
@@ -3192,6 +4017,7 @@ static void draw_ble_status(void)
 #define PROFILE_ENTRY_LEN (P_OFF_VALUE + 4)
 #define PROFILE_VERSION 2
 #define PROFILE_BTN_ANIM_MS 60   // Overwrite/Apply preselection slide
+#define MODE_CONFIRM_ANIM_MS 60  // CONFIRM/EXIT preselection slide
 
 // Slots store parameter values by NAME (and, for selects, by option label)
 // instead of by field id: CRSF ids are assigned per firmware build and shift
@@ -3244,7 +4070,7 @@ static void profile_nvs_key(uint8_t slot, char key[4])
 
 static bool profile_read_slot(uint8_t slot, profile_blob_t *out)
 {
-    if (slot >= PROFILE_SLOTS) {
+    if (!out || slot >= PROFILE_SLOTS) {
         return false;
     }
     nvs_handle_t h;
@@ -3253,10 +4079,16 @@ static bool profile_read_slot(uint8_t slot, profile_blob_t *out)
     }
     char key[4];
     profile_nvs_key(slot, key);
+    memset(out, 0, sizeof(*out));
     size_t len = sizeof(*out);
     const esp_err_t err = nvs_get_blob(h, key, out, &len);
     nvs_close(h);
-    return err == ESP_OK && len >= 8 && out->version == PROFILE_VERSION &&
+    // Only full-size blobs with the current schema are accepted; a shorter
+    // blob would leave the tail of the structure unset.
+    if (err != ESP_OK || len != sizeof(*out)) {
+        return false;
+    }
+    return out->version == PROFILE_VERSION &&
            out->count <= PROFILE_MAX_FIELDS;
 }
 
@@ -5181,159 +6013,44 @@ static void draw_profile_confirm(void)
     draw_toast();
 }
 
-// ---------------------------------------------------------------- monitor
+// ---------------------------------------------------------------- pages
 
-static void draw_mon_home(void)
+static void draw_mode_confirm(void)
 {
     v2_display_clear(V2_BG);
-    const bool fresh = monitor_fresh();
-    const bool rf = link_fresh();
+    const int bx = 20;
+    const int bw = 200;
 
-    draw_topbar(fresh ? "SNIFFER" : "NO LINK", V2_ORANGE, "RX ONLY", V2_ORANGE);
+    v2_display_text_fit(bx, 17, bw,
+                        s.mode_confirm_exit ? "EXITING SETUP" : "ENTERING SETUP",
+                        2, V2_WHITE);
+    const int bh = 34;
+    const int by0 = 48;
+    const int by1 = 88;
 
-    dotted_vline(112, 22, 84, 2, 4, V2_G1);
-    v2_display_text(6, 24, "LQ", 2, V2_G3);
-    const int lq = rf ? s.link.uplink_lq : 0;
-    if (rf) {
-        char num[8];
-        snprintf(num, sizeof(num), "%d", lq);
-        v2_display_text(2, 38, num, 6, V2_WHITE);
+    int ring_y = -1;
+    const int el = (int)(now_ms() - s.mode_confirm_ms);
+    if (s.mode_confirm_ms != 0 && el >= 0 && el < MODE_CONFIRM_ANIM_MS &&
+        s.mode_confirm_from != s.mode_confirm_sel) {
+        const int y_from = s.mode_confirm_from ? by1 : by0;
+        const int y_to = s.mode_confirm_sel ? by1 : by0;
+        ring_y = y_from + (y_to - y_from) * el / MODE_CONFIRM_ANIM_MS;
+    }
+    if (ring_y >= 0) {
+        // neutral buttons, then the orange preselection ring slides between
+        profile_button_bg(bx, by0, bw, bh, V2_G1);
+        profile_button_bg(bx, by1, bw, bh, V2_G1);
+        quick_fill_round(bx, ring_y, bw, bh, 7, V2_ORANGE);
+        quick_fill_round(bx + 2, ring_y + 2, bw - 4, bh - 4, 5, V2_BG);
+        profile_button_label(bx, by0, bw, bh, "CONFIRM",
+                             s.mode_confirm_sel == 0 ? V2_WHITE : V2_G3);
+        profile_button_label(bx, by1, bw, bh, "EXIT",
+                             s.mode_confirm_sel == 1 ? V2_WHITE : V2_G3);
     } else {
-        v2_display_text(2, 38, "---", 6, V2_G1);
+        profile_button(bx, by0, bw, bh, s.mode_confirm_sel == 0, "CONFIRM", 2);
+        profile_button(bx, by1, bw, bh, s.mode_confirm_sel == 1, "EXIT", 2);
     }
-    seg_bar(4, 84, 104, 4, 16, rf ? lq * 16 / 100 : 0, V2_WHITE, V2_G1);
-
-    char buf[24];
-    if (rf) {
-        snprintf(buf, sizeof(buf), "-%udBm", (unsigned)s.link.uplink_rssi1);
-    } else {
-        snprintf(buf, sizeof(buf), "NO SIGNAL");
-    }
-    v2_display_text(4, 92, buf, 2, V2_G3);
-
-    v2_display_text(118, 25, "RADIO", 2, V2_G3);
-    snprintf(buf, sizeof(buf), "%lu/s", (unsigned long)s.radio_fps);
-    draw_value_right(234, 20, buf, 182);
-    dotted_hline(118, 46, 118, 2, 4, V2_G1);
-
-    v2_display_text(118, 51, "MOD", 2, V2_G3);
-    snprintf(buf, sizeof(buf), "%lu/s", (unsigned long)s.module_fps);
-    draw_value_right(234, 48, buf, 158);
-    dotted_hline(118, 72, 118, 2, 4, V2_G1);
-
-    v2_display_text(118, 77, "SNR", 2, V2_G3);
-    if (rf) {
-        snprintf(buf, sizeof(buf), "%d", s.link.uplink_snr);
-    } else {
-        snprintf(buf, sizeof(buf), "--");
-    }
-    draw_value_right(234, 72, buf, 158);
-
-    v2_display_hline(0, 110, LCD_H_RES, V2_G1);
-    if (rf && s.hist_count > 1) {
-        draw_graph(4, 112, 226, 20, s.hist_lq, 0, 100, true, V2_ORANGE);
-    } else {
-        draw_noise(2, 112, 236, 20);
-        v2_display_text_center(114, s.radio_fps == 0 ? "NO HANDSET" : "NO SIGNAL", 2, V2_RED);
-    }
-}
-
-static void draw_mon_stats(void)
-{
-    v2_display_clear(V2_BG);
-    draw_topbar("STATS", V2_ORANGE, "", V2_G3);
-
-    char baud[10];
-    fmt_baud(s.listen_baud, baud, sizeof(baud));
-
-    char buf[64];
-    snprintf(buf, sizeof(buf), "RADIO   %lu", (unsigned long)s.mon.radio_frames);
-    v2_display_text(6, 24, buf, 1, V2_WHITE);
-    snprintf(buf, sizeof(buf), "MODULE  %lu", (unsigned long)s.mon.module_frames);
-    v2_display_text(6, 34, buf, 1, V2_WHITE);
-    snprintf(buf, sizeof(buf), "CRC %lu  OTHER %lu",
-             (unsigned long)s.mon.crc_errors, (unsigned long)s.mon.other_frames);
-    v2_display_text(6, 44, buf, 1, s.mon.crc_errors ? V2_RED : V2_G3);
-    snprintf(buf, sizeof(buf), "RATE %lu/%lu", (unsigned long)s.radio_fps,
-             (unsigned long)s.module_fps);
-    v2_display_text(6, 54, buf, 1, V2_WHITE);
-    snprintf(buf, sizeof(buf), "RX BYTES %lu", (unsigned long)s.status.rx_total_bytes);
-    v2_display_text(6, 64, buf, 1, V2_G3);
-    snprintf(buf, sizeof(buf), "LISTEN %s", baud);
-    v2_display_text(6, 74, buf, 1, V2_ORANGE);
-    snprintf(buf, sizeof(buf), "BAUD %lu", (unsigned long)crsf_driver_get_current_baudrate());
-    v2_display_text(6, 84, buf, 1, V2_G3);
-
-    char a1[12], a2[12];
-    fmt_age(s.mon.last_radio_tick, a1, sizeof(a1));
-    fmt_age(s.mon.last_module_tick, a2, sizeof(a2));
-    snprintf(buf, sizeof(buf), "LAST R %s M %s", a1, a2);
-    v2_display_text(6, 94, buf, 1, V2_G3);
-
-    v2_display_text(6, 110, "OK BAUD  UP/DN LEFT", 1, V2_G2);
-}
-
-static void draw_mon_channels(void)
-{
-    v2_display_clear(V2_BG);
-    draw_topbar("CHANNELS", V2_ORANGE, "", V2_G3);
-
-    if (!rc_fresh()) {
-        draw_noise(4, 30, 232, 80);
-        v2_display_text_center(60, "NO RC FRAMES", 2, V2_G3);
-        v2_display_text(6, 120, "UP/DN PAGE", 1, V2_G2);
-        return;
-    }
-
-    const int base_y = 110;
-    const int top_y = 40;
-    for (int i = 0; i < 16; i++) {
-        const int x = 6 + i * 14;
-        int v = s.mon.channels[i];
-        if (v < 172) v = 172;
-        if (v > 1811) v = 1811;
-        int h = (v - 172) * (base_y - top_y) / (1811 - 172);
-        v2_display_fill(x, base_y - h, 9, h, V2_ORANGE);
-        v2_display_hline(x, base_y, 9, V2_G2);
-    }
-    v2_display_text(6, 126, "UP/DN PAGE", 1, V2_G2);
-}
-
-static void draw_mon_raw(void)
-{
-    v2_display_clear(V2_BG);
-    draw_topbar("SNIFFER", V2_ORANGE, "", V2_G3);
-
-    if (!s.mon.total_frames) {
-        v2_display_text_center(56, "NO FRAMES", 2, V2_G3);
-        return;
-    }
-
-    char buf[64];
-    const char *dir = s.mon.last_dest == MODULE_ID ? "RADIO>MOD" :
-                      (s.mon.last_dest == RADIO_ID ? "MOD>RADIO" : "OTHER");
-    snprintf(buf, sizeof(buf), "TYPE %02X  LEN %u", s.mon.last_type, s.mon.last_len);
-    v2_display_text(6, 24, buf, 1, V2_WHITE);
-    v2_display_text(6, 34, dir, 1, V2_G3);
-
-    const int per_row = 6;
-    for (int row = 0; row < 6; row++) {
-        if (row * per_row >= s.mon.last_len) {
-            break;
-        }
-        char line[64];
-        int p = 0;
-        for (int i = 0; i < per_row; i++) {
-            const int idx = row * per_row + i;
-            if (idx < s.mon.last_len) {
-                p += snprintf(line + p, sizeof(line) - p, "%02X ", s.mon.last_frame[idx]);
-            } else {
-                p += snprintf(line + p, sizeof(line) - p, "   ");
-            }
-        }
-        v2_display_text(6, 48 + row * 10, line, 1, V2_G3);
-    }
-    v2_display_text(6, 120, "UP/DN PAGE", 1, V2_G2);
+    draw_toast();
 }
 
 static void draw_scene(void)
@@ -5354,11 +6071,14 @@ static void draw_scene(void)
     case SC_PROFILE: draw_profile(); break;
     case SC_PROFILE_SLOT: draw_profile_slot(); break;
     case SC_PROFILE_CONFIRM: draw_profile_confirm(); break;
-    case SC_MON_HOME: draw_mon_home(); break;
-    case SC_MON_STATS: draw_mon_stats(); break;
-    case SC_MON_CHANNELS: draw_mon_channels(); break;
-    case SC_MON_RAW: draw_mon_raw(); break;
-    case SC_MON_DEVICE: draw_device(); break;
+    case SC_MODE_CONFIRM: draw_mode_confirm(); break;
+    case SC_TLM_LINK: draw_tlm_link(); break;
+    case SC_TLM_BAT: draw_tlm_battery(); break;
+    case SC_TLM_CH: draw_tlm_channels(); break;
+    case SC_TLM_GPS: draw_tlm_gps(); break;
+    case SC_TLM_ATT: draw_tlm_attitude(); break;
+    case SC_TLM_MON: draw_tlm_monitor(); break;
+    case SC_ABOUT: draw_about(); break;
     default: break;
     }
 }
@@ -5367,45 +6087,7 @@ static void draw_scene(void)
 
 static void go_home(void)
 {
-    s.scene = s.monitor ? SC_MON_HOME : SC_DEVICE;
-    s.scene_ms = now_ms();
-}
-
-static void listen_baud_cycle(void)
-{
-#if V2_CRSF2_TELEMETRY_TEST
-    // The CRSF2 telemetry responder is fixed at 416000 baud.
-    return;
-#endif
-    static const uint32_t table[] = {115200, 400000, 416000, 921600, 1870000, 3750000, 5250000};
-    size_t idx = 0;
-    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
-        if (table[i] == s.listen_baud) {
-            idx = i;
-            break;
-        }
-    }
-    idx = (idx + 1) % (sizeof(table) / sizeof(table[0]));
-    s.listen_baud = table[idx];
-    halfduplex_uart_set_baudrate(s.listen_baud);
-    char txt[24];
-    char baud[10];
-    fmt_baud(s.listen_baud, baud, sizeof(baud));
-    snprintf(txt, sizeof(txt), "LISTEN %s", baud);
-    toast(txt);
-}
-
-static void monitor_page_step(int dir)
-{
-    static const scene_t pages[] = {SC_MON_HOME, SC_MON_STATS, SC_MON_CHANNELS,
-                                    SC_MON_DEVICE};
-    const int n = (int)(sizeof(pages) / sizeof(pages[0]));
-    int idx = 0;
-    for (int i = 0; i < n; i++) {
-        if (pages[i] == s.scene) idx = i;
-    }
-    idx = (idx + dir + n) % n;
-    s.scene = pages[idx];
+    s.scene = SC_DEVICE;
     s.scene_ms = now_ms();
 }
 
@@ -5427,15 +6109,22 @@ static void open_editor(void)
     s.edit_raw = (int32_t)f.value;
     s.edit_sel = (int32_t)f.value;
     s.edit_orig_frac = 0;
-    s.edit_orig_sel = (int)f.value;
     if (field_type(&f) == PARAM_FIELD_SELECT) {
         const int count = select_count(f.values);
-        if (count > 1) {
-            s.edit_orig_frac = (int)((uint32_t)f.value % (uint32_t)count) * 100 / (count - 1);
+        if (count > 0 && s.edit_sel >= count) {
+            s.edit_sel = 0;   // stale value from the module: start at option 0
         }
-    } else if (f.max > f.min) {
-        s.edit_orig_frac = (int)((int64_t)((int32_t)f.value - f.min) * 100 /
-                                 (f.max - f.min));
+        s.edit_orig_sel = (int)s.edit_sel;
+        if (count > 1) {
+            s.edit_orig_frac = (int)((uint32_t)s.edit_sel % (uint32_t)count) * 100 /
+                               (count - 1);
+        }
+    } else {
+        s.edit_orig_sel = (int)s.edit_sel;
+        if (f.max > f.min) {
+            s.edit_orig_frac = (int)(((int64_t)(int32_t)f.value - (int64_t)f.min) * 100 /
+                                     ((int64_t)f.max - (int64_t)f.min));
+        }
     }
     ESP_LOGI(TAG, "edit id=%u type=%u count=%d min=%ld max=%ld val=%ld",
              (unsigned)s.edit_id, (unsigned)field_type(&f),
@@ -5561,12 +6250,6 @@ static void open_string_editor(void)
     }
     s.edit_id = s.menu_ids[s.menu_sel];
     s.edit_field = f;
-    size_t len = strlen(f.string_value);
-    if (len >= sizeof(s.edit_str)) {
-        len = sizeof(s.edit_str) - 1;
-    }
-    memcpy(s.edit_str, f.string_value, len);
-    s.edit_str[len] = '\0';
     s.edit_max = f.string_max_len ? f.string_max_len : 32;
     if (s.edit_max > sizeof(s.edit_str) - 1) {
         s.edit_max = sizeof(s.edit_str) - 1;
@@ -5574,6 +6257,12 @@ static void open_string_editor(void)
     if (s.edit_max > 56) {   // 0x2D frame limit: 6 + len <= 64
         s.edit_max = 56;
     }
+    size_t len = strlen(f.string_value);
+    if (len > s.edit_max) {
+        len = s.edit_max;   // do not show more text than can be saved back
+    }
+    memcpy(s.edit_str, f.string_value, len);
+    s.edit_str[len] = '\0';
     s.edit_pos = (uint8_t)len;
     s.scene = SC_STREDIT;
     s.scene_ms = now_ms();
@@ -5605,6 +6294,10 @@ static void save_string(void)
 {
     uint8_t payload[64];
     const size_t len = strlen(s.edit_str);
+    if (len > 56 || len + 1 > sizeof(payload)) {
+        toast("STRING TOO LONG");
+        return;
+    }
     memcpy(payload, s.edit_str, len);
     payload[len] = 0;
 
@@ -5796,6 +6489,119 @@ static void ota_scene_leave(void)
     s.last_input_ms = now_ms();
 }
 
+static void enter_settings_mode(void)
+{
+    v2_bridge_set_settings_mode(true);
+    s.monitor = false;
+    s.slide_active = false;
+    s.params_loaded = false;
+    s.load_requested = false;
+    s.rebuild_pending = false;
+    s.reload_scheduled = false;
+    s.refresh_quiet = false;
+    s.menu_n = 0;
+    s.menu_sel = 0;
+    s.menu_top = 0;
+    s.menu_dir = 0;
+    s.menu_stack_n = 0;
+    s.quick_edit = false;
+    s.quick_sel = 0;
+    s.quick_rows = 0;
+    for (int i = 0; i < 8; i++) {
+        s.quick_id[i] = -1;
+        s.quick_opt[i] = 0;
+        s.quick_cnt[i] = 0;
+    }
+    s.model_edit = false;
+    s.id_model_match = -1;
+    s.prev_connected = false;
+    s.status.connected = false;
+    s.status.query_completed = false;
+    s.status.device_info_ready = false;
+    s.status.device_name[0] = '\0';
+    s.elrs.valid = false;
+    s.rx_connected = false;
+    s.next_rx_req_ms = 0;
+    s.rf_refresh_ms = 0;
+    s.scene = SC_DEVICE;
+    s.scene_ms = now_ms();
+    s.last_poll_ms = now_ms() - 100;
+    s.last_input_ms = now_ms();
+    s.toast[0] = '\0';
+    ESP_LOGI(TAG, "settings mode ON (RC forwarding closed)");
+}
+
+static void leave_settings_mode(void)
+{
+    v2_bridge_set_settings_mode(false);
+    s.monitor = true;
+    s.slide_active = false;
+    s.params_loaded = false;
+    s.load_requested = false;
+    s.rebuild_pending = false;
+    s.reload_scheduled = false;
+    s.scene = SC_DEVICE;
+    s.scene_ms = now_ms();
+    s.last_input_ms = now_ms();
+    s.toast[0] = '\0';
+    ESP_LOGI(TAG, "settings mode OFF (RC forwarding resumed)");
+}
+
+static void mode_confirm_open(bool exit_settings)
+{
+    particle_capture();
+    s.mode_confirm_exit = exit_settings;
+    s.mode_confirm_back = s.scene;
+    s.mode_confirm_sel = 0;
+    s.mode_confirm_from = 0;
+    s.mode_confirm_ms = 0;
+    s.scene = SC_MODE_CONFIRM;
+    s.scene_ms = now_ms();
+    s.last_input_ms = now_ms();
+    particle_transition_start();
+}
+
+// Leave the confirm page through the same particle dissolve/reassemble
+// transition; the outgoing confirm frame is already in the framebuffer.
+static void mode_confirm_close_to(scene_t target)
+{
+    particle_capture();
+    s.scene = target;
+    s.scene_ms = now_ms();
+    s.last_input_ms = now_ms();
+    particle_transition_start();
+}
+
+// Forwarding-mode pages form one horizontal ring: the device home page
+// followed by the six telemetry pages. LEFT/RIGHT step through it cyclically
+// with a horizontal dissolve transition (RIGHT moves forward, LEFT backward).
+#define MONITOR_PAGE_COUNT (MONITOR_TLM_PAGE_COUNT + 1)
+static const scene_t k_monitor_pages[MONITOR_PAGE_COUNT] = {
+    SC_DEVICE,
+    SC_TLM_LINK, SC_TLM_BAT, SC_TLM_CH,
+    SC_TLM_GPS, SC_TLM_ATT, SC_TLM_MON,
+};
+
+static int monitor_page_index(scene_t scene)
+{
+    for (int i = 0; i < MONITOR_PAGE_COUNT; i++) {
+        if (k_monitor_pages[i] == scene) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void monitor_page_step(int dir)
+{
+    int idx = monitor_page_index(s.scene);
+    if (idx < 0) {
+        idx = 0;
+    }
+    idx = (idx + dir + MONITOR_PAGE_COUNT) % MONITOR_PAGE_COUNT;
+    scene_slide(k_monitor_pages[idx], 1, dir);
+}
+
 static void handle_key(const v2_key_event_t *ev)
 {
     const bool press = ev->evt == V2_KEY_EVT_PRESS;
@@ -5803,6 +6609,10 @@ static void handle_key(const v2_key_event_t *ev)
     const bool longp = ev->evt == V2_KEY_EVT_LONG;
 
     s.last_input_ms = now_ms();
+
+    if (s.particle_active) {
+        return;
+    }
 
     if (s.scene == SC_OTA_WIFI) {
         // An upload owns the page: keys do nothing until it finishes. When
@@ -5813,6 +6623,45 @@ static void handle_key(const v2_key_event_t *ev)
         if (ev->key == V2_KEY_CENTER && press) {
             ota_scene_leave();
         }
+        return;
+    }
+
+    if (s.scene == SC_MODE_CONFIRM) {
+        if ((ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) && press) {
+            const uint8_t next = (ev->key == V2_KEY_UP) ? 0 : 1;
+            if (next != s.mode_confirm_sel) {
+                s.mode_confirm_from = s.mode_confirm_sel;
+                s.mode_confirm_sel = next;
+                s.mode_confirm_ms = now_ms();
+            }
+            return;
+        }
+        if (ev->key == V2_KEY_CENTER && press) {
+            if (s.mode_confirm_sel == 0) {
+                particle_capture();
+                if (s.mode_confirm_exit) {
+                    leave_settings_mode();
+                } else {
+                    enter_settings_mode();
+                }
+                s.scene_ms = now_ms();
+                s.last_input_ms = now_ms();
+                particle_transition_start();
+            } else {
+                mode_confirm_close_to(s.mode_confirm_back);
+            }
+            return;
+        }
+        if (ev->key == V2_KEY_LEFT && press) {
+            mode_confirm_close_to(s.mode_confirm_back);
+            return;
+        }
+        return;
+    }
+
+    // Long-press CENTER toggles settings mode from anywhere outside OTA.
+    if (longp && ev->key == V2_KEY_CENTER) {
+        mode_confirm_open(!s.monitor);
         return;
     }
 
@@ -6183,17 +7032,25 @@ static void handle_key(const v2_key_event_t *ev)
         return;
     }
 
-    if (s.monitor) {
-        if (s.scene == SC_MON_STATS && ev->key == V2_KEY_CENTER && press) {
-            listen_baud_cycle();
-            return;
-        }
-        if (ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) {
-            if (press || repeat) {
-                monitor_page_step(ev->key == V2_KEY_DOWN ? 1 : -1);
+    if (s.scene == SC_ABOUT) {
+        if ((ev->key == V2_KEY_DOWN || ev->key == V2_KEY_LEFT) && press) {
+            scene_t back = s.about_back;
+            if (back == SC_ABOUT) {
+                back = SC_DEVICE;
             }
-        } else if (ev->key == V2_KEY_LEFT && press) {
-            go_home();
+            scene_slide(back, 0, 1);
+        }
+        return;
+    }
+
+    if (s.monitor) {
+        if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
+            monitor_page_step(ev->key == V2_KEY_RIGHT ? 1 : -1);
+        } else if (ev->key == V2_KEY_UP && press) {
+            s.about_back = s.scene;
+            scene_slide(SC_ABOUT, 0, -1);
+        } else if (ev->key == V2_KEY_CENTER && press && s.scene == SC_TLM_CH) {
+            s.ch_numeric = !s.ch_numeric;
         }
         return;
     }
@@ -6236,52 +7093,12 @@ static void handle_key(const v2_key_event_t *ev)
 
 // ---------------------------------------------------------------- polling
 
-static void poll_mode(uint32_t now)
-{
-    static bool sample = false;
-    static uint8_t stable = 0;
-
-    const bool raw = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
-    if (raw != sample) {
-        sample = raw;
-        stable = 1;
-    } else if (stable < 3) {
-        stable++;
-    }
-    if (stable < 3 || raw == s.monitor) {
-        return;
-    }
-
-    s.monitor = raw;
-    if (raw) {
-        crsf_driver_set_listen_only(true);
-        halfduplex_uart_set_baudrate(s.listen_baud);
-#if V2_CRSF2_TELEMETRY_TEST
-        v2_crsf2_test_set_enabled(true);
-#endif
-    } else {
-#if V2_CRSF2_TELEMETRY_TEST
-        // Stop the responder before the driver swaps back to master mode,
-        // so it cannot collide with a CRSF master frame.
-        v2_crsf2_test_set_enabled(false);
-#endif
-        halfduplex_uart_set_baudrate(crsf_driver_get_current_baudrate());
-        crsf_driver_set_listen_only(false);
-        s.load_requested = false;
-        s.params_loaded = false;
-    }
-    s.hist_head = 0;
-    s.hist_count = 0;
-    s.scene = raw ? SC_MON_HOME : SC_DEVICE;
-    s.scene_ms = now;
-    ESP_LOGI(TAG, "mode: %s", raw ? "SILENT MONITOR" : "MASTER");
-}
-
 static void poll_crsf(uint32_t now)
 {
     crsf_driver_get_status_snapshot(&s.status);
     crsf_driver_get_link_stats_snapshot(&s.link);
     crsf_driver_get_monitor_snapshot(&s.mon);
+    crsf_driver_get_telemetry_snapshot(&s.tlm);
 
     // The OTA idle window starts when the module goes away, not when the
     // last key was pressed long before that.
@@ -6453,7 +7270,7 @@ static void poll_crsf(uint32_t now)
 static void v2_ui_task(void *arg)
 {
     uint32_t now = now_ms();
-    s.scene = s.monitor ? SC_MON_HOME : SC_DEVICE;
+    s.scene = SC_DEVICE;
     s.scene_ms = now;
     s.last_draw_ms = now;
     s.last_poll_ms = now;
@@ -6463,11 +7280,12 @@ static void v2_ui_task(void *arg)
 
     while (1) {
         now = now_ms();
-        poll_mode(now);
 
         v2_key_event_t ev;
+        bool key_seen = false;
         while (v2_key_poll(&ev)) {
             handle_key(&ev);
+            key_seen = true;
         }
 
         if (s.scene == SC_BIND && (int32_t)(now - s.scene_ms) >= 15000) {
@@ -6500,7 +7318,9 @@ static void v2_ui_task(void *arg)
                 ota_scene_leave();
                 toast("MODULE CONNECTED");
             }
-        } else if (!s.monitor && !s.status.connected && !s.slide_active &&
+        } else if (s.monitor && s.scene != SC_MODE_CONFIRM &&
+                   !s.status.connected &&
+                   !s.slide_active && !s.particle_active &&
                    (uint32_t)(now - s.last_input_ms) >= V2_OTA_IDLE_MS) {
             ota_scene_enter(now);
         }
@@ -6521,7 +7341,10 @@ static void v2_ui_task(void *arg)
             (s.scene == SC_PROFILE && s.profile_sel_ms != 0 &&
              (int32_t)(now - s.profile_sel_ms) < V2_UI_VAL_MS) ||
             (s.scene == SC_PROFILE_SLOT && s.profile_btn_ms != 0 &&
-             (int32_t)(now - s.profile_btn_ms) < PROFILE_BTN_ANIM_MS);
+             (int32_t)(now - s.profile_btn_ms) < PROFILE_BTN_ANIM_MS) ||
+            (s.scene == SC_MODE_CONFIRM && s.mode_confirm_ms != 0 &&
+             (int32_t)(now - s.mode_confirm_ms) < MODE_CONFIRM_ANIM_MS &&
+             s.mode_confirm_from != s.mode_confirm_sel);
         // editing a value animates the hatch stripes, and the device page
         // sweeps the antenna arcs: keep redrawing at the loop's full rate
         // and push only the animated band afterwards
@@ -6533,8 +7356,10 @@ static void v2_ui_task(void *arg)
             s.toast[0] != '\0' && !time_due(now, s.toast_until);
         const bool hatch_flow = hatch_edit && s.hatch_w > 0 && !toast_up &&
                                 !s.slide_active && !val_anim && !row_anim;
-        const bool ant_flow =
-            s.scene == SC_DEVICE && s.status.connected && !s.slide_active;
+        // Forwarding mode has no antenna icon on the device page; redraw
+        // the page normally so the RSSI / LQ values refresh.
+        const bool ant_flow = s.scene == SC_DEVICE && s.status.connected &&
+                              !s.monitor && !s.slide_active;
         // the gamepad stick dot glides between random targets
         const bool pad_flow =
             s.scene == SC_BLE && !s.slide_active && !toast_up &&
@@ -6543,18 +7368,27 @@ static void v2_ui_task(void *arg)
         // one-shot row / value animations keep their 12 ms pacing
         const bool ota_busy = s.scene == SC_OTA_WIFI && ota_wifi_busy();
         const uint32_t frame_ms =
-            (val_anim || row_anim || prof_anim)
-                ? V2_UI_ANIM_FRAME_MS
-                : ((s.slide_active || hatch_flow || ant_flow || pad_flow)
-                       ? V2_UI_FLOW_FRAME_MS
-                       : (ota_busy ? V2_OTA_PROGRESS_MS : V2_UI_FRAME_MS));
+            s.particle_active
+                ? V2_UI_FLOW_FRAME_MS
+                : ((val_anim || row_anim || prof_anim)
+                       ? V2_UI_ANIM_FRAME_MS
+                       : ((s.slide_active || hatch_flow || ant_flow || pad_flow)
+                              ? V2_UI_FLOW_FRAME_MS
+                              : (ota_busy ? V2_OTA_PROGRESS_MS
+                                          : (s.monitor ? V2_UI_MONITOR_FRAME_MS
+                                                       : V2_UI_FRAME_MS))));
         // a flow-only frame skips draw_scene, so re-sync the whole panel
         // every V2_UI_FLOW_SYNC_MS to pick up anything else that changed
         const bool flow_sync =
             (int32_t)(now - s.last_full_ms) >= V2_UI_FLOW_SYNC_MS;
-        if ((int32_t)(now - s.last_draw_ms) >= (int32_t)frame_ms) {
+        if (key_seen ||
+            (int32_t)(now - s.last_draw_ms) >= (int32_t)frame_ms) {
             s.last_draw_ms = now;
-            if (hatch_flow && s.hatch_flush_on && !flow_sync) {
+            if (s.particle_active) {
+                // full-screen particle dissolve / reassembly; sample a fresh
+                // tick because the triggering key ran after `now` was taken
+                (void)particle_frame(now_ms());
+            } else if (hatch_flow && s.hatch_flush_on && !flow_sync) {
                 // flow-only frame: repaint the hatch rect and flush just that
                 // band (a full-frame flush would take ~13 ms over SPI)
                 quick_draw_hatch(s.hatch_x, s.hatch_y, s.hatch_w, 7,
@@ -6661,37 +7495,19 @@ static void v2_ui_task(void *arg)
 
 void v2_ui_start(void)
 {
-    gpio_config_t mode_cfg = {
-        .pin_bit_mask = 1ULL << V2_MODE_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_ERROR_CHECK(gpio_config(&mode_cfg));
-
     memset(&s, 0, sizeof(s));
     s.id_rate = s.id_power = s.id_tlm = s.id_temp = s.id_dynamic = -1;
     s.id_model_match = -1;
     s.lock_cmd_id = -1;
     profiles_refresh_meta();
-    s.listen_baud = V2_LISTEN_BAUDRATE;
-    s.monitor = gpio_get_level(V2_MODE_GPIO) == V2_MODE_BYPASS_LEVEL;
-    ESP_LOGI(TAG, "mode gpio IO%d level=%d -> %s", V2_MODE_GPIO,
-             gpio_get_level(V2_MODE_GPIO), s.monitor ? "SILENT MONITOR" : "MASTER");
-
-    if (s.monitor) {
-        crsf_driver_set_listen_only(true);
-        halfduplex_uart_set_baudrate(s.listen_baud);
-    }
-#if V2_CRSF2_TELEMETRY_TEST
-    v2_crsf2_test_set_enabled(s.monitor);
-#endif
+    // Boot into the passive bridge/monitor UI; long-press CENTER opens the
+    // confirm page to enter settings mode.
+    s.monitor = true;
 
     if (v2_display_init() != ESP_OK) {
         ESP_LOGW(TAG, "display init failed; UI will run without a panel");
     }
 
-    ESP_LOGI(TAG, "boot mode: %s", s.monitor ? "SILENT MONITOR" : "MASTER");
+    ESP_LOGI(TAG, "boot mode: BRIDGE MONITOR");
     xTaskCreate(v2_ui_task, "v2_ui", 8192, NULL, 2, NULL);
 }

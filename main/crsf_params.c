@@ -3,11 +3,15 @@
 #include <string.h>
 #include <stdio.h>
 
+#include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 
 static const char *TAG = "crsf_params";
 
-#define MAX_DEVICES 2
+// Only the ELRS TX module (0xEE) is ever loaded by this firmware, and the UI
+// reads MODULE_ID only. One cache slot saves ~38 KB of DRAM so the idle WiFi
+// OTA hotspot still has enough heap to start.
+#define MAX_DEVICES 1
 #define PARAM_CHUNK_BUFFER_MAX 512
 
 // CRC calculation (same as crsf_driver)
@@ -43,6 +47,10 @@ static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 // Bumped whenever a field is parsed, so the UI can refresh its list.
 static volatile uint32_t g_params_revision = 0;
 
+// The bridge task fills/updates fields while the UI task copies snapshots of
+// them, so field mutations and snapshot copies share one short spinlock.
+static portMUX_TYPE s_params_lock = portMUX_INITIALIZER_UNLOCKED;
+
 uint32_t crsf_params_get_revision(void)
 {
 	return g_params_revision;
@@ -65,7 +73,9 @@ void crsf_params_apply_field(uint8_t device_id, uint8_t field_id,
 		return;
 	}
 	crsf_params_parse_field_payload(device, field_id, payload, len, 0);
+	portENTER_CRITICAL(&s_params_lock);
 	g_params_revision++;
+	portEXIT_CRITICAL(&s_params_lock);
 }
 
 void crsf_params_set_loaded_callback(crsf_params_loaded_cb_t cb)
@@ -120,6 +130,10 @@ void crsf_params_init(void)
 
 void crsf_params_reset_device(uint8_t device_id)
 {
+	// The memset covers the whole 64-field cache (~26 KB): keep it outside
+	// the spinlock so interrupts are not masked for hundreds of microseconds.
+	// A snapshot racing with this clear only sees zeroed fields (all arrays,
+	// no pointers), which is harmless.
 	for (size_t i = 0; i < g_param_device_count; i++) {
 		if (g_param_devices[i].device_id == device_id) {
 			memset(&g_param_devices[i], 0, sizeof(g_param_devices[i]));
@@ -130,6 +144,8 @@ void crsf_params_reset_device(uint8_t device_id)
 
 	// Add new device if not found
 	if (g_param_device_count < MAX_DEVICES) {
+		memset(&g_param_devices[g_param_device_count], 0,
+		       sizeof(g_param_devices[g_param_device_count]));
 		g_param_devices[g_param_device_count].device_id = device_id;
 		g_param_device_count++;
 	}
@@ -292,23 +308,45 @@ static size_t crsf_params_parse_large_numeric_field(crsf_param_field_t *field,
 			break;
 		}
 
-		if (is_signed) {
-			int64_t value = (width == 4) ? (int64_t)crsf_read_i32_be(payload, offset, payload_len)
-									  : crsf_read_i64_be(payload, offset, payload_len);
-			switch (index) {
-				case 0: field->value_i64 = value; break;
-				case 1: field->min_i64 = value; break;
-				case 2: field->max_i64 = value; break;
-				case 3: field->default_i64 = value; break;
+		// The numeric representations share a union: 32-bit fields must be
+		// written through the int32/uint32 members, 64-bit fields through the
+		// int64/uint64 members. Writing a 64-bit member for a 32-bit field
+		// would land on the wrong offsets inside the union.
+		if (width == 4) {
+			if (is_signed) {
+				const int32_t value = crsf_read_i32_be(payload, offset, payload_len);
+				switch (index) {
+					case 0: field->value = (uint32_t)value; break;
+					case 1: field->min = value; break;
+					case 2: field->max = value; break;
+					case 3: field->default_val = value; break;
+				}
+			} else {
+				const uint32_t value = crsf_read_u32_be(payload, offset, payload_len);
+				switch (index) {
+					case 0: field->value = value; break;
+					case 1: field->min = (int32_t)value; break;
+					case 2: field->max = (int32_t)value; break;
+					case 3: field->default_val = (int32_t)value; break;
+				}
 			}
 		} else {
-			uint64_t value = (width == 4) ? (uint64_t)crsf_read_u32_be(payload, offset, payload_len)
-									   : crsf_read_u64_be(payload, offset, payload_len);
-			switch (index) {
-				case 0: field->value_u64 = value; break;
-				case 1: field->min_u64 = value; break;
-				case 2: field->max_u64 = value; break;
-				case 3: field->default_u64 = value; break;
+			if (is_signed) {
+				const int64_t value = crsf_read_i64_be(payload, offset, payload_len);
+				switch (index) {
+					case 0: field->value_i64 = value; break;
+					case 1: field->min_i64 = value; break;
+					case 2: field->max_i64 = value; break;
+					case 3: field->default_i64 = value; break;
+				}
+			} else {
+				const uint64_t value = crsf_read_u64_be(payload, offset, payload_len);
+				switch (index) {
+					case 0: field->value_u64 = value; break;
+					case 1: field->min_u64 = value; break;
+					case 2: field->max_u64 = value; break;
+					case 3: field->default_u64 = value; break;
+				}
 			}
 		}
 
@@ -466,7 +504,10 @@ static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 		return;
 	}
 
-	crsf_param_field_t *field = &device->params[field_id];
+	// Parse into a local copy and publish it in one locked struct assignment,
+	// so the UI never snapshots a half-cleared / half-filled field.
+	crsf_param_field_t tmp_field;
+	crsf_param_field_t *field = &tmp_field;
 	memset(field, 0, sizeof(*field));
 	field->id = field_id;
 
@@ -561,9 +602,12 @@ static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 			break;
 	}
 
+	portENTER_CRITICAL(&s_params_lock);
+	device->params[field_id] = tmp_field;
 	if (field_id >= device->param_count) {
 		device->param_count = (uint8_t)(field_id + 1);
 	}
+	portEXIT_CRITICAL(&s_params_lock);
 }
 
 // Parse string field at offset, returns new offset (0-terminated string)
@@ -766,13 +810,17 @@ void crsf_params_handle_response(const uint8_t *frame, size_t frame_len)
 	// Mark device as loaded when responses complete. Field ids are inclusive:
 	// ELRS uses 0 (root folder) .. fields_count, see elrs.lua/crossfire spec.
 	if (chunks_remain == 0) {
+		bool loaded_now = false;
+		portENTER_CRITICAL(&s_params_lock);
 		if (field_id >= g_param_request.field_count && g_param_request.device_id == device_id) {
 			device->loaded = true;
 			g_param_request.in_progress = false;
-			// 通知 crsf_driver → 推送事件给 ui_task（不在此处打印）
-			if (g_loaded_cb) {
-				g_loaded_cb(device_id);
-			}
+			loaded_now = true;
+		}
+		portEXIT_CRITICAL(&s_params_lock);
+		// 通知 crsf_driver → 推送事件给 ui_task（不在此处打印）
+		if (loaded_now && g_loaded_cb) {
+			g_loaded_cb(device_id);
 		}
 	}
 }
@@ -865,20 +913,34 @@ bool crsf_params_get_field_snapshot(uint8_t device_id, uint8_t field_id,
 	if (!field) {
 		return false;
 	}
+	portENTER_CRITICAL(&s_params_lock);
 	memcpy(out, field, sizeof(*out));
+	portEXIT_CRITICAL(&s_params_lock);
 	return true;
 }
 
 uint8_t crsf_params_get_count(uint8_t device_id)
 {
 	const crsf_param_device_t *device = crsf_params_get_device(device_id);
-	return device ? device->param_count : 0;
+	if (!device) {
+		return 0;
+	}
+	portENTER_CRITICAL(&s_params_lock);
+	const uint8_t count = device->param_count;
+	portEXIT_CRITICAL(&s_params_lock);
+	return count;
 }
 
 bool crsf_params_is_loaded(uint8_t device_id)
 {
 	const crsf_param_device_t *device = crsf_params_get_device(device_id);
-	return device != NULL && device->loaded;
+	if (!device) {
+		return false;
+	}
+	portENTER_CRITICAL(&s_params_lock);
+	const bool loaded = device->loaded;
+	portEXIT_CRITICAL(&s_params_lock);
+	return loaded;
 }
 
 static uint32_t crsf_params_be32(const uint8_t *p)
@@ -895,6 +957,7 @@ void crsf_params_apply_write(uint8_t device_id, uint8_t field_id,
 		return;
 	}
 
+	portENTER_CRITICAL(&s_params_lock);
 	crsf_param_field_t *field = &device->params[field_id];
 	const uint8_t type = field->type & 0x7F;
 
@@ -916,6 +979,16 @@ void crsf_params_apply_write(uint8_t device_id, uint8_t field_id,
 	case PARAM_FIELD_INT32:
 		if (len >= 4) {
 			field->value = crsf_params_be32(value);
+		}
+		break;
+	case PARAM_FIELD_UINT64:
+	case PARAM_FIELD_INT64:
+		if (len >= 8) {
+			uint64_t raw = 0;
+			for (size_t i = 0; i < 8; i++) {
+				raw = (raw << 8) | value[i];
+			}
+			field->value_u64 = raw;
 		}
 		break;
 	case PARAM_FIELD_FLOAT:
@@ -946,4 +1019,5 @@ void crsf_params_apply_write(uint8_t device_id, uint8_t field_id,
 	default:
 		break;
 	}
+	portEXIT_CRITICAL(&s_params_lock);
 }

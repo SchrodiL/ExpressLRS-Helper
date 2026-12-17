@@ -142,6 +142,36 @@ void v2_display_pixel(int x, int y, v2_color_t color)
 	put_pixel(x, y, color);
 }
 
+v2_color_t v2_display_block_color(int x, int y, int w, int h)
+{
+	int x0 = x < 0 ? 0 : x;
+	int y0 = y < 0 ? 0 : y;
+	int x1 = x + w;
+	int y1 = y + h;
+	if (x1 > LCD_H_RES) {
+		x1 = LCD_H_RES;
+	}
+	if (y1 > LCD_V_RES) {
+		y1 = LCD_V_RES;
+	}
+	v2_color_t best = V2_BG;
+	int best_b = 0;
+	for (int yy = y0; yy < y1; yy++) {
+		const uint16_t *row = &s_fb[yy * LCD_H_RES];
+		for (int xx = x0; xx < x1; xx++) {
+			const v2_color_t c = row[xx];
+			const int b = (int)((c >> 11) & 0x1F) +
+			              2 * (int)((c >> 5) & 0x3F) +
+			              (int)(c & 0x1F);
+			if (b > best_b) {
+				best_b = b;
+				best = c;
+			}
+		}
+	}
+	return best;
+}
+
 void v2_display_fill(int x, int y, int w, int h, v2_color_t color)
 {
 	if (w <= 0 || h <= 0) {
@@ -326,6 +356,38 @@ void v2_display_text_right(int x_right, int y, const char *text, int scale, v2_c
 {
 	const int w = v2_display_text_width(text, scale);
 	v2_display_text(x_right - w, y, text, scale, color);
+}
+
+void v2_display_text_fit(int x, int y, int w, const char *text, int scale,
+                         v2_color_t color)
+{
+	if (!text || scale <= 0) {
+		return;
+	}
+	const int n = (int)strlen(text);
+	if (n <= 0) {
+		return;
+	}
+	const int pw = text_pixel_w(scale);
+	const int ph = scale == 1 ? 1 : scale;
+	const int gw = CHAR_W * pw;
+	if (n == 1 || w <= gw) {
+		v2_display_text(x, y, text, scale, color);
+		return;
+	}
+	for (int i = 0; i < n; i++) {
+		const int gx = x + (i * (w - gw)) / (n - 1);
+		const uint8_t *g = glyph_for_char(text[i]);
+		for (int col = 0; col < CHAR_W; col++) {
+			const uint8_t bits = g[col];
+			for (int row = 0; row < CHAR_H; row++) {
+				if ((bits & (1U << row)) == 0) {
+					continue;
+				}
+				v2_display_fill(gx + col * pw, y + row * ph, pw, ph, color);
+			}
+		}
+	}
 }
 
 void v2_display_text_clip(int x, int y, int max_x, const char *text, int scale,
