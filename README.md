@@ -4,7 +4,7 @@
 
 ## English
 
-ELRS Helper is ESP32-C3 firmware for an inline bridge board between a CRSF2 radio (e.g. FlySky PL18 Ultra) and an ExpressLRS TX module. It forwards channel and telemetry frames transparently while providing a 240×135 color UI for link monitoring, module configuration, and wireless firmware updates.
+ELRS Helper is ESP32-C3 firmware for an inline bridge board between a CRSF2 radio (supported: FlySky PL18U and ST16) and an ExpressLRS TX module. It forwards channel and telemetry frames transparently while providing a 240×135 color UI for link monitoring, module configuration, and wireless firmware updates.
 
 ### Features
 
@@ -16,7 +16,7 @@ ELRS Helper is ESP32-C3 firmware for an inline bridge board between a CRSF2 radi
 
 ### Hardware
 
-- ESP32-C3 (4 MB flash), ST7789V 240×135 SPI LCD, 5-way ADC key (no encoder).
+- ESP32-C3 (4 MB flash), ST7789V 240×135 SPI LCD, 5-way ADC key.
 - Wiring, pinout and power notes: [HARDWARE.md](HARDWARE.md).
 - Do not supply USB 5 V and radio-bay power at the same time.
 
@@ -36,6 +36,7 @@ For OTA, upload the built `build/elrshelper.bin` from the `http://10.0.0.1` web 
 ### Usage
 
 - Power the board from the radio module bay; it boots into forwarding/monitor mode.
+- On the radio (PL18U or ST16), enable **External RF** and select **CRSF2** mode.
 - **Monitor**: LEFT/RIGHT cycle the home page and six telemetry pages; UP opens ABOUT, DOWN returns; on CHANNELS, short-press CENTER toggles bar/numeric view.
 - **Enter/exit settings**: long-press CENTER from any monitor page, then confirm `ENTERING SETUP` with UP/DOWN + CENTER (LEFT cancels). Forwarding pauses while the helper acts as CRSF host on the module side. Long-press CENTER again and confirm `EXITING SETUP` to resume forwarding.
 - **Logs** (USB-Serial-JTAG): silent by default; send `read` + Enter to enable, `stop` + Enter or unplug USB to disable.
@@ -56,7 +57,7 @@ For OTA, upload the built `build/elrshelper.bin` from the `http://10.0.0.1` web 
 
 ## 中文
 
-ELRS Helper 是运行在 ESP32-C3 转发板上的固件，串接在 CRSF2 遥控器（如 FlySky PL18 Ultra）与 ExpressLRS 高频头之间。它透明转发通道与回传帧，并通过 240×135 彩屏提供链路监视、模块设置和无线固件更新。
+ELRS Helper 是运行在 ESP32-C3 转发板上的固件，串接在 CRSF2 遥控器（支持 FlySky PL18U 和 ST16）与 ExpressLRS 高频头之间。它透明转发通道与回传帧，并通过 240×135 彩屏提供链路监视、模块设置和无线固件更新。
 
 ### 功能
 
@@ -68,7 +69,7 @@ ELRS Helper 是运行在 ESP32-C3 转发板上的固件，串接在 CRSF2 遥控
 
 ### 硬件
 
-- ESP32-C3（4 MB Flash）、ST7789V 240×135 SPI 屏、五向 ADC 按键（无拨轮）。
+- ESP32-C3（4 MB Flash）、ST7789V 240×135 SPI 屏、五向 ADC 按键。
 - 接线、引脚与供电注意事项见 [HARDWARE.md](HARDWARE.md)。
 - 不要同时接通 USB 5 V 和遥控器仓供电。
 
@@ -88,6 +89,7 @@ OTA 更新：在 `http://10.0.0.1` 页面上传编译生成的 `build/elrshelper
 ### 使用说明
 
 - 由遥控器模块仓供电，开机直接进入转发/监视模式。
+- 在遥控器（PL18U 或 ST16）上开启**外置射频**并选择 **CRSF2** 模式。
 - **监视模式**：LEFT/RIGHT 循环切换首页与六个回传页；UP 进入 ABOUT，DOWN 返回；在 CHANNELS 页短按中键切换条形/数值视图。
 - **进入/退出设置**：在任意监视页长按中键，UP/DOWN 选择并用中键确认 `ENTERING SETUP`（LEFT 取消）。进入后暂停遥控转发，helper 在模块侧作为 CRSF 主机工作；再次长按中键并确认 `EXITING SETUP` 恢复转发。
 - **日志**（USB-Serial-JTAG）：默认不输出；在串口发送 `read` 加回车打开，发送 `stop` 加回车或拔掉 USB 关闭。
