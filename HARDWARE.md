@@ -1,13 +1,20 @@
 # 硬件与固件说明（ESP32-C3 ELRS helper）
 
-工程只保留新板固件，板级代码在 `main/v2/`，CRSF 协议和半双工驱动在 `main/` 下共用：
+工程只有转发板固件，板级代码在 `main/v2/`，CRSF 协议和半双工驱动在 `main/` 下共用：
 
 | 代码 | 屏幕 | 按键 |
 |---|---|---|
-| `main/v2/` | ST7789V SPI 240×135 | 五向键 + SW3 旁路开关 |
+| `main/v2/` | ST7789V SPI 240×135 | 五向键（无拨轮） |
 
-构建 `idf.py build`，烧录 `idf.py -p COMx flash`；`build/` 就是新板固件，VSCode 的
-ESP-IDF 插件默认也用它。
+板子是**转发板（bridge board）**：遥控器 SPORTI 与高频头 SPORTO 同时接入
+ESP32-C3，固件默认双向转发和被动监视；长按中键进入设置模式后，由 helper 在模块侧
+作为 CRSF 主机读取/写入参数。
+
+构建 `idf.py build`，烧录 `idf.py -p COMx flash`；`build/` 就是转发板固件，VSCode 的
+ESP-IDF 插件默认也用它。`sdkconfig.defaults` 已写入转发板控制台设置
+（`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`、`CONFIG_ESP_CONSOLE_SECONDARY_NONE=y`），
+删除 `sdkconfig` 或全新 checkout 后直接构建仍是转发板配置；根目录的 `elrshelper-ota.bin`
+也已用 `build/elrshelper.bin` 覆盖。
 
 ## CRSF 单线
 
@@ -31,39 +38,36 @@ ESP-IDF 插件默认也用它。
 RX 同理：`gpio_set_direction(INPUT)` 释放输出后，再
 `gpio_matrix_in(pin, U1RXD_IN_IDX, inverted)`。
 
-## 新板 V2
+## 转发板（V2）
 
 | 功能 | 引脚 / 说明 |
 |---|---|
-| CRSF | GPIO0（SPORTO） |
+| 遥控器侧 SPORTI | GPIO7（RMT RX/TX，416000 baud 8N0.5 不反相，半双工） |
+| 高频头侧 SPORTO | GPIO0（UART1 半双工，3.75 Mbaud 8N1 反相） |
 | 屏 SCLK | GPIO6（板上 SCL） |
 | 屏 MOSI | GPIO5（板上 SDA） |
 | 屏 CS / DC / RES / BLK | GPIO10 / GPIO4 / GPIO1 / GPIO3 |
 | 五向键 | GPIO2（ADC1_CH2，R3 10k 上拉） |
-| 旁路检测 | GPIO7（SW3 第一刀，低=旁路） |
-| USB D− / D+ | GPIO18 / GPIO19（H1 第 7/8 孔，无 VBUS） |
+| 控制台 / 日志 | USB-Serial-JTAG 主控制台（GPIO18/19），`/dev/usbserjtag` |
 | 供电 | VCC = 5.7 V（实测）→ XC6206 → 3.3 V |
+
+> GPIO20/21 原来是 UART0 控制台引脚；转发板把控制台切到 USB-Serial-JTAG
+> （`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`、`CONFIG_ESP_CONSOLE_SECONDARY_NONE=y`），
+> 这两个脚在本板空闲未用。IO9 是启动 strapping 脚，不得接任何信号；IO8 保持高电平。
 
 构建：
 
 ```bash
 idf.py build                 # 默认就是 V2
-idf.py -p COM13 flash monitor
+idf.py -p COMx flash
 ```
 
 ### 首次烧录（空白 ESPC3-12-N4）
 
-板上没有 USB 座、没有 VBUS、没有 BOOT/EN 按键，唯一的下载口是 H1 排针的
-**第 7/8 个孔**（网络 DN/DP → GPIO18/19；PCB 上这两个孔的编号重复显示成 5/6）。
-
-1. 接线（USB-A 剪线或 USB 测试钩），H1 是 8 个连续的 2.54 mm 孔，
-   从 **SPORTO 那一端**数：1=SPORTO，2=GND，3=VCC，4/5/6=空，7=DN，8=DP。
-   - 第 7 孔（DN）→ USB **D−**（白线）
-   - 第 8 孔（DP）→ USB **D+**（绿线）
-   - 第 2 孔（GND）→ USB **GND**（黑线）
-   - 板子供电：第 3 孔 VCC 接 **5.7 V** 稳压电源（或插进遥控器仓）；
-     **不要把 USB 的 5 V 红线上板**，也不要同时接仓电源和 USB 5 V。
-   - D± 接反不会枚举，先万用表确认网络 DN/DP。
+下载口是 USB-Serial-JTAG（GPIO18/19）。板子如无 USB 座/VBUS，按板子丝印的
+DN/DP/GND 接线（USB D− 白线、D+ 绿线、GND 黑线）；板子由遥控器仓或外部 5.7 V
+供电，**不要把 USB 的 5 V 红线上板**，也不要同时接仓电源和 USB 5 V。
+D± 接反不会枚举，先万用表确认网络 DN/DP。
 2. 空白芯片需要强制进下载模式：用细线/探针把 **U1 第 18 脚（IO9）焊盘**短到 GND，
    保持短接上电。PC 出现 “USB JTAG/serial debug unit (COMx)” 或串口打印
    `waiting for download` 后可以松开。
@@ -74,14 +78,15 @@ idf.py -p COM13 flash monitor
 idf.py -p COMx flash
 ```
 
-或直接 esptool：
+或直接 esptool（偏移与 `partitions.csv` / `build/flash_args` 一致）：
 
 ```bash
 python -m esptool --chip esp32c3 -p COMx -b 460800 \
   write_flash --flash_mode dio --flash_size 4MB --flash_freq 80m \
   0x0 build\bootloader\bootloader.bin \
   0x8000 build\partition_table\partition-table.bin \
-  0x10000 build\elrshelper.bin
+  0xf000 build\ota_data_initial.bin \
+  0x20000 build\elrshelper.bin
 ```
 
 烧录用 esptool / `idf.py flash` 就够，**不需要 OpenOCD**。VSCode 里请用
@@ -89,13 +94,13 @@ ESP-IDF 的 “Build, Flash and Monitor”（UART），不要点 OpenOCD/JTAG �
 本板只有飞线到 H1 的 D±，USB-JTAG 对线材和驱动很敏感；OpenOCD 报
 `libusb_bulk_write error: LIBUSB_ERROR_IO` 是 JTAG 通道失败，不影响 esptool 烧录。
 
-4. 刷完拔掉 IO9 的短接线，重新上电。固件默认带 USB-Serial-JTAG 二级控制台
-   （`CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y`），同一个 COM 口可以看日志，
-   之后再次烧录也不需要再短 IO9（除非固件没跑起来）。
+4. 刷完拔掉 IO9 的短接线，重新上电。固件使用 USB-Serial-JTAG 主控制台
+   （`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`），但开机默认**不输出任何日志**
+   （bootloader 日志关闭，应用默认日志级别 NONE）。在同一个 COM 口发送 `read` 加回车后
+   才打开日志，发送 `stop` 加回车或拔掉 USB 会关闭。之后再次烧录也不需要再短 IO9
+   （除非固件没跑起来）。
 
-没有 H1 时也可以飞线：UART0 = GPIO20(RX0, U1 第 21 脚) / GPIO21(TX0, 第 22 脚)，
-配 3.3 V USB-UART，IO9 拉低上电即可。下一版 PCB 建议把 IO9 引出成 BOOT 测试点，
-并给 EN 加 RC + 复位键。
+转发板不再使用 UART0（GPIO20/21 空闲），只能通过 USB-Serial-JTAG 烧录/看日志。
 
 ### 显示屏
 
@@ -126,37 +131,53 @@ FPC1：8P / 0.5 mm / 4 线 SPI，ST7789V 240×135。
 
 ### 五向键
 
-| 脚 | 电阻 | 实测 ADC | 方向 |
+五向键电阻网络（10k 上拉到 3.3 V，按键对地）：
+
+| 脚 | 电阻 | 实测 ADC（2026-12-17） | 方向 |
 |---|---|---|---|
-| F1 | 1k | ≈750 | CENTER |
-| F2 | 2.2k | ≈1060 | UP |
-| F3 | 4.7k | ≈1220 | LEFT |
-| F4 | 10k | ≈2000 | RIGHT |
-| F5 | 20k | ≈2500 | DOWN |
-| 空闲 | — | ≈4095 | NONE |
+| F1 | 2.7k | 1615 | CENTER |
+| F2 | 7.5k | 2330 | UP |
+| F3 | 15k | 2540 | LEFT |
+| F4 | 30k | 3325 | RIGHT |
+| F5 | 68k | 3820 | DOWN |
+| 空闲 | — | 4095 | NONE |
 
-（C3 的 ADC 在 12 dB 衰减下低端非线性明显，所以实测值不等于理想分压值；
-以上是 2026-12 在实物上测到的中心值，`s_cal` 已按这个更新。）
+本板没有拨轮。`s_cal` 已按实测值更新，`V2_KEY_IDLE_ABOVE` 为 3950（DOWN 的
+3820 与空闲 4095 之间），按键采用最近中心映射和 30 ms 时间去抖。
+`V2_KEY_LOG_ADC` 默认关闭；重标定时把它改为 1 后编译，上电后通过 USB-Serial-JTAG
+打印 `ADC N`（变化时及至少每秒一次），按住各键读取稳定值。
 
-方向是初判。标定方法：串口（USB-JTAG 控制台）每 100 ms 实时打印一行当前值，
-形如 `I (xx) key: raw=738 -> UP`；五个方向各按一次记下 raw，把
-[main/v2/v2_key.c](main/v2/v2_key.c) 里 `s_cal` 的 center 换成实测值（判定为“离哪个中心最近就是哪个”，raw > 3300 视为空闲）。标定完把
-标定完成后把 `V2_KEY_LOG_ADC` 设回 0（默认值），回到正常按键驱动。
+> F3 已确认贴的是 15k；2540 为实测原始 ADC 中心值（12 dB 未校准原始读数在中段
+> 非线性，不与理想分压严格成线性），标定直接采用实测值即可。
 
-启动时还会打一行接线自检（内部下拉探针）：
-`key: probe idle=4095 pulldn=2700 float=4095`。
-- `pulldn` 明显低于 `idle`（约 2700）：GPIO2 确实连着 R3/BUTN，MCU 侧正常；
-- `pulldn` 仍是 4095：GPIO2 没接到按键网络，查 R3、U1 第 4 脚、BUTN 走线；
-- `idle` 接近 0：BUTN 被短到 GND（开关公共脚或焊盘问题）。
+### 转发模式
 
-### 旁路 / 主机开关（SW3）
-
-- **主机档**：SPORTI 断开，MCU 作为 handset 与模块通信；上一级菜单可读写模块参数。
-- **旁路档**：SPORTI↔SPORTO 短接，遥控器直接和模块通话；IO7 为低，固件进入
-  **listen-only**（不发送任何字节），UART 切到监听波特率（默认 400 kbaud），
-  UI 显示 `SILENT MONITOR`。
-
-旁路档下 UI 仍可解析两侧的 CRSF 帧：链路统计、16 通道、帧计数、原始帧。
+- 遥控器 SPORTI → GPIO7：RMT 软件收发 416000 baud、8N0.5、不反相。
+  解码按每字节起始位重新对齐，CRC-8（0xD5）校验；发送用精确 8N0.5 波形，
+  仅在遥控器释放总线后的回传窗口内驱动，其余时间 GPIO7 为输入+上拉。
+- 高频头 SPORTO → GPIO0：UART1 半双工 3.75 Mbaud 8N1 反相（`halfduplex_uart.c`）。
+- 转发流程（`v2_bridge.c`）：
+  1. 收到遥控器 0xEE 通道帧后立即原样转发给高频头，并喂给被动监视解析；
+  2. 高频头回复的帧（首字节 0xC8）在首字节改为 0xEA 后排队，在遥控器窗口内发出
+     （窗口起点 = 本帧接收完成 + 350 µs ≈ 帧起点后 970 µs，晚于 800 µs 释放点；
+     终点 = 估计帧周期 − 2500 µs，且不超过 5 ms）；
+  3. 周期用相邻有效帧的完成时间间隔做 EMA（约 15 ms），需要连续两帧才允许回发；
+     总线静默超过 50 ms 会清空旧回传队列并重新学习周期；
+  4. 发回传时暂停 RMT RX，发完恢复并重新武装；
+  5. `crsf_driver` 解析两侧帧，更新监视/链路统计；转发模式下除下面的模块识别
+     ping 外不主动发帧；
+  6. 模块查询：遥控器自己不发设备查询（PL18 CRSF2 只有 0x16 通道帧），所以转发模式
+     约每 1 s 在模块总线空闲间隙（已转发帧后 ≥3 ms、距下一遥控帧 ≥5 ms）向模块发
+     一帧设备 ping（0x28）和一帧 ELRS 状态请求（参数 0 写 0，0x2D）；模块回的设备信息
+     （0x29）和 ELRS 状态（0x2E）只喂给 `crsf_driver`，50 ms 窗口内不转发给遥控器；
+     遥控侧 200 ms 无帧且模块还没应答过时，每 100 ms 连发 16 帧 ping 产生足够 RX 边沿，
+     触发模块 ELRS autobaud 切到 3.75 Mbaud，应答后恢复每秒一帧。模块透传的电池
+     （0x08）、GPS、遥测透传帧也会被动解析（见 CRSF2.md 第 7 节）。
+- UI 固定为 `SC_DEVICE` 主界面；监视首页长按 DOWN 5 s 并确认 `ENTER OTA UPDATE`
+  后以粒子转场进入 OTA WiFi 页并打开热点，页面空闲时按 CENTER 关闭或检测到模块连接时自动退出。
+- 日志（`read` 打开）每 3 s 输出一行 `BRG r= ev= bad= fwd= fail= m= crc= tx=
+  tf= drop= per= q=`：两侧有效帧数、RMT 收到的突发数与解码失败数、转发失败、
+  模块帧/CRC 错、回传发送数、回传队列丢弃、学习到的周期和队列长度。
 
 ### 供电
 

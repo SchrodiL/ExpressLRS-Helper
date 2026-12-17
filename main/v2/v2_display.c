@@ -14,7 +14,6 @@
 
 #include "v2_config.h"
 #include "v2_font.h"
-#include "v2_font_5x7.h"
 
 static const char *TAG = "lcd";
 
@@ -30,6 +29,98 @@ static uint16_t s_fb[LCD_H_RES * LCD_V_RES];
 // partial-width rectangle cannot be passed to the panel in place).
 #define V2_STRIP_ROWS 8
 static uint16_t s_strip[LCD_H_RES * V2_STRIP_ROWS];
+
+static const uint8_t s_font_digits[10][5] = {
+	{0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00},
+	{0x62, 0x51, 0x49, 0x49, 0x46}, {0x22, 0x49, 0x49, 0x49, 0x36},
+	{0x18, 0x14, 0x12, 0x7F, 0x10}, {0x2F, 0x49, 0x49, 0x49, 0x31},
+	{0x3E, 0x49, 0x49, 0x49, 0x32}, {0x01, 0x71, 0x09, 0x05, 0x03},
+	{0x36, 0x49, 0x49, 0x49, 0x36}, {0x26, 0x49, 0x49, 0x49, 0x3E},
+};
+
+static const uint8_t s_font_upper[26][5] = {
+	{0x7E, 0x11, 0x11, 0x11, 0x7E}, {0x7F, 0x49, 0x49, 0x49, 0x36},
+	{0x3E, 0x41, 0x41, 0x41, 0x22}, {0x7F, 0x41, 0x41, 0x22, 0x1C},
+	{0x7F, 0x49, 0x49, 0x49, 0x41}, {0x7F, 0x09, 0x09, 0x09, 0x01},
+	{0x3E, 0x41, 0x49, 0x49, 0x7A}, {0x7F, 0x08, 0x08, 0x08, 0x7F},
+	{0x00, 0x41, 0x7F, 0x41, 0x00}, {0x20, 0x40, 0x41, 0x3F, 0x01},
+	{0x7F, 0x08, 0x14, 0x22, 0x41}, {0x7F, 0x40, 0x40, 0x40, 0x40},
+	{0x7F, 0x02, 0x0C, 0x02, 0x7F}, {0x7F, 0x04, 0x08, 0x10, 0x7F},
+	{0x3E, 0x41, 0x41, 0x41, 0x3E}, {0x7F, 0x09, 0x09, 0x09, 0x06},
+	{0x3E, 0x41, 0x51, 0x21, 0x5E}, {0x7F, 0x09, 0x19, 0x29, 0x46},
+	{0x46, 0x49, 0x49, 0x49, 0x31}, {0x01, 0x01, 0x7F, 0x01, 0x01},
+	{0x3F, 0x40, 0x40, 0x40, 0x3F}, {0x1F, 0x20, 0x40, 0x20, 0x1F},
+	{0x7F, 0x20, 0x18, 0x20, 0x7F}, {0x63, 0x14, 0x08, 0x14, 0x63},
+	{0x03, 0x04, 0x78, 0x04, 0x03}, {0x61, 0x51, 0x49, 0x45, 0x43},
+};
+
+
+static const uint8_t s_font_lower[26][5] = {
+	{0x20, 0x54, 0x54, 0x54, 0x78}, {0x7F, 0x48, 0x44, 0x44, 0x38},
+	{0x38, 0x44, 0x44, 0x44, 0x20}, {0x38, 0x44, 0x44, 0x48, 0x7F},
+	{0x38, 0x54, 0x54, 0x54, 0x18}, {0x08, 0x7E, 0x09, 0x01, 0x02},
+	{0x0C, 0x52, 0x52, 0x52, 0x3E}, {0x7F, 0x08, 0x04, 0x04, 0x78},
+	{0x00, 0x44, 0x7D, 0x40, 0x00}, {0x20, 0x40, 0x40, 0x3D, 0x00},
+	{0x7F, 0x10, 0x28, 0x44, 0x00}, {0x00, 0x41, 0x7F, 0x40, 0x00},
+	{0x7C, 0x04, 0x18, 0x04, 0x78}, {0x7C, 0x08, 0x04, 0x04, 0x78},
+	{0x38, 0x44, 0x44, 0x44, 0x38}, {0xFC, 0x18, 0x24, 0x24, 0x18},
+	{0x18, 0x24, 0x24, 0x18, 0xFC}, {0x7C, 0x08, 0x04, 0x04, 0x08},
+	{0x48, 0x54, 0x54, 0x54, 0x20}, {0x04, 0x3F, 0x44, 0x40, 0x20},
+	{0x3C, 0x40, 0x40, 0x20, 0x7C}, {0x1C, 0x20, 0x40, 0x20, 0x1C},
+	{0x3C, 0x40, 0x30, 0x40, 0x3C}, {0x44, 0x28, 0x10, 0x28, 0x44},
+	{0x4C, 0x90, 0x90, 0x90, 0x7C}, {0x44, 0x64, 0x54, 0x4C, 0x44},
+};
+
+static const uint8_t s_font_blank[5] = {0, 0, 0, 0, 0};
+static const uint8_t s_font_dot[5] = {0x00, 0x60, 0x60, 0x00, 0x00};
+static const uint8_t s_font_dash[5] = {0x08, 0x08, 0x08, 0x08, 0x08};
+static const uint8_t s_font_colon[5] = {0x00, 0x36, 0x36, 0x00, 0x00};
+static const uint8_t s_font_pct[5] = {0x62, 0x64, 0x08, 0x13, 0x23};
+static const uint8_t s_font_slash[5] = {0x20, 0x10, 0x08, 0x04, 0x02};
+static const uint8_t s_font_plus[5] = {0x08, 0x08, 0x3E, 0x08, 0x08};
+static const uint8_t s_font_lt[5] = {0x08, 0x14, 0x22, 0x41, 0x00};
+static const uint8_t s_font_gt[5] = {0x00, 0x41, 0x22, 0x14, 0x08};
+static const uint8_t s_font_underscore[5] = {0x40, 0x40, 0x40, 0x40, 0x40};
+static const uint8_t s_font_bar[5] = {0x00, 0x00, 0x7F, 0x00, 0x00};
+static const uint8_t s_font_bang[5] = {0x00, 0x00, 0x5F, 0x00, 0x00};
+static const uint8_t s_font_query[5] = {0x02, 0x01, 0x51, 0x09, 0x06};
+static const uint8_t s_font_caret[5] = {0x04, 0x02, 0x01, 0x02, 0x04};
+
+// Stacked "H over Z" unit in one glyph cell: packet-rate values such as
+// "500Hz" keep the same font scale as the other option values.
+static const uint8_t s_font_hz[5] = {0x57, 0x72, 0x72, 0x52, 0x57};
+
+static const uint8_t *glyph_for_char(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return s_font_digits[(int)(c - '0')];
+	}
+	switch (c) {
+	case ' ': return s_font_blank;
+	case '.': return s_font_dot;
+	case '-': return s_font_dash;
+	case ':': return s_font_colon;
+	case '%': return s_font_pct;
+	case '/': return s_font_slash;
+	case '+': return s_font_plus;
+	case '<': return s_font_lt;
+	case '>': return s_font_gt;
+	case '_': return s_font_underscore;
+	case '|': return s_font_bar;
+	case '!': return s_font_bang;
+	case '?': return s_font_query;
+	case '^': return s_font_caret;
+	case '~': return s_font_hz;
+	default: break;
+	}
+	if (c >= 'A' && c <= 'Z') {
+		return s_font_upper[(int)(c - 'A')];
+	}
+	if (c >= 'a' && c <= 'z') {
+		return s_font_lower[(int)(c - 'a')];
+	}
+	return s_font_blank;
+}
 
 static inline void put_pixel(int x, int y, v2_color_t color)
 {
@@ -50,6 +141,90 @@ void v2_display_clear(v2_color_t color)
 void v2_display_pixel(int x, int y, v2_color_t color)
 {
 	put_pixel(x, y, color);
+}
+
+v2_color_t v2_display_block_color(int x, int y, int w, int h)
+{
+	int x0 = x < 0 ? 0 : x;
+	int y0 = y < 0 ? 0 : y;
+	int x1 = x + w;
+	int y1 = y + h;
+	if (x1 > LCD_H_RES) {
+		x1 = LCD_H_RES;
+	}
+	if (y1 > LCD_V_RES) {
+		y1 = LCD_V_RES;
+	}
+	v2_color_t best = V2_BG;
+	int best_b = 0;
+	for (int yy = y0; yy < y1; yy++) {
+		const uint16_t *row = &s_fb[yy * LCD_H_RES];
+		for (int xx = x0; xx < x1; xx++) {
+			const v2_color_t c = row[xx];
+			const int b = (int)((c >> 11) & 0x1F) +
+			              2 * (int)((c >> 5) & 0x3F) +
+			              (int)(c & 0x1F);
+			if (b > best_b) {
+				best_b = b;
+				best = c;
+			}
+		}
+	}
+	return best;
+}
+
+v2_color_t v2_display_block_fg(int x, int y, int w, int h, v2_color_t bg)
+{
+	int x0 = x < 0 ? 0 : x;
+	int y0 = y < 0 ? 0 : y;
+	int x1 = x + w;
+	int y1 = y + h;
+	if (x1 > LCD_H_RES) {
+		x1 = LCD_H_RES;
+	}
+	if (y1 > LCD_V_RES) {
+		y1 = LCD_V_RES;
+	}
+	/*
+	 * Most frequent colour that is not the page background. The former helper
+	 * picked the brightest pixel, which assumed a dark page; on a light theme
+	 * the background is the brightest colour and every particle vanished.
+	 */
+	v2_color_t cols[16];
+	int counts[16];
+	int n = 0;
+	for (int yy = y0; yy < y1; yy++) {
+		const uint16_t *row = &s_fb[yy * LCD_H_RES];
+		for (int xx = x0; xx < x1; xx++) {
+			const v2_color_t c = row[xx];
+			if (c == bg) {
+				continue;
+			}
+			int k = 0;
+			while (k < n && cols[k] != c) {
+				k++;
+			}
+			if (k == n) {
+				if (n < 16) {
+					cols[n] = c;
+					counts[n] = 1;
+					n++;
+				}
+			} else {
+				counts[k]++;
+			}
+		}
+	}
+	if (n == 0) {
+		return bg;
+	}
+	int best = 0;
+	for (int k = 1; k < n; k++) {
+		if (counts[k] > counts[best]) {
+			best = k;
+		}
+	}
+	return cols[best];
 }
 
 void v2_display_fill(int x, int y, int w, int h, v2_color_t color)
@@ -245,6 +420,38 @@ void v2_display_text_right(int x_right, int y, const char *text, int scale, v2_c
 {
 	const int w = v2_display_text_width(text, scale);
 	v2_display_text(x_right - w, y, text, scale, color);
+}
+
+void v2_display_text_fit(int x, int y, int w, const char *text, int scale,
+                         v2_color_t color)
+{
+	if (!text || scale <= 0) {
+		return;
+	}
+	const int n = (int)strlen(text);
+	if (n <= 0) {
+		return;
+	}
+	const int pw = text_pixel_w(scale);
+	const int ph = scale == 1 ? 1 : scale;
+	const int gw = CHAR_W * pw;
+	if (n == 1 || w <= gw) {
+		v2_display_text(x, y, text, scale, color);
+		return;
+	}
+	for (int i = 0; i < n; i++) {
+		const int gx = x + (i * (w - gw)) / (n - 1);
+		const uint8_t *g = glyph_for_char(text[i]);
+		for (int col = 0; col < CHAR_W; col++) {
+			const uint8_t bits = g[col];
+			for (int row = 0; row < CHAR_H; row++) {
+				if ((bits & (1U << row)) == 0) {
+					continue;
+				}
+				v2_display_fill(gx + col * pw, y + row * ph, pw, ph, color);
+			}
+		}
+	}
 }
 
 void v2_display_text_clip(int x, int y, int max_x, const char *text, int scale,

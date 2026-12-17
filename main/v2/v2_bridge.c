@@ -1,0 +1,538 @@
+#include "v2_bridge.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "esp_log.h"
+#include "esp_task_wdt.h"
+#include "esp_timer.h"
+
+#include "crsf_driver.h"
+#include "halfduplex_uart.h"
+#include "user_config.h"
+#include "v2_config.h"
+#include "v2_radio_link.h"
+
+static const char *TAG = "bridge";
+
+// ---- Radio reply window (see CRSF2.md) ----
+// PL18 sends a 26-byte 0xEE/0x16 frame (~594 us at 416000 8N0.5) and
+// releases the half-duplex line ~800 us after the frame start. Our RMT RX
+// done event fires ~25 us after the last edge (~620 us after the start).
+// Wait until done + 350 us (~970 us after start) before driving the line.
+#define BRIDGE_TX_START_DELAY_US  350
+// Minimum idle gap between two module -> radio frames.
+#define BRIDGE_TX_GAP_US          250
+// Keep the end of the last transmission this far ahead of the next radio
+// frame; also caps the usable window so a sudden faster frame rate cannot be
+// collided with.
+#define BRIDGE_WINDOW_GUARD_US    2500
+#define BRIDGE_WINDOW_MAX_US      5000
+
+// Forwarding-mode module queries. The radio's own traffic may never query
+// the module (PL18 CRSF2 only sends channel frames), while the helper needs
+// the module's device-info reply (0x29) for the DEVICE page and the ELRS
+// status reply (0x2E) for armed / model-match / packet counters. Send these
+// queries in the quiet gap after a forwarded frame, or while the radio is
+// idle, and feed the replies to the driver without forwarding them to the
+// radio.
+#define BRIDGE_PING_PERIOD_US        1000000
+#define BRIDGE_STATUS_PERIOD_US      1000000
+#define BRIDGE_PING_IDLE_GAP_US      3000      // module reply to a forward is done
+#define BRIDGE_PING_MOD_RX_QUIET_US  1000      // no module bytes in the last ms
+#define BRIDGE_PING_RADIO_SLACK_US   5000      // stay clear of the next radio frame
+#define BRIDGE_PING_REPLY_WINDOW_US  50000     // hide helper-query replies from the radio
+#define BRIDGE_PING_WAKE_COUNT       16        // triggers ELRS autobaud when radio quiet
+#define BRIDGE_PING_WAKE_RETRY_US    100000    // retry fast while autobaud is cycling
+#define BRIDGE_PING_KNOWN_US         2500000
+#define BRIDGE_RADIO_QUIET_US        200000
+
+#define BRIDGE_FRAME_MAX          64
+#define BRIDGE_TXQ_LEN            8
+#define BRIDGE_UART_ACCUM_LEN     256
+#define BRIDGE_UART_CHUNK         64
+
+typedef struct {
+    uint8_t len;
+    uint8_t data[BRIDGE_FRAME_MAX];
+} bridge_frame_t;
+
+static bridge_frame_t s_txq[BRIDGE_TXQ_LEN];
+static uint8_t s_tx_head = 0;
+static uint8_t s_tx_tail = 0;
+static uint8_t s_tx_count = 0;
+
+static uint8_t s_acc[BRIDGE_UART_ACCUM_LEN];
+static size_t s_acc_len = 0;
+
+static bool s_have_last = false;
+static int64_t s_last_done_us = 0;
+static int s_period_samples = 0;
+static int64_t s_period_us = 15000;
+static bool s_tx_enabled = false;
+static int64_t s_window_start_us = 0;
+static int64_t s_window_end_us = 0;
+static int64_t s_next_tx_us = 0;
+static int64_t s_last_mod_tx_us = 0;
+static int64_t s_last_mod_rx_us = 0;
+static int64_t s_next_ping_us = 0;
+static int64_t s_next_status_us = 0;
+static int64_t s_helper_reply_until_us = 0;
+static int64_t s_module_reply_us = 0;
+
+static volatile bool s_settings_req = false;
+static bool s_settings_active = false;
+static TickType_t s_last_step_tick = 0;
+
+typedef struct {
+    uint32_t radio_rx;
+    uint32_t radio_bad;
+    uint32_t fwd_ok;
+    uint32_t fwd_fail;
+    uint32_t module_rx;
+    uint32_t module_crc;
+    uint32_t radio_tx;
+    uint32_t radio_tx_fail;
+    uint32_t tx_drop;
+} bridge_stats_t;
+
+static bridge_stats_t s_stats;
+
+static uint8_t crc8_d5(const uint8_t *data, size_t len)
+{
+    uint8_t crc = 0;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0xD5)
+                               : (uint8_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static bool valid_header(uint8_t b)
+{
+    return b == 0xC8 || b == 0xEA || b == 0xEE || b == 0xEC || b == 0x00;
+}
+
+static void txq_clear(void)
+{
+    s_tx_head = 0;
+    s_tx_tail = 0;
+    s_tx_count = 0;
+}
+
+static void txq_push(const uint8_t *frame, size_t len)
+{
+    if (len == 0 || len > BRIDGE_FRAME_MAX) {
+        return;
+    }
+    if (s_tx_count >= BRIDGE_TXQ_LEN) {
+        // Drop the oldest reply to keep the freshest telemetry.
+        s_tx_head = (uint8_t)((s_tx_head + 1) % BRIDGE_TXQ_LEN);
+        s_tx_count--;
+        s_stats.tx_drop++;
+    }
+    bridge_frame_t *slot = &s_txq[s_tx_tail];
+    slot->len = (uint8_t)len;
+    memcpy(slot->data, frame, len);
+    s_tx_tail = (uint8_t)((s_tx_tail + 1) % BRIDGE_TXQ_LEN);
+    s_tx_count++;
+}
+
+static void module_handle_frame(const uint8_t *frame, size_t len)
+{
+    s_stats.module_rx++;
+
+    // Module -> radio frames use sync 0xC8 (or already 0xEA on some
+    // firmware); the PL18 CRSF2 radio expects 0xEA as the first byte. The
+    // CRC only covers type..payload, so rewriting byte 0 needs no update.
+    uint8_t norm[BRIDGE_FRAME_MAX];
+    if (len > sizeof(norm)) {
+        return;
+    }
+    memcpy(norm, frame, len);
+    norm[0] = 0xEA;
+
+    // In settings mode the helper consumes module replies itself; they must
+    // not be queued for the radio (RC is closed). In forwarding mode the
+    // replies to the helper's own queries (0x29 device info, 0x2E ELRS
+    // status) are for the UI only.
+    if (!s_settings_active) {
+        const int64_t now_us = esp_timer_get_time();
+        const bool helper_reply =
+            (frame[2] == 0x29 || frame[2] == 0x2E) &&
+            now_us < s_helper_reply_until_us;
+        if (helper_reply) {
+            s_module_reply_us = now_us;
+        } else {
+            txq_push(norm, len);
+        }
+    }
+    crsf_driver_bridge_feed_frame(norm, len, false);
+}
+
+static void module_feed_bytes(const uint8_t *data, size_t n)
+{
+    if (n == 0) {
+        return;
+    }
+    if (n >= sizeof(s_acc)) {
+        data += n - sizeof(s_acc);
+        n = sizeof(s_acc);
+        s_acc_len = 0;
+    }
+    if (s_acc_len + n > sizeof(s_acc)) {
+        const size_t drop = s_acc_len + n - sizeof(s_acc);
+        memmove(s_acc, s_acc + drop, s_acc_len - drop);
+        s_acc_len -= drop;
+    }
+    memcpy(s_acc + s_acc_len, data, n);
+    s_acc_len += n;
+
+    size_t off = 0;
+    while (s_acc_len - off >= 2) {
+        const uint8_t *f = &s_acc[off];
+        if (!valid_header(f[0])) {
+            off++;
+            continue;
+        }
+        const uint8_t pl = f[1];
+        if (pl < 2 || pl > 62) {
+            off++;
+            continue;
+        }
+        const size_t flen = (size_t)pl + 2;
+        if (s_acc_len - off < flen) {
+            break;
+        }
+        if (crc8_d5(&f[2], (size_t)pl - 1) != f[flen - 1]) {
+            s_stats.module_crc++;
+            off++;
+            continue;
+        }
+        module_handle_frame(f, flen);
+        off += flen;
+    }
+    if (off > 0) {
+        memmove(s_acc, s_acc + off, s_acc_len - off);
+        s_acc_len -= off;
+    }
+}
+
+static void drain_uart(void)
+{
+    uint8_t buf[BRIDGE_UART_CHUNK];
+    for (int i = 0; i < 32; i++) {
+        const int n = halfduplex_uart_read_bytes(buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+        s_last_mod_rx_us = esp_timer_get_time();
+        const size_t got = (n > (int)sizeof(buf)) ? sizeof(buf) : (size_t)n;
+        module_feed_bytes(buf, got);
+    }
+}
+
+static void radio_handle_frame(const uint8_t *frame, size_t len, int64_t done_us)
+{
+    s_stats.radio_rx++;
+
+    // Forward the radio's channel frame to the module unchanged (0xEE...).
+    // The module answers with its 0xC8 telemetry/status frames right after.
+    // Start the forward first and parse the frame for the passive monitor
+    // afterwards, so the monitor work overlaps the module UART transmission
+    // instead of sitting on the radio -> module critical path.
+    const int written = halfduplex_uart_send_blocking(frame, len);
+    s_last_mod_tx_us = esp_timer_get_time();
+    if (written == (int)len) {
+        s_stats.fwd_ok++;
+    } else {
+        s_stats.fwd_fail++;
+    }
+
+    // Feed the passive monitor / link-stats parser (no bus I/O).
+    crsf_driver_bridge_feed_frame(frame, len, true);
+
+    // Reply-window timing from valid frame completions.
+    if (s_have_last) {
+        const int64_t delta = done_us - s_last_done_us;
+        if (delta > 50000) {
+            // Radio was quiet for a while (menu / reconnect): restart period
+            // learning and discard stale replies queued for the old session.
+            txq_clear();
+            s_period_samples = 0;
+            s_tx_enabled = false;
+        } else if (delta >= 6000 && delta <= 25000) {
+            if (s_period_samples == 0) {
+                s_period_us = delta;
+            } else {
+                s_period_us = (s_period_us * 7 + delta) / 8;
+            }
+            s_period_samples++;
+            if (s_period_samples >= 2) {
+                s_tx_enabled = true;
+            }
+        } else {
+            // Missed or corrupted frame(s): relearn before transmitting.
+            s_period_samples = 0;
+            s_tx_enabled = false;
+        }
+    }
+    s_last_done_us = done_us;
+    s_have_last = true;
+
+    if (s_tx_enabled) {
+        int64_t win = s_period_us - BRIDGE_WINDOW_GUARD_US;
+        if (win > BRIDGE_WINDOW_MAX_US) {
+            win = BRIDGE_WINDOW_MAX_US;
+        }
+        if (win < 0) {
+            win = 0;
+        }
+        s_window_start_us = done_us + BRIDGE_TX_START_DELAY_US;
+        s_window_end_us = done_us + win;
+        s_next_tx_us = 0;
+    } else {
+        s_window_start_us = 0;
+        s_window_end_us = 0;
+    }
+}
+
+static void bridge_try_tx(void)
+{
+    bool sent_in_call = false;
+
+    while (s_tx_enabled && s_tx_count > 0) {
+        int64_t now = esp_timer_get_time();
+        if (now < s_window_start_us) {
+            if (s_window_start_us - now > 600) {
+                return;
+            }
+            while (esp_timer_get_time() < s_window_start_us) {
+            }
+            now = esp_timer_get_time();
+        }
+        if (now > s_window_end_us) {
+            return;
+        }
+        if (now < s_next_tx_us) {
+            if (!sent_in_call) {
+                return;
+            }
+            // Back-to-back telemetry replies: wait out only the inter-frame
+            // gap instead of sleeping a full bridge loop tick between them.
+            if (s_next_tx_us - now > 600) {
+                return;
+            }
+            while (esp_timer_get_time() < s_next_tx_us) {
+            }
+            now = esp_timer_get_time();
+            if (now > s_window_end_us) {
+                return;
+            }
+        }
+
+        const bridge_frame_t *slot = &s_txq[s_tx_head];
+        const int64_t dur_us = (int64_t)slot->len * 25 + 100;
+        if (now + dur_us > s_window_end_us) {
+            return;
+        }
+        uint8_t buf[BRIDGE_FRAME_MAX];
+        const size_t len = slot->len;
+        memcpy(buf, slot->data, len);
+        s_tx_head = (uint8_t)((s_tx_head + 1) % BRIDGE_TXQ_LEN);
+        s_tx_count--;
+
+        if (v2_radio_link_send(buf, len)) {
+            s_stats.radio_tx++;
+        } else {
+            s_stats.radio_tx_fail++;
+        }
+        sent_in_call = true;
+        s_next_tx_us = esp_timer_get_time() + BRIDGE_TX_GAP_US;
+
+        // Module UART RX kept filling while the RMT TX blocked us; drain it
+        // before the next loop check so burst replies join this window.
+        drain_uart();
+    }
+}
+
+static bool bridge_query_line_ready(int64_t now, bool radio_active)
+{
+    // The module UART is half-duplex: only talk in the quiet gap after our
+    // last transmission and after the module's reply has been drained.
+    if (s_last_mod_tx_us != 0 &&
+        (now - s_last_mod_tx_us) < BRIDGE_PING_IDLE_GAP_US) {
+        return false;
+    }
+    if (s_last_mod_rx_us != 0 &&
+        (now - s_last_mod_rx_us) < BRIDGE_PING_MOD_RX_QUIET_US) {
+        return false;
+    }
+    if (radio_active) {
+        if (!s_tx_enabled || s_period_us < 8000) {
+            return false;
+        }
+        if (now + BRIDGE_PING_RADIO_SLACK_US > s_last_done_us + s_period_us) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void bridge_try_module_queries(void)
+{
+    const int64_t now = esp_timer_get_time();
+    const bool radio_active =
+        s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
+
+    if (now >= s_next_ping_us && bridge_query_line_ready(now, radio_active)) {
+        s_helper_reply_until_us = now + BRIDGE_PING_REPLY_WINDOW_US;
+
+        // ELRS autobaud only switches baud after >=300 RX edges on its boot
+        // baud and parks on the right baud/inversion for just ~250 ms before
+        // cycling again. When the radio is quiet (module powered up alone),
+        // repeat the ping burst often enough to hit that window until the
+        // module answers once.
+        const bool module_known =
+            s_module_reply_us != 0 &&
+            (now - s_module_reply_us) < BRIDGE_PING_KNOWN_US;
+        const bool wake = !radio_active && !module_known;
+        s_next_ping_us =
+            now + (wake ? BRIDGE_PING_WAKE_RETRY_US : BRIDGE_PING_PERIOD_US);
+        const int count = wake ? BRIDGE_PING_WAKE_COUNT : 1;
+        for (int i = 0; i < count; i++) {
+            if (!crsf_driver_bridge_send_ping()) {
+                break;
+            }
+        }
+        s_last_mod_tx_us = esp_timer_get_time();
+    }
+
+    if (now >= s_next_status_us && bridge_query_line_ready(now, radio_active)) {
+        s_helper_reply_until_us = now + BRIDGE_PING_REPLY_WINDOW_US;
+        s_next_status_us = now + BRIDGE_STATUS_PERIOD_US;
+        if (crsf_driver_bridge_send_elrs_status_request()) {
+            s_last_mod_tx_us = esp_timer_get_time();
+        }
+    }
+}
+
+static void bridge_task(void *arg)
+{
+    (void)arg;
+    esp_task_wdt_add(NULL);
+
+    const esp_err_t err = v2_radio_link_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "radio link init failed: %s", esp_err_to_name(err));
+        while (1) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            esp_task_wdt_reset();
+        }
+    }
+
+    uint32_t last_log_ms = xTaskGetTickCount();
+    while (1) {
+        // Woken by the RMT RX done callback, or at least every 1 ms to poll
+        // the module UART / reply window.
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+
+        // Mode transition: RC forwarding <-> helper-owned CRSF settings.
+        const bool settings_req = s_settings_req;
+        if (settings_req != s_settings_active) {
+            s_settings_active = settings_req;
+            txq_clear();
+            s_acc_len = 0;
+            s_have_last = false;
+            s_period_samples = 0;
+            s_tx_enabled = false;
+            s_window_start_us = 0;
+            s_window_end_us = 0;
+            s_next_tx_us = 0;
+            s_last_mod_tx_us = 0;
+            s_last_mod_rx_us = 0;
+            s_helper_reply_until_us = 0;
+            s_module_reply_us = 0;
+            // Let any in-flight module response finish before the first query.
+            s_next_ping_us = esp_timer_get_time() + 20000;
+            s_next_status_us = s_next_ping_us;
+            crsf_driver_set_bridge_settings_mode(settings_req);
+            halfduplex_uart_flush_input();
+            s_last_step_tick = xTaskGetTickCount() - pdMS_TO_TICKS(100);
+        }
+
+        uint8_t frame[BRIDGE_FRAME_MAX];
+        for (;;) {
+            size_t len = 0;
+            int64_t done_us = 0;
+            if (!v2_radio_link_poll_rx(frame, &len, &done_us)) {
+                break;
+            }
+            if (!s_settings_active) {
+                radio_handle_frame(frame, len, done_us);
+            }
+        }
+
+        drain_uart();
+        if (s_settings_active) {
+            // The bridge task owns the module UART; run the CRSF master
+            // scheduler at the configured frame period while RC is closed.
+            const TickType_t now_tick = xTaskGetTickCount();
+            const TickType_t period =
+                pdMS_TO_TICKS(crsf_driver_get_current_period_ms());
+            if ((TickType_t)(now_tick - s_last_step_tick) >= period) {
+                s_last_step_tick = now_tick;
+                crsf_driver_run_tx_step(now_tick);
+                (void)crsf_driver_poll_and_process_replies(xTaskGetTickCount());
+            }
+            crsf_driver_bridge_poll();
+        } else {
+            bridge_try_tx();
+            bridge_try_module_queries();
+            crsf_driver_bridge_poll();
+        }
+
+        const TickType_t now = xTaskGetTickCount();
+        if (pdMS_TO_TICKS(now - last_log_ms) >= pdMS_TO_TICKS(3000)) {
+            last_log_ms = now;
+            uint32_t rx_events = 0, rx_bad = 0;
+            v2_radio_link_get_rx_counters(&rx_events, &rx_bad);
+            ESP_LOGI(TAG,
+                     "BRG r=%lu ev=%lu bad=%lu fwd=%lu fail=%lu m=%lu crc=%lu tx=%lu tf=%lu drop=%lu per=%lld q=%u",
+                     (unsigned long)s_stats.radio_rx,
+                     (unsigned long)rx_events,
+                     (unsigned long)rx_bad,
+                     (unsigned long)s_stats.fwd_ok,
+                     (unsigned long)s_stats.fwd_fail,
+                     (unsigned long)s_stats.module_rx,
+                     (unsigned long)s_stats.module_crc,
+                     (unsigned long)s_stats.radio_tx,
+                     (unsigned long)s_stats.radio_tx_fail,
+                     (unsigned long)s_stats.tx_drop,
+                     (long long)(s_tx_enabled ? s_period_us : 0),
+                     (unsigned)s_tx_count);
+        }
+        esp_task_wdt_reset();
+    }
+}
+
+void v2_bridge_set_settings_mode(bool enable)
+{
+    s_settings_req = enable;
+}
+
+esp_err_t v2_bridge_start(void)
+{
+    const BaseType_t ok = xTaskCreate(bridge_task, "v2_bridge", 4096, NULL, 6, NULL);
+    if (ok != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}

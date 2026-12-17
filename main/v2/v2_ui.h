@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-// Start the new-board UI task (ST7789 240x135, five-way + SW3 mode switch).
+// Start the UI task (ST7789 240x135, five-way key).
 void v2_ui_start(void);
 
 /*
@@ -14,7 +14,7 @@ void v2_ui_start(void);
  */
 void v2_ui_task(void *arg);
 
-/* The scene_t ordinal currently on screen (0 = splash, 5 = device, 7 = quick).
+/* The scene_t ordinal currently on screen (0 = device, 2 = quick).
  * Lets a host mirror the device's page after a key press. */
 uint8_t v2_ui_current_scene(void);
 
@@ -28,6 +28,9 @@ int8_t v2_ui_current_quick_row(void);
 /* 1 while a page transition is still revealing the new scene. Exposed so a
  * host can tell a finished dissolve from a running one while the pages animate. */
 uint8_t v2_ui_slide_active(void);
+
+/* 1 while the UI is in forwarding/monitor mode, 0 in settings mode. */
+uint8_t v2_ui_monitor_mode(void);
 
 /*
  * Re-resolve the dashboard's name-matched parameters (Rate, Power, Telem, Temp,

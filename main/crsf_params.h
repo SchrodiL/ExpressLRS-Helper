@@ -50,36 +50,60 @@ typedef struct {
 	bool hidden;
 	char name[32];
 
-	// Numeric storage
-	uint32_t value;
-	int32_t min;
-	int32_t max;
-	int32_t default_val;
-	uint64_t value_u64;
-	uint64_t min_u64;
-	uint64_t max_u64;
-	uint64_t default_u64;
-	int64_t value_i64;
-	int64_t min_i64;
-	int64_t max_i64;
-	int64_t default_i64;
+	// Numeric storage. A field has exactly one type, so the 32-bit,
+	// unsigned 64-bit and signed 64-bit representations share one union.
+	// Keeping all three sets separate cost 48 bytes per field (~6 KB here)
+	// and DRAM is what the idle WiFi OTA hotspot depends on.
+	union {
+		struct {
+			uint32_t value;
+			int32_t min;
+			int32_t max;
+			int32_t default_val;
+		};
+		struct {
+			uint64_t value_u64;
+			uint64_t min_u64;
+			uint64_t max_u64;
+			uint64_t default_u64;
+		};
+		struct {
+			int64_t value_i64;
+			int64_t min_i64;
+			int64_t max_i64;
+			int64_t default_i64;
+		};
+	};
 	uint8_t decimals;
 	int32_t step;
 
 	char unit[8];
-	char values[320];
-	char info_value[48];
-	uint8_t command_status;
-	uint8_t command_timeout;
-	char command_info[48];
 
-	float float_value;
-	float float_min;
-	float float_max;
-	float float_default;
-
-	char string_value[64];
-	uint8_t string_max_len;
+	// Type-specific payload. A field has exactly one type (SELECT options,
+	// INFO text, COMMAND state, numeric/FLOAT values or STRING text), so
+	// these live in one union rather than side by side (~184 bytes saved
+	// per field, ~11.5 KB for the 64-field cache).
+	union {
+		char values[320];
+		struct {
+			char info_value[48];
+		};
+		struct {
+			uint8_t command_status;
+			uint8_t command_timeout;
+			char command_info[48];
+		};
+		struct {
+			float float_value;
+			float float_min;
+			float float_max;
+			float float_default;
+		};
+		struct {
+			char string_value[64];
+			uint8_t string_max_len;
+		};
+	};
 } crsf_param_field_t;
 
 // Parameter request state machine
@@ -109,7 +133,6 @@ void crsf_params_end_load(void);
 void crsf_params_handle_response(const uint8_t *frame, size_t frame_len);
 const crsf_param_field_t *crsf_params_get_field(uint8_t device_id, uint8_t field_id);
 const crsf_param_device_t *crsf_params_get_device(uint8_t device_id);
-void crsf_params_print_device(uint8_t device_id);
 
 // Thread-safe-ish copies for the UI task (fields are small and written only
 // during load / write echo, so a snapshot may briefly straddle an update).

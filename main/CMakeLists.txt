@@ -1,5 +1,6 @@
 idf_component_register(SRCS
                             "main.c"
+                            "log_gate.c"
                             "crsf_driver.c"
                             "crsf_params.c"
                             "halfduplex_uart.c"
@@ -12,12 +13,13 @@ idf_component_register(SRCS
                             "v2/v2_image.c"
                             "v2/v2_theme.c"
                             "v2/v2_key.c"
+                            "v2/v2_radio_link.c"
+                            "v2/v2_bridge.c"
                             "v2/v2_ui.c"
                             "v2/qrcodegen.c"
                         INCLUDE_DIRS "." "v2"
                         PRIV_REQUIRES nvs_flash esp_timer esp_driver_gpio esp_driver_spi
-                                     esp_driver_uart esp_adc esp_lcd
+                                     esp_driver_uart esp_driver_rmt esp_adc esp_lcd
                                      esp_wifi esp_netif esp_event esp_http_server app_update
+                                     esp_driver_usb_serial_jtag
                         EMBED_FILES "ota_page.html" "rog.otf")
-
-target_compile_definitions(${COMPONENT_LIB} PUBLIC BOARD_V2=1)

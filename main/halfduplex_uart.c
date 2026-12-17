@@ -78,7 +78,7 @@ esp_err_t halfduplex_uart_init(void)
 		.source_clk = UART_SCLK_DEFAULT,
 	};
 
-	ESP_RETURN_ON_ERROR(uart_driver_install(CRSF_UART_NUM, 1024, 0, 0, NULL, 0), TAG,
+	ESP_RETURN_ON_ERROR(uart_driver_install(CRSF_UART_NUM, 2048, 0, 0, NULL, 0), TAG,
 						"uart_driver_install failed");
 	ESP_RETURN_ON_ERROR(uart_param_config(CRSF_UART_NUM, &cfg), TAG,
 						"uart_param_config failed");
@@ -102,28 +102,9 @@ esp_err_t halfduplex_uart_init(void)
 	return ESP_OK;
 }
 
-esp_err_t halfduplex_uart_set_baudrate(uint32_t baudrate)
-{
-	if (baudrate == 0U) {
-		return ESP_ERR_INVALID_ARG;
-	}
-
-	ESP_RETURN_ON_ERROR(uart_set_baudrate(CRSF_UART_NUM, baudrate), TAG,
-						"uart_set_baudrate failed");
-
-	g_current_baudrate = baudrate;
-	ESP_LOGI(TAG, "UART baudrate switched to %lu", (unsigned long)g_current_baudrate);
-	return ESP_OK;
-}
-
 uint32_t halfduplex_uart_get_baudrate(void)
 {
 	return g_current_baudrate;
-}
-
-bool halfduplex_uart_get_inverted(void)
-{
-	return g_inverted;
 }
 
 int halfduplex_uart_send_blocking(const uint8_t *buf, size_t len)
@@ -156,4 +137,9 @@ int halfduplex_uart_read_bytes(uint8_t *buf, size_t max_len)
 	}
 
 	return uart_read_bytes(CRSF_UART_NUM, buf, max_len, 0);
+}
+
+void halfduplex_uart_flush_input(void)
+{
+	uart_flush_input(CRSF_UART_NUM);
 }

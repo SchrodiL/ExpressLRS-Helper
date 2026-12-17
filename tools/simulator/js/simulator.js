@@ -25,11 +25,11 @@ const PANEL_H = 135;
 // the firmware's own values means debounce, long-press and auto-repeat all run
 // at their real timings.
 export const KEY_ADC = Object.freeze({
-    center: 750,
-    up: 1060,
-    left: 1220,
-    right: 2000,
-    down: 2500,
+    center: 1615,
+    up: 2330,
+    left: 2540,
+    right: 3325,
+    down: 3820,
     none: 4095,
 });
 

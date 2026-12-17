@@ -36,9 +36,17 @@ void v2_display_hline(int x, int y, int w, v2_color_t color);
 void v2_display_vline(int x, int y, int h, v2_color_t color);
 void v2_display_dashed_hline(int x, int y, int w, int dash, int gap, v2_color_t color);
 void v2_display_pixel(int x, int y, v2_color_t color);
+// Brightest pixel in a framebuffer rectangle (particle transition tiles).
+v2_color_t v2_display_block_color(int x, int y, int w, int h);
+// Most frequent non-background pixel in a framebuffer rectangle; used by the
+// particle transition so light pages scatter their ink, not their background.
+v2_color_t v2_display_block_fg(int x, int y, int w, int h, v2_color_t bg);
 
 void v2_display_text(int x, int y, const char *text, int scale, v2_color_t color);
 void v2_display_text_center(int y, const char *text, int scale, v2_color_t color);
+// Draw text letter-spaced so it spans exactly w pixels starting at x.
+void v2_display_text_fit(int x, int y, int w, const char *text, int scale,
+                         v2_color_t color);
 void v2_display_text_right(int x_right, int y, const char *text, int scale, v2_color_t color);
 int v2_display_text_width(const char *text, int scale);
 int v2_display_text_width_stretch(const char *text, int pw);

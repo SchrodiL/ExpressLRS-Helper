@@ -110,8 +110,8 @@ function simStatus(text) {
 function simSceneOnScreen() {
   if (!simulator) return null;
   const scene = simulator.ex.sim_scene();
-  if (scene === 5) return 'device';            // SC_DEVICE
-  if (scene === 7) return `quick${simulator.ex.sim_quick_page()}`;  // SC_QUICK
+  if (scene === 0) return 'device';            // SC_DEVICE
+  if (scene === 2) return `quick${simulator.ex.sim_quick_page()}`;  // SC_QUICK
   return null;
 }
 
@@ -199,9 +199,11 @@ function renderSimulator() {
   try {
     if (!simulatorBooted) {
       simulator.boot(model.buildContainer());
-      // The firmware opens on a 1200 ms splash. Step past it so the first frame
-      // the user sees is the device page, not a blank splash.
+      // The firmware boots into forwarding/monitor mode; the editor's pages
+      // are the settings-mode pages, so step through the real confirmation
+      // dialog to enter settings mode before painting the first frame.
       simulator.step(1400);
+      enterSettingsMode();
       simulatorBooted = true;
     }
     const want = sceneIdToSimScene(activeSceneId);
@@ -238,6 +240,25 @@ function sceneIdToSimScene(sceneId) {
 }
 
 /*
+ * The firmware is first of all a CRSF2 bridge: it boots into forwarding/monitor
+ * mode, and the theme's pages live in settings mode. Enter settings mode the
+ * way a user does: long-press CENTER to open the confirmation dialog, wait for
+ * its particle transition, then confirm with a tap. Returns false when the
+ * dialog never appeared (the caller then asks for a fresh boot).
+ */
+function enterSettingsMode() {
+  if (!simulator) return false;
+  if (simulator.ex.sim_monitor_mode() === 0) return true;
+  const SC_MODE_CONFIRM = 15;
+  simulator.longPress('center', simulator.now + 20);
+  simulator.step(simulator.now + 20 + 900 + 700);
+  if (simulator.ex.sim_scene() !== SC_MODE_CONFIRM) return false;
+  simulator.press('center', simulator.now + 20);
+  simulator.step(simulator.now + 20 + 120 + 700);
+  return simulator.ex.sim_monitor_mode() === 0;
+}
+
+/*
  * Walk to a scene with LEFT/RIGHT. Returns true when the firmware actually shows
  * the target afterwards; the caller treats false as "needs a fresh boot".
  *
@@ -249,6 +270,8 @@ function sceneIdToSimScene(sceneId) {
 function navigateToScene(target) {
   const SETTLE = 260;
   let guard = 0;
+
+  if (!enterSettingsMode()) return false;
 
   while (simSceneOnScreen() !== 'device' && guard++ < 12) {
     simulator.press('left', simulator.now + 20);

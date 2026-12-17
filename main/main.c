@@ -1,8 +1,10 @@
-#include "board.h"
+#include "log_gate.h"
 
-// The actual entry point lives in main/legacy or main/v2, selected at build
-// time (BOARD=LEGACY / BOARD=V2) so the two boards never share board code.
+// Board entry point (main/v2/v2_main.c).
+void v2_app_main(void);
+
 void app_main(void)
 {
-    board_app_main();
+    log_gate_start();
+    v2_app_main();
 }

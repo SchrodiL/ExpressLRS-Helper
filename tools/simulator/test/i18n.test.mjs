@@ -41,7 +41,8 @@ test('every translated scene id has a label', () => {
   setLang('en');
   const ids = [
     'device', 'quick0', 'quick1', 'quick2', 'quick3', 'quick4', 'quick5',
-    'model', 'binding', 'profile', 'monHome', 'monStats', 'monChannels', 'monRaw',
+    'model', 'binding', 'profile', 'tlmLink', 'tlmBattery', 'tlmChannels',
+    'tlmGps', 'tlmAttitude', 'tlmMonitor', 'about',
   ];
   for (const id of ids) {
     assert.notEqual(t(`scene_${id}`), `scene_${id}`, id);

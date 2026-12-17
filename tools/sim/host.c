@@ -113,11 +113,11 @@ int gpio_set_pull_mode(gpio_num_t p, gpio_pull_mode_t m) { (void)p; (void)m; ret
  * The five-way ladder, in raw ADC counts, from main/v2/v2_key.c. KEY_NONE is
  * the idle level the 10k pull-up produces.
  */
-#define KEY_UP 1060
-#define KEY_LEFT 1220
-#define KEY_RIGHT 2000
-#define KEY_DOWN 2500
-#define KEY_CENTER 750
+#define KEY_UP 2330
+#define KEY_LEFT 2540
+#define KEY_RIGHT 3325
+#define KEY_DOWN 3820
+#define KEY_CENTER 1615
 #define KEY_NONE 4095
 
 /*
@@ -246,15 +246,47 @@ static crsf_status_t s_status;
 static crsf_link_stats_t s_link;
 static crsf_monitor_t s_mon;
 static crsf_elrs_status_t s_elrs;
+static crsf_telemetry_t s_tlm;
 static uint8_t s_model_id = 12;
 
 esp_err_t crsf_driver_init(void) { return ESP_OK; }
 const crsf_status_t *crsf_driver_get_status(void) { return &s_status; }
 void crsf_driver_get_status_snapshot(crsf_status_t *out) { *out = s_status; }
 QueueHandle_t crsf_driver_get_event_queue(void) { return NULL; }
-void crsf_driver_get_link_stats_snapshot(crsf_link_stats_t *out) { *out = s_link; }
-void crsf_driver_get_monitor_snapshot(crsf_monitor_t *out) { *out = s_mon; }
-void crsf_driver_get_elrs_status_snapshot(crsf_elrs_status_t *out) { *out = s_elrs; }
+void crsf_driver_get_link_stats_snapshot(crsf_link_stats_t *out)
+{
+    *out = s_link;
+    /* The fake module keeps reporting, so a live fixture never goes stale. */
+    if (out->valid) out->last_tick = xTaskGetTickCount();
+}
+void crsf_driver_get_monitor_snapshot(crsf_monitor_t *out)
+{
+    *out = s_mon;
+    const TickType_t now = xTaskGetTickCount();
+    out->last_radio_tick = now;
+    out->last_module_tick = now;
+    if (out->channels_valid) out->channels_tick = now;
+}
+void crsf_driver_get_elrs_status_snapshot(crsf_elrs_status_t *out)
+{
+    *out = s_elrs;
+    if (out->valid) out->last_tick = xTaskGetTickCount();
+}
+void crsf_driver_get_telemetry_snapshot(crsf_telemetry_t *out)
+{
+    if (!out) return;
+    *out = s_tlm;
+    const TickType_t now = xTaskGetTickCount();
+    if (out->battery.valid) out->battery.last_tick = now;
+    if (out->cells.valid) out->cells.last_tick = now;
+    if (out->gps.valid) out->gps.last_tick = now;
+    if (out->gps_time.valid) out->gps_time.last_tick = now;
+    if (out->attitude.valid) out->attitude.last_tick = now;
+    if (out->flight_mode.valid) out->flight_mode.last_tick = now;
+}
+/* Forwarding-mode bridge link: the simulator has no RMT/UART bridge to put in
+ * settings mode, so the switch is a no-op here. */
+void v2_bridge_set_settings_mode(bool enable) { (void)enable; }
 uint8_t crsf_driver_get_model_id(void) { return s_model_id; }
 void crsf_driver_send_model_id(uint8_t m) { s_model_id = m; }
 void crsf_driver_set_listen_only(bool e) { (void)e; }
@@ -370,16 +402,50 @@ void sim_boot(void)
     s_link.downlink_lq = 100;
     s_link.downlink_rssi = 58;
     s_link.uplink_snr = 9;
+    s_link.downlink_snr = 8;
+    s_link.active_antenna = 0;
     s_link.rf_mode = 7;
     s_link.tx_power = 4;
     s_link.last_tick = 0;
+    s_mon.radio_frames = 1200;
+    s_mon.module_frames = 2400;
     s_mon.total_frames = 1;
     s_mon.channels_valid = true;
     for (int i = 0; i < CRSF_CHANNELS_COUNT; i++) {
-        s_mon.channels[i] = 992;
+        s_mon.channels[i] = (uint16_t)(172 + ((i * 277 + 300) % 1640));
     }
     s_elrs.valid = true;
     s_elrs.connected = true;
+    s_elrs.pkts_good = 100;
+    /* A plausible telemetry stream so the monitor pages show real values. */
+    memset(&s_tlm, 0, sizeof(s_tlm));
+    s_tlm.battery.valid = true;
+    s_tlm.battery.voltage_dv = 123;
+    s_tlm.battery.current_da = 12;
+    s_tlm.battery.capacity_mah = 345;
+    s_tlm.battery.remaining_pct = 85;
+    s_tlm.cells.valid = true;
+    s_tlm.cells.cell_count = 4;
+    s_tlm.gps.valid = true;
+    s_tlm.gps.latitude = 31230400 * 10;   /* 31.23040 deg */
+    s_tlm.gps.longitude = 121473500 * 10; /* 121.47350 deg */
+    s_tlm.gps.satellites = 12;
+    s_tlm.gps.altitude = 1000 + 123;
+    s_tlm.gps.groundspeed = 456;
+    s_tlm.gps.heading = 27450;
+    s_tlm.gps_time.valid = true;
+    s_tlm.gps_time.year = 2026;
+    s_tlm.gps_time.month = 12;
+    s_tlm.gps_time.day = 18;
+    s_tlm.gps_time.hour = 10;
+    s_tlm.gps_time.minute = 30;
+    s_tlm.gps_time.second = 15;
+    s_tlm.attitude.valid = true;
+    s_tlm.attitude.pitch = 520;
+    s_tlm.attitude.roll = -340;
+    s_tlm.attitude.yaw = 12345;
+    s_tlm.flight_mode.valid = true;
+    strcpy(s_tlm.flight_mode.mode, "ANGLE");
 
     /* Same boot order as v2_main.c: assets, theme, font, then the UI. Without
      * v2_theme_init() the palette is zero-initialised, and with the UI reading
@@ -499,6 +565,10 @@ int sim_quick_row(void) { return (int)v2_ui_current_quick_row(); }
 /* 1 while the page dissolve is still revealing the new scene. */
 __attribute__((export_name("sim_slide_active")))
 int sim_slide_active(void) { return (int)v2_ui_slide_active(); }
+
+/* 1 while the UI is in forwarding/monitor mode, 0 in settings mode. */
+__attribute__((export_name("sim_monitor_mode")))
+int sim_monitor_mode(void) { return (int)v2_ui_monitor_mode(); }
 
 /* The layout the firmware resolved from the theme (0 classic, 1 ELRS). */
 __attribute__((export_name("sim_ui_style")))

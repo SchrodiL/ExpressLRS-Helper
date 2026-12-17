@@ -67,6 +67,9 @@ static const uint8_t s_font_bar[5] = {0x00, 0x00, 0x7F, 0x00, 0x00};
 static const uint8_t s_font_bang[5] = {0x00, 0x00, 0x5F, 0x00, 0x00};
 static const uint8_t s_font_query[5] = {0x02, 0x01, 0x51, 0x09, 0x06};
 static const uint8_t s_font_caret[5] = {0x04, 0x02, 0x01, 0x02, 0x04};
+// Stacked "H over Z" unit in one glyph cell: packet-rate values such as
+// "500Hz" keep the same font scale as the other option values.
+static const uint8_t s_font_hz[5] = {0x57, 0x72, 0x72, 0x52, 0x57};
 
 /* Returns the built-in glyph for c (blank for characters with no entry). */
 static inline const uint8_t *glyph_for_char(char c)
@@ -89,6 +92,7 @@ static inline const uint8_t *glyph_for_char(char c)
 	case '!': return s_font_bang;
 	case '?': return s_font_query;
 	case '^': return s_font_caret;
+case '~': return s_font_hz;
 	default: break;
 	}
 	if (c >= 'A' && c <= 'Z') {

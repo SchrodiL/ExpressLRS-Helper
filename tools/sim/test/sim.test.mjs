@@ -1,8 +1,12 @@
-// Smoke test for the shipped ui.wasm: boot, step, press keys, read the panel.
+// Smoke tests for the shipped ui.wasm: boot, step, press keys, read the panel.
 //
 // This is the gate the whole design rests on, so it asserts against behaviour a
-// broken build cannot fake: a black screen after boot, a panel that never
+// broken build cannot fake: a blank screen after boot, a panel that never
 // changes when keys are pressed, or a stack that drifts all fail.
+//
+// The firmware boots into the CRSF2 bridge's forwarding/monitor mode (home page
+// plus six telemetry pages) and enters the settings pages only after the
+// long-press CENTER confirmation dialog. These tests drive both.
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -51,14 +55,54 @@ async function boot() {
 }
 
 // The five-way ladder values from main/v2/v2_key.c's calibration table.
-const KEY = { center: 750, up: 1060, left: 1220, right: 2000, down: 2500 };
+const KEY = { center: 1615, up: 2330, left: 2540, right: 3325, down: 3820 };
 
-test('the firmware boots and draws a real screen', async () => {
+const SC = {
+    DEVICE: 0, MODEL: 1, QUICK: 2, BINDING: 3, KEYPAD: 4,
+    WIFI: 9, BLE: 10, OTA_WIFI: 11, PROFILE: 12,
+    MODE_CONFIRM: 15, TLM_LINK: 16, TLM_MON: 21, ABOUT: 22,
+};
+
+/*
+ * Small driver with absolute virtual time. A short CENTER press is emitted by
+ * the firmware's key task on release (so a hold can be distinguished from a
+ * tap); every transition gets time to finish before the next assertion.
+ */
+function driver(ex, step) {
+    let t = 1400;
+    step(t);
+    const now = () => t;
+    const advance = (ms) => { t += ms; step(t); };
+    const tap = (key, hold = 120) => {
+        ex.sim_add_press(t + 30, hold, KEY[key]);
+        t += 30 + hold + 260;
+        step(t);
+    };
+    const pressAndSettle = (key, hold, settle) => {
+        ex.sim_add_press(t + 30, hold, KEY[key]);
+        t += 30 + hold + settle;
+        step(t);
+    };
+    return { now, advance, tap, pressAndSettle };
+}
+
+/* Long-press CENTER, wait for the dialogue, confirm with a tap. */
+function enterSettings(ex, d) {
+    d.pressAndSettle('center', 950, 700);
+    assert.equal(ex.sim_scene(), SC.MODE_CONFIRM,
+        'long CENTER must open the confirmation dialog');
+    d.pressAndSettle('center', 120, 700);
+    assert.equal(ex.sim_monitor_mode(), 0, 'CONFIRM must enter settings mode');
+}
+
+test('the firmware boots into the monitor home page and draws a real screen', async () => {
     const { ex, step, panel } = await boot();
     ex.sim_boot();
     ex.sim_clear_script();
-    step(2000);   // past the 1200 ms splash
+    step(2000);
 
+    assert.equal(ex.sim_scene(), SC.DEVICE);
+    assert.equal(ex.sim_monitor_mode(), 1, 'the bridge boots into monitor mode');
     const px = panel();
     const lit = px.reduce((n, v) => n + (v !== 0 ? 1 : 0), 0);
     assert.ok(lit > 1000, `expected a drawn screen, got ${lit} lit pixels`);
@@ -68,55 +112,72 @@ test('the firmware boots and draws a real screen', async () => {
 test('the panel is black before v2_theme_init runs', async () => {
     // Guards the failure mode that colour support introduced: with the palette
     // zeroed, background and text collapse to the same value.
-    const { ex, step, panel } = await boot();
+    const { ex, step } = await boot();
     ex.sim_boot();
     ex.sim_clear_script();
     step(2000);
     assert.ok(ex.sim_page_count() > 0, 'the default theme must be installed at boot');
 });
 
-test('every key changes the screen', async () => {
-    const runs = {};
-    for (const [name, adc] of Object.entries(KEY)) {
-        const { ex, step, panel, hash } = await boot();
-        ex.sim_boot();
-        ex.sim_clear_script();
-        step(1500);                        // leave the splash
-        const before = hash(panel());
-        ex.sim_add_press(1500, 300, adc);
-        step(3000);
-        const after = hash(panel());
-        assert.notEqual(after, before, `${name} did not change the panel`);
-        runs[name] = after;
-    }
-    // Two different keys must not produce the same screen.
-    const distinct = new Set(Object.values(runs));
-    assert.equal(distinct.size, Object.keys(runs).length,
-        'different keys produced identical screens');
+test('the monitor ring steps through the telemetry pages and About', async () => {
+    const { ex, step, panel, hash } = await boot();
+    ex.sim_boot();
+    ex.sim_clear_script();
+    const d = driver(ex, step);
+
+    const home = hash(panel());
+    d.tap('right');
+    assert.equal(ex.sim_scene(), SC.TLM_LINK, 'RIGHT from home opens the first telemetry page');
+    const link = hash(panel());
+    d.tap('right');
+    assert.equal(ex.sim_scene(), SC.TLM_LINK + 1, 'RIGHT steps forward through the ring');
+    d.tap('left');
+    assert.equal(ex.sim_scene(), SC.TLM_LINK, 'LEFT steps back');
+    d.tap('left');
+    assert.equal(ex.sim_scene(), SC.DEVICE, 'LEFT returns to the monitor home');
+
+    d.tap('up');
+    assert.equal(ex.sim_scene(), SC.ABOUT, 'UP on a monitor page opens About');
+    const about = hash(panel());
+    d.tap('down');
+    assert.equal(ex.sim_scene(), SC.DEVICE, 'DOWN closes About back to where it was opened');
+    assert.ok(new Set([home, link, about]).size === 3, 'pages must not look identical');
+});
+
+test('long CENTER opens the confirmation dialog and CONFIRM enters settings mode', async () => {
+    const { ex, step, panel, hash } = await boot();
+    ex.sim_boot();
+    ex.sim_clear_script();
+    const d = driver(ex, step);
+    const before = hash(panel());
+
+    enterSettings(ex, d);
+    assert.equal(ex.sim_scene(), SC.DEVICE);
+    assert.notEqual(hash(panel()), before,
+        'the settings device page should differ from the monitor home page');
+
+    d.tap('right');
+    assert.equal(ex.sim_scene(), SC.QUICK, 'RIGHT from the settings device page opens a quick page');
+    const page = ex.sim_quick_page();
+    assert.ok(page >= 0 && page < 6, `expected a quick page id, got ${page}`);
 });
 
 test('a held key auto-repeats, and releasing stops it', async () => {
     const { ex, step } = await boot();
     ex.sim_boot();
     ex.sim_clear_script();
-    ex.sim_load_params();
-    step(2000);                              // past the 1200 ms splash
-    assert.equal(ex.sim_scene(), 5, 'expected the device page after boot');
+    const d = driver(ex, step);
+    enterSettings(ex, d);
+    d.tap('right');
+    assert.equal(ex.sim_scene(), SC.QUICK, 'expected the quick scene');
+    assert.ok(ex.sim_quick_row() >= 0);
 
-    // A quick RIGHT tap opens the first quick page. LEFT/RIGHT act on press
-    // only in the firmware, so this must not be mistaken for a repeat.
-    ex.sim_add_press(2000, 120, KEY.right);
-    step(2400);
-    assert.equal(ex.sim_scene(), 7, `expected the quick scene, got ${ex.sim_scene()}`);
-    const page = ex.sim_quick_page();
-    assert.ok(page >= 0 && page < 6, `expected a quick page id, got ${page}`);
-
-    // Hold the stick down. The firmware sees one continuous level: PRESS after
-    // three debounce samples, then REPEAT after 500 ms and every 140 ms.
+    // Hold DOWN. The firmware sees one continuous level: PRESS after debounce,
+    // then REPEAT after 500 ms and every 140 ms.
     ex.sim_key_down(KEY.down);
     const rows = [];
-    for (let t = 2420; t <= 3400; t += 20) {
-        step(t);
+    for (let i = 0; i < 60; i++) {
+        d.advance(20);
         rows.push(ex.sim_quick_row());
     }
     let changes = 0;
@@ -127,15 +188,15 @@ test('a held key auto-repeats, and releasing stops it', async () => {
 
     // Release. The same key must stop moving the selection.
     ex.sim_key_up();
+    d.advance(20);
     const settled = ex.sim_quick_row();
     const checkedAt = [];
-    for (let t = 3500; t <= 4600; t += 20) {
-        step(t);
-        if (ex.sim_quick_row() !== settled) checkedAt.push(t);
+    for (let i = 0; i < 60; i++) {
+        d.advance(20);
+        if (ex.sim_quick_row() !== settled) checkedAt.push(i);
     }
     assert.deepEqual(checkedAt, [], 'the selection kept moving after the key was released');
 });
-
 
 test('stepping does not leak the wasm stack', async () => {
     const { ex, step } = await boot();

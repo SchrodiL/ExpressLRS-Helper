@@ -1,25 +1,26 @@
 // ELRS submenu pages and actions, driven through the shipped wasm.
 //
-// The ELRS layout originally covered only the device, quick and model pages.
-// Everything reached from them (binding, keypad, profiles, WiFi/BLE, OTA,
-// monitor) fell back to the classic dark layout, and the simulator's stubs made
-// those submenus misbehave: a saved profile stayed EMPTY (NVS always NOT_FOUND),
-// BIND answered NOT AVAILABLE (no BIND command), and the WiFi status page
-// dropped out after 1.5 s (the command never reported "executing").
-//
-// These tests pin the finished theme AND those actions:
-//   - every submenu paints the ELRS header bar, an accent count and a hint row,
+// The ELRS layout covers every page: the monitor ring (home + six telemetry
+// pages), About, the mode-confirm dialog and every settings submenu (binding,
+// keypad, profiles, WiFi/BLE, OTA, model, quick). These tests pin both the
+// theme and the actions behind those pages:
+//   - every page paints the ELRS header bar, an accent count and a hint row,
 //     with no pixels outside the panel;
+//   - the monitor ring steps through the six telemetry pages and wraps, UP
+//     opens About and DOWN closes it, and long CENTER opens the mode dialog;
 //   - a profile saved on the Confirm page shows up in its slot and list, and
 //     Apply runs to completion and returns to the list;
 //   - BIND gives animated feedback that clears again;
 //   - the 4.1 UID path opens the keypad, types digits, sends the phrase, and
 //     RTN deletes then leaves;
 //   - the WiFi and BLE status pages lock while the mode runs and OK STOP leaves;
-//   - the OTA hotspot opens after the idle window, shows upload progress and
-//     closes on OK;
-//   - the monitor pages take the ELRS header;
+//   - holding DOWN for 5 s on the monitor home page opens the OTA confirm and
+//     CONFIRM opens the hotspot page, which shows upload progress and closes on OK;
 //   - classic submenus do not get the ELRS header bar.
+//
+// The firmware boots into the bridge's forwarding/monitor mode; tests that
+// need the settings pages enter settings mode through the real long-press
+// CENTER confirmation dialog first.
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -42,11 +43,14 @@ const { packTheme, UI_STYLE } = await import(base + 'theme-format.js');
 const PANEL = 0x0841;
 const ACCENT = 0xfb20;
 
-const ADC = { up: 1060, left: 1220, right: 2000, down: 2500, center: 750 };
+// main/v2/v2_key.c's ladder calibration (2026-12-17 bridge board).
+const ADC = { up: 2330, left: 2540, right: 3325, down: 3820, center: 1615 };
 const SC = {
-    DEVICE: 5, MODEL: 6, QUICK: 7, BINDING: 8, KEYPAD: 9,
-    WIFI: 14, BLE: 15, OTA_WIFI: 16, PROFILE: 17, PROFILE_SLOT: 18,
-    PROFILE_CONFIRM: 19, MON_HOME: 20, MON_DEVICE: 24,
+    DEVICE: 0, MODEL: 1, QUICK: 2, BINDING: 3, KEYPAD: 4,
+    WIFI: 9, BLE: 10, OTA_WIFI: 11, PROFILE: 12, PROFILE_SLOT: 13,
+    PROFILE_CONFIRM: 14, MODE_CONFIRM: 15,
+    TLM_LINK: 16, TLM_BAT: 17, TLM_CH: 18, TLM_GPS: 19, TLM_ATT: 20,
+    TLM_MON: 21, ABOUT: 22,
 };
 
 function container(style, quickRowOrder = [0, 1, 2]) {
@@ -64,15 +68,14 @@ function container(style, quickRowOrder = [0, 1, 2]) {
 
 /*
  * Boot the simulator in the requested configuration and return a small driver
- * with absolute-time taps. Options:
+ * with absolute-time presses. Options:
  *   style          UI_STYLE.elrs (default) or .classic
  *   uid            pretend the module is ELRS 4.1 and exposes a UID
- *   monitor        boot with SW3 in monitor position (GPIO7 low)
  *   connected      false unplugs the fake module
  *   quickRowOrder  theme row order (e.g. [0,1,4] to expose BLE JOYSTICK)
  */
-async function boot({ style = UI_STYLE.elrs, uid = false, monitor = false,
-                      connected = true, quickRowOrder = [0, 1, 2] } = {}) {
+async function boot({ style = UI_STYLE.elrs, uid = false, connected = true,
+                      quickRowOrder = [0, 1, 2] } = {}) {
     const { instance } = await WebAssembly.instantiate(readFileSync(WASM), imports);
     const ex = instance.exports;
     const step = (ms) => {
@@ -80,9 +83,6 @@ async function boot({ style = UI_STYLE.elrs, uid = false, monitor = false,
         try { ex.sim_run(ms); } catch (e) { if (!(e instanceof Budget)) throw e; }
         finally { ex.__stack_pointer.value = sp; }
     };
-    if (monitor) {
-        ex.sim_set_monitor(1);
-    }
     ex.sim_boot();
     ex.sim_clear_script();
     const blob = container(style, quickRowOrder);
@@ -102,13 +102,29 @@ async function boot({ style = UI_STYLE.elrs, uid = false, monitor = false,
     let t = 0;
     const advanceTo = (ms) => { step(ms); t = ms; };
     const advance = (ms) => { t += ms; step(t); };
+    const pressAndSettle = (adc, hold, settle) => {
+        ex.sim_add_press(t + 30, hold, adc);
+        t += 30 + hold + settle;
+        step(t);
+    };
     const tap = (adc, hold = 120) => {
         const at = t + 50;
         ex.sim_add_press(at, hold, adc);
         t = at + hold + 260;
         step(t);
     };
-    return { ex, step, panel, advanceTo, advance, tap, scene: () => ex.sim_scene() };
+    /* Long-press CENTER, confirm ENTER SETUP, wait for the particle transition. */
+    const enterSettings = () => {
+        pressAndSettle(ADC.center, 950, 800);
+        assert.equal(ex.sim_scene(), SC.MODE_CONFIRM,
+            'long CENTER must open the confirmation dialog');
+        pressAndSettle(ADC.center, 120, 800);
+        assert.equal(ex.sim_monitor_mode(), 0, 'CONFIRM must enter settings mode');
+    };
+    return {
+        ex, step, panel, advanceTo, advance, tap, pressAndSettle, enterSettings,
+        scene: () => ex.sim_scene(),
+    };
 }
 
 const diffPixels = (a, b) => {
@@ -167,10 +183,44 @@ function assertElrsChrome(px, name, { hint = true, edge = true, accent = true } 
     }
 }
 
+test('the monitor ring, About and the mode dialog paint the ELRS layout', async () => {
+    const s = await boot();
+    s.advanceTo(1500);
+    assert.equal(s.scene(), SC.DEVICE);
+    assert.equal(s.ex.sim_monitor_mode(), 1, 'the bridge boots into monitor mode');
+    assertElrsChrome(s.panel(), 'monitor home', { hint: false });
+
+    const names = ['link stats', 'battery', 'channels', 'gps', 'attitude', 'monitor'];
+    const expected = [SC.TLM_LINK, SC.TLM_BAT, SC.TLM_CH, SC.TLM_GPS, SC.TLM_ATT, SC.TLM_MON];
+    for (let i = 0; i < expected.length; i++) {
+        s.tap(ADC.right);
+        assert.equal(s.scene(), expected[i], `RIGHT should reach the ${names[i]} page`);
+        assertElrsChrome(s.panel(), names[i]);
+    }
+    s.tap(ADC.right);
+    assert.equal(s.scene(), SC.DEVICE, 'the monitor ring must wrap back to the home page');
+
+    s.tap(ADC.up);
+    assert.equal(s.scene(), SC.ABOUT, 'UP on a monitor page opens About');
+    assertElrsChrome(s.panel(), 'about', { hint: false, accent: false });
+    s.tap(ADC.down);
+    assert.equal(s.scene(), SC.DEVICE, 'DOWN closes About back to the monitor home');
+
+    // Long CENTER opens the mode confirmation; LEFT cancels without leaving
+    // monitor mode.
+    s.pressAndSettle(ADC.center, 950, 800);
+    assert.equal(s.scene(), SC.MODE_CONFIRM);
+    assertElrsChrome(s.panel(), 'mode confirm');
+    s.tap(ADC.left);
+    assert.equal(s.scene(), SC.DEVICE);
+    assert.equal(s.ex.sim_monitor_mode(), 1, 'cancelling the dialog must stay in monitor mode');
+});
+
 test('every reachable ELRS submenu paints the ELRS header, accent and hints', async () => {
     {
         const s = await boot();
         s.advanceTo(1500);
+        s.enterSettings();
         s.tap(ADC.down);
         assert.equal(s.scene(), SC.BINDING);
         assertElrsChrome(s.panel(), 'binding');
@@ -178,6 +228,7 @@ test('every reachable ELRS submenu paints the ELRS header, accent and hints', as
     {
         const s = await boot();
         s.advanceTo(1500);
+        s.enterSettings();
         s.tap(ADC.up);
         assert.equal(s.scene(), SC.PROFILE);
         assertElrsChrome(s.panel(), 'profile list');
@@ -191,6 +242,7 @@ test('every reachable ELRS submenu paints the ELRS header, accent and hints', as
     {
         const s = await boot({ uid: true });
         s.advanceTo(1500);
+        s.enterSettings();
         s.tap(ADC.down);
         assert.equal(s.scene(), SC.BINDING);
         assertElrsChrome(s.panel(), 'binding (4.1 UID)');
@@ -202,6 +254,7 @@ test('every reachable ELRS submenu paints the ELRS header, accent and hints', as
     {
         const s = await boot();
         s.advanceTo(1500);
+        s.enterSettings();
         for (let i = 0; i < 5; i++) s.tap(ADC.right);
         assert.equal(s.scene(), SC.QUICK);
         assert.equal(s.ex.sim_quick_page(), 4);
@@ -214,6 +267,7 @@ test('every reachable ELRS submenu paints the ELRS header, accent and hints', as
     {
         const s = await boot({ quickRowOrder: [0, 1, 4] });
         s.advanceTo(1500);
+        s.enterSettings();
         for (let i = 0; i < 5; i++) s.tap(ADC.right);
         s.tap(ADC.down);
         s.tap(ADC.down);
@@ -224,31 +278,22 @@ test('every reachable ELRS submenu paints the ELRS header, accent and hints', as
         assertElrsChrome(s.panel(), 'ble');
     }
     {
+        // OTA: hold DOWN 5 s on the monitor home page, then confirm.
         const s = await boot({ connected: false });
         s.advanceTo(1500);
-        s.advanceTo(62500);
+        s.pressAndSettle(ADC.down, 5400, 800);
+        assert.equal(s.scene(), SC.MODE_CONFIRM, 'a 5 s DOWN hold opens the OTA dialog');
+        assertElrsChrome(s.panel(), 'ota confirm');
+        s.pressAndSettle(ADC.center, 120, 800);
         assert.equal(s.scene(), SC.OTA_WIFI);
         assertElrsChrome(s.panel(), 'ota wifi');
-    }
-    {
-        const s = await boot({ monitor: true });
-        s.advanceTo(1500);
-        assert.equal(s.scene(), SC.MON_HOME);
-        // The monitor bodies are the classic data pages (full-width rules are
-        // part of them); only the header and accent checks apply.
-        assertElrsChrome(s.panel(), 'monitor home', { hint: false, edge: false });
-        for (const expected of [21, 22, 23, 24]) {
-            s.tap(ADC.down);
-            assert.equal(s.scene(), expected);
-            assertElrsChrome(s.panel(), `monitor ${expected}`,
-                { hint: false, edge: false, accent: expected === 24 });
-        }
     }
 });
 
 test('the saved profile shows in its slot and list, and apply finishes', async () => {
     const s = await boot();
     s.advanceTo(1500);
+    s.enterSettings();
     s.tap(ADC.up);
     assert.equal(s.scene(), SC.PROFILE);
     const emptyList = s.panel();
@@ -299,6 +344,7 @@ test('the saved profile shows in its slot and list, and apply finishes', async (
 test('BIND gives animated feedback and the flash clears', async () => {
     const s = await boot();
     s.advanceTo(1500);
+    s.enterSettings();
     s.tap(ADC.down);
     assert.equal(s.scene(), SC.BINDING);
     // The value chip of the Bind row is filled and pulsing while the bind
@@ -324,6 +370,7 @@ test('BIND gives animated feedback and the flash clears', async () => {
 test('the UID path opens the keypad, types, sends, and RTN deletes and leaves', async () => {
     const s = await boot({ uid: true });
     s.advanceTo(1500);
+    s.enterSettings();
     s.tap(ADC.down);
     assert.equal(s.scene(), SC.BINDING);
     s.tap(ADC.right);
@@ -364,6 +411,7 @@ test('the UID path opens the keypad, types, sends, and RTN deletes and leaves', 
 test('the WiFi status page locks, stays animated, and OK STOP returns to the quick page', async () => {
     const s = await boot();
     s.advanceTo(1500);
+    s.enterSettings();
     for (let i = 0; i < 5; i++) s.tap(ADC.right);
     s.tap(ADC.center);
     assert.equal(s.scene(), SC.WIFI);
@@ -390,6 +438,7 @@ test('the WiFi status page locks, stays animated, and OK STOP returns to the qui
 test('the BLE gamepad page is animated, stays locked, and OK STOP leaves it', async () => {
     const s = await boot({ quickRowOrder: [0, 1, 4] });
     s.advanceTo(1500);
+    s.enterSettings();
     for (let i = 0; i < 5; i++) s.tap(ADC.right);
     s.tap(ADC.down);
     s.tap(ADC.down);
@@ -408,12 +457,14 @@ test('the BLE gamepad page is animated, stays locked, and OK STOP leaves it', as
     assert.equal(s.ex.sim_quick_page(), 4);
 });
 
-test('the OTA hotspot opens after the idle window, shows progress, and closes on OK', async () => {
+test('the OTA hotspot opens from a 5 s DOWN hold, shows progress, and closes on OK', async () => {
     const s = await boot({ connected: false });
     s.advanceTo(1500);
     assert.equal(s.scene(), SC.DEVICE, 'an unplugged module should still show the device page');
-    s.advanceTo(62500);
-    assert.equal(s.scene(), SC.OTA_WIFI, 'the update hotspot page never opened');
+    s.pressAndSettle(ADC.down, 5400, 800);
+    assert.equal(s.scene(), SC.MODE_CONFIRM, 'holding DOWN for 5 s should open the OTA confirm dialog');
+    s.pressAndSettle(ADC.center, 120, 800);
+    assert.equal(s.scene(), SC.OTA_WIFI, 'CONFIRM should open the update hotspot page');
     const a = s.panel();
     s.advance(300);
     const b = s.panel();
@@ -426,13 +477,15 @@ test('the OTA hotspot opens after the idle window, shows progress, and closes on
     s.ex.sim_ota_set(-1, 0);
     s.advance(200);
     s.tap(ADC.center);
-    s.advance(400);
-    assert.equal(s.scene(), SC.DEVICE, 'OK CLOSE did not return to the device page');
+    s.advance(700);
+    assert.equal(s.scene(), SC.DEVICE, 'OK CLOSE did not return to the monitor home page');
+    assert.equal(s.ex.sim_monitor_mode(), 1, 'closing OTA must stay in monitor mode');
 });
 
 test('classic submenus do not get the ELRS header bar', async () => {
     const s = await boot({ style: UI_STYLE.classic });
     s.advanceTo(1400);
+    s.enterSettings();
     s.tap(ADC.down);
     assert.equal(s.scene(), SC.BINDING);
     const px = s.panel();

@@ -22,7 +22,6 @@ chat-export.jsonl
 # Build artifacts and directories
 **/build/
 build/
-build-v2/
 *.o
 *.a
 *.out

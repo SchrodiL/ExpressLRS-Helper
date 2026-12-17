@@ -101,7 +101,7 @@ test('addImage keeps a display name while the wire name stays ASCII', () => {
 test('assign writes the image namespace and the animation namespace', () => {
   const model = createThemeModel();
   const device = sceneIndexOf('device');
-  assert.equal(device, 5);
+  assert.equal(device, 0);
 
   assert.equal(model.assign('device', { image: 3 }), 3);
   assert.equal(model.sceneBg[device], 3);
@@ -124,11 +124,11 @@ test('assign writes the image namespace and the animation namespace', () => {
 
 test('all six quick pages map to the firmware QUICK scene', () => {
   const model = createThemeModel();
-  assert.equal(sceneIndexOf('quick0'), 7);
-  assert.equal(sceneIndexOf('quick5'), 7);
+  assert.equal(sceneIndexOf('quick0'), 2);
+  assert.equal(sceneIndexOf('quick5'), 2);
 
   model.assign('quick3', { image: 1 });
-  assert.equal(model.sceneBg[7], 1);
+  assert.equal(model.sceneBg[2], 1);
   assert.equal(model.sceneBgFor('quick0'), 1);
 });
 

@@ -42,24 +42,28 @@ export const QUICK_ROW_COUNTS = Object.freeze([3, 3, 3, 4, 5, 8]);
 
 /*
  * scene_bg/scene_dim are indexed by the firmware's scene_t. The editor only
- * exposes reachable pages; the six quick pages share SC_QUICK (7) because the
- * firmware has one QUICK scene and swaps its rows per carousel page.
+ * exposes reachable pages; the six quick pages share SC_QUICK (2) because the
+ * firmware has one QUICK scene and swaps its rows per carousel page. The
+ * forwarding-mode telemetry pages and About complete the firmware's scene list.
  */
 export const SCENE_INDEX = Object.freeze({
-  device: 5,
-  model: 6,
-  quick0: 7,
-  quick1: 7,
-  quick2: 7,
-  quick3: 7,
-  quick4: 7,
-  quick5: 7,
-  binding: 8,
-  profile: 17,
-  monHome: 20,
-  monStats: 21,
-  monChannels: 22,
-  monRaw: 23,
+  device: 0,
+  model: 1,
+  quick0: 2,
+  quick1: 2,
+  quick2: 2,
+  quick3: 2,
+  quick4: 2,
+  quick5: 2,
+  binding: 3,
+  profile: 12,
+  tlmLink: 16,
+  tlmBattery: 17,
+  tlmChannels: 18,
+  tlmGps: 19,
+  tlmAttitude: 20,
+  tlmMonitor: 21,
+  about: 22,
 });
 
 export const DEFAULT_COLORS = Object.freeze({
