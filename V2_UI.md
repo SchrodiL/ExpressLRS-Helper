@@ -118,8 +118,12 @@ UP/DOWN 翻页，LEFT 回 LINK，CENTER 进 SETTINGS。
   短按 CENTER 进模型页、UP 配置档、DOWN 绑定、LEFT/RIGHT 快速设置页）。再次长按 CENTER
   弹出 `EXITING SETUP` 确认页，确认后恢复转发并回到 `SC_DEVICE`。
 - CENTER 短按改为释放时触发，长按不会先触发页面动作。
-- 无任何链路活动且 60 s 无按键时（仅监视模式）仍会自动打开 OTA WiFi 热点，链路恢复或按
-  CENTER 关闭，关闭后回到 `SC_DEVICE`。
+- OTA 更新入口：监视模式设备首页（`SC_DEVICE`）长按 DOWN 5 s（`V2_OTA_HOLD_MS`）弹出
+  二次确认页 `ENTER OTA UPDATE`，与设置模式确认页共用 CONFIRM/EXIT 按钮与全屏粒子
+  消散/重组特效（UP/DOWN 切换选项、CENTER 确认、LEFT 取消；取消后粒子返回首页）。
+  确认后以粒子转场进入 OTA WiFi 页并打开热点；页面空闲时按 CENTER 关闭热点并粒子
+  返回首页，模块连接时也会自动退出热点。OTA WiFi 页面右下角显示橙色 `OTA` 标签
+  （与左下角状态灰字同为 1 倍字号）。上传期间页面锁定，完成后自动重启。
 
 ## 与参考的差异（受数据源限制）
 

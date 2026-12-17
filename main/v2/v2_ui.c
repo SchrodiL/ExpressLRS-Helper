@@ -71,9 +71,15 @@ typedef enum {
 
 #define MONITOR_TLM_PAGE_COUNT 6
 
+typedef enum {
+    MODE_CONFIRM_ENTER_SETUP = 0,
+    MODE_CONFIRM_EXIT_SETUP,
+    MODE_CONFIRM_OTA,
+} mode_confirm_kind_t;
+
 typedef struct {
     bool monitor;
-    bool mode_confirm_exit;   // true: leaving settings (reopen RC)
+    mode_confirm_kind_t mode_confirm_kind;
     scene_t mode_confirm_back; // scene restored when the dialog is cancelled
     uint8_t mode_confirm_sel;  // 0 = CONFIRM, 1 = EXIT
     uint8_t mode_confirm_from; // previous preselection, animates the ring
@@ -85,7 +91,9 @@ typedef struct {
     uint32_t last_poll_ms;
     uint32_t last_hist_ms;
     uint32_t last_fps_ms;
-    uint32_t last_input_ms;    // last key event, drives the OTA idle timer
+    uint32_t last_input_ms;    // last key event timestamp
+    bool ota_hold_active;      // monitor home: DOWN hold in progress
+    uint32_t ota_hold_ms;      // timestamp when DOWN was pressed
     bool prev_connected;       // module link edge detection
     scene_t ota_return_scene;  // page restored when the hotspot closes
     uint32_t ota_restart_ms;   // 0 = none; deadline to reboot after OTA
@@ -3766,6 +3774,7 @@ static void draw_ota_wifi(void)
     } else {
         v2_display_text(6, 127, "OK CLOSE", 1, V2_G2);
     }
+    v2_display_text_right(234, 127, "OTA", 1, V2_ORANGE);
     draw_toast();
 }
 
@@ -6026,9 +6035,13 @@ static void draw_mode_confirm(void)
     const int bx = 20;
     const int bw = 200;
 
-    v2_display_text_fit(bx, 17, bw,
-                        s.mode_confirm_exit ? "EXITING SETUP" : "ENTERING SETUP",
-                        2, V2_WHITE);
+    const char *title = "ENTERING SETUP";
+    if (s.mode_confirm_kind == MODE_CONFIRM_EXIT_SETUP) {
+        title = "EXITING SETUP";
+    } else if (s.mode_confirm_kind == MODE_CONFIRM_OTA) {
+        title = "ENTER OTA UPDATE";
+    }
+    v2_display_text_fit(bx, 17, bw, title, 2, V2_WHITE);
     const int bh = 34;
     const int by0 = 48;
     const int by1 = 88;
@@ -6463,35 +6476,40 @@ static void menu_enter(void)
     open_editor();
 }
 
-// Open the helper's update hotspot and lock the screen on its QR page. The
-// caller has already checked that no RF module is attached and the UI was
-// idle; a failed start waits for the next idle window.
-static void ota_scene_enter(uint32_t now)
+// Enter OTA mode from its confirmation page: start the hotspot, then run
+// the same particle dissolve/reassemble transition to the QR page.
+static void ota_scene_enter_from_confirm(void)
 {
-    s.ota_return_scene = s.scene;
-    if (s.ota_return_scene == SC_OTA_WIFI) {
-        s.ota_return_scene = SC_DEVICE;
-    }
     if (!ota_wifi_start()) {
         toast("WIFI FAILED");
-        s.last_input_ms = now;
         return;
     }
+    particle_capture();
+    s.ota_return_scene = s.mode_confirm_back;
+    if (s.ota_return_scene == SC_OTA_WIFI ||
+        s.ota_return_scene == SC_MODE_CONFIRM) {
+        s.ota_return_scene = SC_DEVICE;
+    }
     s.ota_restart_ms = 0;
-    scene_slide(SC_OTA_WIFI, 1, 1);
-    s.last_input_ms = now;
+    s.scene = SC_OTA_WIFI;
+    s.scene_ms = now_ms();
+    s.last_input_ms = now_ms();
+    particle_transition_start();
 }
 
 static void ota_scene_leave(void)
 {
     ota_wifi_stop();
     s.ota_restart_ms = 0;
+    particle_capture();
     scene_t back = s.ota_return_scene;
-    if (back == SC_OTA_WIFI) {
+    if (back == SC_OTA_WIFI || back == SC_MODE_CONFIRM) {
         back = SC_DEVICE;
     }
-    scene_slide(back, 1, -1);
+    s.scene = back;
+    s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
+    particle_transition_start();
 }
 
 static void enter_settings_mode(void)
@@ -6552,14 +6570,15 @@ static void leave_settings_mode(void)
     ESP_LOGI(TAG, "settings mode OFF (RC forwarding resumed)");
 }
 
-static void mode_confirm_open(bool exit_settings)
+static void mode_confirm_open(mode_confirm_kind_t kind)
 {
     particle_capture();
-    s.mode_confirm_exit = exit_settings;
+    s.mode_confirm_kind = kind;
     s.mode_confirm_back = s.scene;
     s.mode_confirm_sel = 0;
     s.mode_confirm_from = 0;
     s.mode_confirm_ms = 0;
+    s.ota_hold_active = false;
     s.scene = SC_MODE_CONFIRM;
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
@@ -6643,8 +6662,12 @@ static void handle_key(const v2_key_event_t *ev)
         }
         if (ev->key == V2_KEY_CENTER && press) {
             if (s.mode_confirm_sel == 0) {
+                if (s.mode_confirm_kind == MODE_CONFIRM_OTA) {
+                    ota_scene_enter_from_confirm();
+                    return;
+                }
                 particle_capture();
-                if (s.mode_confirm_exit) {
+                if (s.mode_confirm_kind == MODE_CONFIRM_EXIT_SETUP) {
                     leave_settings_mode();
                 } else {
                     enter_settings_mode();
@@ -6666,7 +6689,8 @@ static void handle_key(const v2_key_event_t *ev)
 
     // Long-press CENTER toggles settings mode from anywhere outside OTA.
     if (longp && ev->key == V2_KEY_CENTER) {
-        mode_confirm_open(!s.monitor);
+        mode_confirm_open(s.monitor ? MODE_CONFIRM_ENTER_SETUP
+                                    : MODE_CONFIRM_EXIT_SETUP);
         return;
     }
 
@@ -7049,6 +7073,23 @@ static void handle_key(const v2_key_event_t *ev)
     }
 
     if (s.monitor) {
+        if (ev->key == V2_KEY_DOWN) {
+            const uint32_t tnow = now_ms();
+            if (ev->evt == V2_KEY_EVT_PRESS && s.scene == SC_DEVICE) {
+                s.ota_hold_active = true;
+                s.ota_hold_ms = tnow;
+            } else if ((ev->evt == V2_KEY_EVT_REPEAT ||
+                        ev->evt == V2_KEY_EVT_LONG) &&
+                       s.ota_hold_active && s.scene == SC_DEVICE) {
+                if ((uint32_t)(tnow - s.ota_hold_ms) >= V2_OTA_HOLD_MS) {
+                    s.ota_hold_active = false;
+                    mode_confirm_open(MODE_CONFIRM_OTA);
+                }
+            } else if (ev->evt == V2_KEY_EVT_RELEASE) {
+                s.ota_hold_active = false;
+            }
+            return;
+        }
         if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
             monitor_page_step(ev->key == V2_KEY_RIGHT ? 1 : -1);
         } else if (ev->key == V2_KEY_UP && press) {
@@ -7282,6 +7323,7 @@ static void v2_ui_task(void *arg)
     s.last_hist_ms = now;
     s.last_fps_ms = now;
     s.last_input_ms = now;
+    s.ota_hold_active = false;
 
     while (1) {
         now = now_ms();
@@ -7302,9 +7344,9 @@ static void v2_ui_task(void *arg)
             poll_crsf(now);
         }
 
-        // Helper OTA hotspot: open after a minute with no module and no key
-        // input. A module connection closes it, unless an upload is running;
-        // an upload locks the page until it completes and the device reboots.
+        // Helper OTA hotspot: opened from the monitor home page confirm page.
+        // A module connection closes it, unless an upload is running; an
+        // upload locks the page until it completes and the device reboots.
         if (s.scene != SC_OTA_WIFI && ota_wifi_running()) {
             ota_wifi_stop();
         }
@@ -7319,15 +7361,11 @@ static void v2_ui_task(void *arg)
                 if (time_due(now, s.ota_restart_ms)) {
                     esp_restart();
                 }
-            } else if (s.status.connected && !ota_wifi_busy()) {
+            } else if (s.status.connected && !ota_wifi_busy() &&
+                       !s.particle_active) {
                 ota_scene_leave();
                 toast("MODULE CONNECTED");
             }
-        } else if (s.monitor && s.scene != SC_MODE_CONFIRM &&
-                   !s.status.connected &&
-                   !s.slide_active && !s.particle_active &&
-                   (uint32_t)(now - s.last_input_ms) >= V2_OTA_IDLE_MS) {
-            ota_scene_enter(now);
         }
 
         const bool val_anim =

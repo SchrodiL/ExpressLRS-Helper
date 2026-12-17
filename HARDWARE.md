@@ -173,8 +173,8 @@ FPC1：8P / 0.5 mm / 4 线 SPI，ST7789V 240×135。
      遥控侧 200 ms 无帧且模块还没应答过时，每 100 ms 连发 16 帧 ping 产生足够 RX 边沿，
      触发模块 ELRS autobaud 切到 3.75 Mbaud，应答后恢复每秒一帧。模块透传的电池
      （0x08）、GPS、遥测透传帧也会被动解析（见 CRSF2.md 第 7 节）。
-- UI 固定为 `SC_DEVICE` 主界面，60 s 无任何链路且无按键
-  时打开 OTA WiFi 热点；检测到任一链路活动会关闭热点。
+- UI 固定为 `SC_DEVICE` 主界面；监视首页长按 DOWN 5 s 并确认 `ENTER OTA UPDATE`
+  后以粒子转场进入 OTA WiFi 页并打开热点，页面空闲时按 CENTER 关闭或检测到模块连接时自动退出。
 - 日志（`read` 打开）每 3 s 输出一行 `BRG r= ev= bad= fwd= fail= m= crc= tx=
   tf= drop= per= q=`：两侧有效帧数、RMT 收到的突发数与解码失败数、转发失败、
   模块帧/CRC 错、回传发送数、回传队列丢弃、学习到的周期和队列长度。
