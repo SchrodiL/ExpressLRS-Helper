@@ -181,11 +181,10 @@ h1 {
 h1::before {
   content: "";
   flex: 0 0 auto;
-  width: 12px;
+  width: 11px;
   height: 19px;
   background: var(--accent);
   transform: skewX(-18deg);
-  box-shadow: 6px 0 0 var(--amber);
 }
 
 h2 {
@@ -252,40 +251,12 @@ h2::after {
   background: repeating-linear-gradient(-45deg, var(--accent) 0 6px, #000000 6px 12px);
 }
 
-/* Fictional-HUD radar reticle: decorative, slow sweep, no text. */
-.topbar::after {
-  content: "";
-  position: absolute;
-  right: 30px;
-  top: 50%;
-  width: 56px;
-  height: 56px;
-  border-radius: 50%;
-  opacity: 0.7;
-  pointer-events: none;
-  background:
-    radial-gradient(circle, transparent 0 9px, rgba(255, 176, 0, 0.55) 10px 11px, transparent 12px 21px, rgba(255, 255, 255, 0.4) 22px 23px, transparent 24px),
-    linear-gradient(90deg, transparent calc(50% - 0.5px), rgba(255, 176, 0, 0.6) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)),
-    linear-gradient(0deg, transparent calc(50% - 0.5px), rgba(255, 176, 0, 0.6) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px));
-  animation: reticle-sweep 14s linear infinite, reticle-breathe 4.2s ease-in-out infinite;
-}
-
 .subtitle {
   margin: 5px 0 0;
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: 11.5px;
   letter-spacing: 0.02em;
-}
-
-@keyframes reticle-sweep {
-  from { transform: translateY(-50%) rotate(0deg); }
-  to { transform: translateY(-50%) rotate(360deg); }
-}
-
-@keyframes reticle-breathe {
-  0%, 100% { opacity: 0.7; }
-  50% { opacity: 0.4; }
 }
 
 /* -------------------------------------------------------------- layout */
@@ -538,22 +509,8 @@ h2::after {
     linear-gradient(var(--accent), var(--accent)) left top / 16px 2px no-repeat,
     linear-gradient(var(--accent), var(--accent)) left top / 2px 16px no-repeat,
     linear-gradient(var(--amber), var(--amber)) right bottom / 16px 2px no-repeat,
-    linear-gradient(var(--amber), var(--amber)) right bottom / 2px 16px no-repeat,
-    linear-gradient(#ffffff, #ffffff) right top / 10px 1px no-repeat,
-    linear-gradient(#ffffff, #ffffff) left bottom / 10px 1px no-repeat;
+    linear-gradient(var(--amber), var(--amber)) right bottom / 2px 16px no-repeat;
   opacity: 0.85;
-}
-
-.device-bezel::after {
-  content: "";
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 3px;
-  height: 3px;
-  pointer-events: none;
-  background: repeating-linear-gradient(90deg, rgba(255, 176, 0, 0.45) 0 1px, transparent 1px 10px);
-  opacity: 0.55;
 }
 
 #preview {
@@ -576,11 +533,10 @@ h2::after {
 }
 
 /*
- * Five-way joystick, styled as a radar-scope gate. The base is a recessed
- * dish; the knob is a separate layer that JS translates toward the held
- * direction, so a pointer hold looks like a tilted stick. The five real
- * buttons sit on top as invisible hit zones (they stay focusable for keyboard
- * and screen-reader use).
+ * Five-way joystick, same physical-stick idea as the original editor shell:
+ * recessed dish, faint gate detents, separate knob layer that JS translates
+ * toward the held direction. The five real buttons sit on top as invisible hit
+ * zones (they stay focusable for keyboard and screen-reader use).
  */
 .joystick {
   position: relative;
@@ -596,18 +552,16 @@ h2::after {
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  background:
-    radial-gradient(circle, transparent 0 23%, rgba(255, 255, 255, 0.18) 24% 25%, transparent 26% 45%, rgba(255, 255, 255, 0.13) 46% 47%, transparent 48%),
-    radial-gradient(circle at 50% 38%, #1a1a1a 0, #0c0c0c 55%, #020202 100%);
-  border: 1px solid rgba(255, 176, 0, 0.45);
+  background: radial-gradient(circle at 50% 38%, #232733 0, #161922 55%, #0c0e13 100%);
+  border: 1px solid #2e3340;
   box-shadow:
-    inset 0 3px 14px rgba(0, 0, 0, 0.9),
-    0 0 16px rgba(255, 176, 0, 0.1),
-    0 2px 8px rgba(0, 0, 0, 0.6);
+    inset 0 3px 12px rgba(0, 0, 0, 0.8),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    0 2px 6px rgba(0, 0, 0, 0.45);
   pointer-events: none;
 }
 
-/* Crosshair reticle across the stick gate. */
+/* Four faint detents, so the contact points read as a stick's gate. */
 .joystick::before,
 .joystick::after {
   content: "";
@@ -615,18 +569,20 @@ h2::after {
   left: 50%;
   top: 50%;
   pointer-events: none;
-  background: rgba(255, 255, 255, 0.22);
+  background: #2a2f3b;
   transform: translate(-50%, -50%);
 }
 
 .joystick::before {
-  width: 1px;
-  height: 88px;
+  width: 2px;
+  height: 86px;
+  opacity: 0.55;
 }
 
 .joystick::after {
-  width: 88px;
-  height: 1px;
+  width: 86px;
+  height: 2px;
+  opacity: 0.55;
 }
 
 .dpad {
@@ -637,21 +593,20 @@ h2::after {
   width: 34px;
   height: 34px;
   padding: 0;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
-  color: #6c6c6c;
+  color: #565d6d;
   background: transparent;
   border: 0;
   border-radius: 50%;
   cursor: pointer;
   user-select: none;
-  transition: color 90ms ease, background 90ms ease, text-shadow 90ms ease;
+  transition: color 90ms ease, background 90ms ease;
 }
 
 .dpad:hover {
-  color: var(--amber);
-  background: rgba(255, 176, 0, 0.08);
-  text-shadow: 0 0 8px rgba(255, 176, 0, 0.5);
+  color: #c8c8d4;
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .dpad:focus-visible {
@@ -667,7 +622,7 @@ h2::after {
 .dpad-down  { bottom: 1px; left: 50%; margin-left: -17px; }
 .dpad-left  { left: 1px;   top: 50%;  margin-top: -17px; }
 .dpad-right { right: 1px;  top: 50%;  margin-top: -17px; }
-.dpad-center{ top: 50%; left: 50%; margin: -17px 0 0 -17px; color: #666666; }
+.dpad-center{ top: 50%; left: 50%; margin: -17px 0 0 -17px; color: #3c4250; }
 
 .joystick-knob {
   position: absolute;
@@ -678,28 +633,14 @@ h2::after {
   margin: -23px 0 0 -23px;
   border-radius: 50%;
   pointer-events: none;
-  background: radial-gradient(circle at 38% 30%, #4a4a4a, #202020 68%, #0e0e0e 100%);
-  border: 1px solid #888888;
+  background: radial-gradient(circle at 38% 30%, #4d5364, #242831 68%, #1a1d25 100%);
+  border: 1px solid #474e5e;
   box-shadow:
-    0 5px 14px rgba(0, 0, 0, 0.7),
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    inset 0 -2px 5px rgba(0, 0, 0, 0.55);
+    0 5px 12px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -2px 4px rgba(0, 0, 0, 0.5);
   transform: translate(var(--knob-x, 0), var(--knob-y, 0));
   transition: transform 90ms ease-out;
-}
-
-.joystick-knob::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 8px;
-  height: 8px;
-  margin: -4px 0 0 -4px;
-  border-radius: 50%;
-  border: 1px solid #e8e8e8;
-  background: rgba(255, 255, 255, 0.18);
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.35);
 }
 
 .joystick[data-active] .joystick-knob {
@@ -718,7 +659,6 @@ h2::after {
 .joystick[data-active="center"] .dpad-center {
   color: var(--accent);
   background: rgba(255, 106, 44, 0.16);
-  text-shadow: 0 0 8px rgba(255, 106, 44, 0.55);
 }
 
 .device-hint {
@@ -1232,12 +1172,6 @@ h2::after {
     position: sticky;
     bottom: 0;
     z-index: 10;
-  }
-}
-
-@media (max-width: 700px) {
-  .topbar::after {
-    display: none;
   }
 }
 
