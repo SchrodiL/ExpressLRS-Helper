@@ -1,13 +1,13 @@
 {
   "name": "ELRS Helper Theme Editor",
   "short_name": "ELRS Theme",
-  "description": "Backgrounds, scene assignments and page order for the ELRS Helper V2, with direct flashing over WebSerial.",
+  "description": "Set the background, layout, and page order for ELRS Helper V2. Flash the theme over a serial connection.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "landscape",
-  "background_color": "#0b0d12",
-  "theme_color": "#0d0d11",
+  "background_color": "#04080d",
+  "theme_color": "#04080d",
   "categories": ["utilities", "developer"],
   "icons": [
     {

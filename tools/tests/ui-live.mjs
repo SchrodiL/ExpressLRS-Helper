@@ -226,7 +226,7 @@ try {
     const status = await waitFor('the simulator status',
         () => evaluate(`document.getElementById('playStatus')?.textContent ?? ''`));
     check('the simulator runs the real firmware',
-        /Live device simulation|实时设备模拟/.test(status), status);
+        /Device simulation is on|设备模拟已开启/.test(status), status);
     await sleep(600);
 
     /* ------------------------------------------------------------ keyboard */

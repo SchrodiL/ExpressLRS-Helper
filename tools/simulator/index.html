@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Theme Editor</title>
+  <title>Theme editor</title>
   <link rel="manifest" href="manifest.webmanifest">
-  <meta name="theme-color" content="#0d0d11">
-  <meta name="description" content="Backgrounds, scene assignments and page order for the ELRS Helper V2">
+  <meta name="theme-color" content="#04080d">
+  <meta name="description" content="Set the background, layout, and page order for ELRS Helper V2.">
   <link rel="icon" href="icons/icon-192.png" sizes="192x192">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="stylesheet" href="style.css">
@@ -14,8 +14,8 @@
 <body>
   <header class="topbar">
     <div>
-      <h1 data-i18n="appTitle">Theme Editor</h1>
-      <p class="subtitle" data-i18n="subtitle">Backgrounds, scene assignments and page order for the ELRS Helper V2</p>
+      <h1 data-i18n="appTitle">Theme editor</h1>
+      <p class="subtitle" data-i18n="subtitle">Set the background, layout, and page order for ELRS Helper V2.</p>
     </div>
   </header>
 
@@ -23,7 +23,7 @@
     <aside class="panel left">
       <section class="block grow">
         <h2 data-i18n="pages">Pages</h2>
-        <p class="muted" data-i18n="pagesHint">Click a page to preview it. Drag to reorder.</p>
+        <p class="muted" data-i18n="pagesHint">Select a page to show it in the preview. To change the quick page order, drag a quick page to a new position.</p>
         <div id="pageGrid" class="page-order"></div>
       </section>
     </aside>
@@ -32,7 +32,9 @@
       <!--
         A shell around the panel, so the preview reads as the device rather than
         as a web page image: dark bezel, the 240x135 glass, and the five-way
-        control the firmware actually responds to.
+        control the firmware actually responds to. The main preview is the real
+        firmware UI compiled to wasm (tools/sim/build.ps1), animated by the
+        firmware's own clock through js/simulator.js.
       -->
       <div class="device">
         <div class="device-bezel">
@@ -55,7 +57,7 @@
             <button type="button" class="dpad dpad-down" data-key="down" data-i18n-aria="keyDown" aria-label="Down">▼</button>
             <span class="joystick-knob" aria-hidden="true"></span>
           </div>
-          <p class="device-hint muted" data-i18n="joystickHint">Drag to tilt · press the middle to select · hold to repeat</p>
+          <p class="device-hint muted" data-i18n="joystickHint">Drag the joystick to tilt it. Press the center to select. Hold a direction to repeat.</p>
         </div>
         <p id="playStatus" class="device-status muted" aria-live="polite"></p>
       </div>
@@ -63,12 +65,12 @@
 
     <aside class="panel right">
       <section class="block">
-        <h2 data-i18n="appearance">Scene background</h2>
+        <h2 data-i18n="appearance">Page background</h2>
         <label class="field">
-          <span data-i18n="uiStyle">Layout</span>
+          <span data-i18n="uiStyle">Style</span>
           <select id="styleSelect">
-            <option value="1" data-i18n="styleElrs">ELRS radio tool</option>
-            <option value="0" data-i18n="styleClassic">Classic dark</option>
+            <option value="1" data-i18n="styleElrs">ELRS</option>
+            <option value="0" data-i18n="styleClassic">Classic</option>
           </select>
         </label>
         <label class="field">
@@ -90,17 +92,15 @@
       </section>
 
       <section class="block">
-        <h2 data-i18n="assets">Backgrounds</h2>
+        <h2 data-i18n="assets">Assets</h2>
         <div id="dropZone" class="drop-zone">
-          <p>
-            <span data-i18n="dropHint">Drop PNG or JPEG here, or</span>
-            <button id="pickBtn" type="button" class="link" data-i18n="chooseFile">choose a file</button>
-          </p>
+          <p data-i18n="dropHint">Drop PNG, JPEG, GIF, TTF, or OTF files here.</p>
+          <button id="pickBtn" type="button" class="link" data-i18n="chooseFile">Choose a file</button>
           <input id="fileInput" type="file" accept="image/png,image/jpeg,image/gif,.ttf,.otf,font/ttf,font/otf" multiple hidden>
         </div>
         <p id="assetCount" class="muted"></p>
         <ul id="assetList" class="asset-list"></ul>
-        <p id="emptyAssets" class="muted" data-i18n="noAssets">No backgrounds imported yet</p>
+        <p id="emptyAssets" class="muted" data-i18n="noAssets">No files imported.</p>
       </section>
     </aside>
   </main>
@@ -108,13 +108,13 @@
   <footer class="bottom">
     <div class="budget">
       <div class="budget-head">
-        <span data-i18n="budget">Size budget</span>
+        <span data-i18n="budget">Storage</span>
         <span id="budgetText"></span>
       </div>
       <div class="budget-track" role="progressbar" aria-valuemin="0" aria-valuemax="655360" aria-valuenow="0">
         <div id="budgetFill" class="budget-fill"></div>
       </div>
-      <p id="budgetWarn" class="warn" data-i18n="overBudget" hidden>Over capacity: shrink or remove backgrounds before flashing.</p>
+      <p id="budgetWarn" class="warn" data-i18n="overBudget" hidden>The project is too large for the device. Remove files or make them smaller before you flash.</p>
     </div>
 
     <div class="actions">
@@ -132,13 +132,13 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <div id="bootFallback" class="boot-fallback" hidden>
-    <h2>无法加载编辑器脚本 / Could not load the editor scripts</h2>
-    <p>浏览器不允许在 <code>file://</code> 下加载 ES 模块。请用静态服务器打开本页：</p>
+    <h2>无法加载编辑器 / Could not load the editor</h2>
+    <p>浏览器禁止在 <code>file://</code> 地址加载 ES 模块。请用本地网页服务器打开此文件夹：</p>
+    <p class="fallback-en">Browsers block ES modules on <code>file://</code> URLs. Serve this folder with a local web server:</p>
     <pre>cd tools/simulator
 python -m http.server 8000</pre>
-    <p>然后访问 <code>http://localhost:8000/</code>。安装为应用后即可离线使用，无需再启动服务。</p>
-    <p>Browsers block ES modules on <code>file://</code>. Serve this folder instead. Once
-      installed as an app it works offline with no server running.</p>
+    <p>在浏览器中打开 <code>http://localhost:8000/</code>。安装为应用后即可离线使用，无需服务器。</p>
+    <p class="fallback-en">Open <code>http://localhost:8000/</code> in the browser. Install the app to use it offline without a server.</p>
   </div>
 
   <script>

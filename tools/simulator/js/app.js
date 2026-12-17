@@ -93,8 +93,10 @@ let simulatorBooted = false;
 let simRebootTimer = 0;
 let simRebootSeq = 0;
 
-function simStatus(text) {
-  if (elements.playStatus) elements.playStatus.textContent = text;
+function simStatus(text, state = 'ready') {
+  if (!elements.playStatus) return;
+  elements.playStatus.textContent = text;
+  elements.playStatus.dataset.state = state;
 }
 
 /*
@@ -122,7 +124,7 @@ async function initSimulator() {
     const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
     simulator = await Simulator.load(wasmUrl);
     simulatorState = 'ready';
-    simStatus(t('simulatorReady'));
+    simStatus(t('simulatorReady'), 'ready');
     // Booting is deferred to the first render so it happens once, with the
     // theme the editor actually has.
     renderPreview();
@@ -130,7 +132,7 @@ async function initSimulator() {
     simulatorState = 'failed';
     simulatorError = error;
     console.error('simulator unavailable, falling back to the static preview', error);
-    simStatus(t('simulatorUnavailable'));
+    simStatus(t('simulatorUnavailable'), 'failed');
     renderPreview();
   }
 }
@@ -223,7 +225,7 @@ function renderSimulator() {
     simulatorState = 'failed';
     simulatorError = error;
     console.error('simulator step failed, falling back to the static preview', error);
-    simStatus(t('simulatorUnavailable'));
+    simStatus(t('simulatorUnavailable'), 'failed');
     renderStaticPreview();
   }
 }
@@ -584,7 +586,7 @@ function pressKey(key, holdMs) {
     simulatorState = 'failed';
     simulatorError = error;
     console.error('key press failed', error);
-    simStatus(t('simulatorUnavailable'));
+    simStatus(t('simulatorUnavailable'), 'failed');
   }
 }
 
@@ -639,7 +641,7 @@ function simFrameTick(ts) {
     simulatorState = 'failed';
     simulatorError = error;
     console.error('simulator clock failed, falling back to the static preview', error);
-    simStatus(t('simulatorUnavailable'));
+    simStatus(t('simulatorUnavailable'), 'failed');
     cancelAnimationFrame(simFrame);
     simFrame = 0;
     renderStaticPreview();
@@ -688,7 +690,7 @@ function holdJoystickKey(key) {
     simulatorState = 'failed';
     simulatorError = error;
     console.error('joystick hold failed', error);
-    simStatus(t('simulatorUnavailable'));
+    simStatus(t('simulatorUnavailable'), 'failed');
   }
 }
 
@@ -768,7 +770,7 @@ function drawToPanel(source) {
  * dependency-free path that supports animated GIFs in a browser. */
 async function decodeGifFrames(file) {
   if (typeof ImageDecoder === 'undefined') {
-    throw new Error('GIF needs Chrome or Edge (ImageDecoder is unavailable)');
+    throw new Error(t('gifUnsupported'));
   }
   const decoder = new ImageDecoder({ data: await file.arrayBuffer(), type: 'image/gif' });
   await decoder.tracks.ready;
@@ -788,13 +790,18 @@ async function decodeGifFrames(file) {
 /* Bake a TTF/OTF into the firmware's 7 px atlas using opentype.js. */
 async function bakeFontFromFile(file) {
   if (typeof opentype === 'undefined') {
-    throw new Error('opentype.js is not loaded (no network?)');
+    throw new Error(t('fontToolMissing'));
   }
-  const font = opentype.parse(await file.arrayBuffer());
+  let font;
+  try {
+    font = opentype.parse(await file.arrayBuffer());
+  } catch (error) {
+    throw new Error(t('fontRejected', { reason: error.message }));
+  }
   const glyphs = rasteriseFont(font, { pxWidth: 6 });
   const bytes = bakeFont(glyphs);
   const check = validateAtlas(bytes);
-  if (!check.ok) throw new Error(`font rejected: ${check.reason}`);
+  if (!check.ok) throw new Error(t('fontRejected', { reason: check.reason }));
   return bytes;
 }
 
@@ -827,7 +834,7 @@ function loadImageElement(file) {
     };
     image.onerror = () => {
       URL.revokeObjectURL(url);
-      reject(new Error('image decode failed'));
+      reject(new Error(t('imageDecodeFailed')));
     };
     image.src = url;
   });
@@ -870,7 +877,7 @@ async function importFiles(fileList) {
       }
     } catch (error) {
       console.error('import failed', file.name, error);
-      showToast(t('importFailed') + ': ' + error.message, 'error');
+      showToast(t('importFailed') + ' ' + error.message, 'error');
     }
   }
 
@@ -947,7 +954,7 @@ function scheduleSimulatorReboot(delayMs = 70) {
       simulatorState = 'failed';
       simulatorError = error;
       console.error('simulator reboot failed', error);
-      simStatus(t('simulatorUnavailable'));
+      simStatus(t('simulatorUnavailable'), 'failed');
     }
   }, delayMs);
 }
@@ -1067,7 +1074,7 @@ elements.flashBtn.addEventListener('click', async () => {
   try {
     bytes = model.buildContainer();
   } catch (error) {
-    showToast(t('importFailed') + ': ' + error.message, 'error');
+    showToast(t('flashFailed') + ' ' + error.message, 'error');
     return;
   }
 
@@ -1091,7 +1098,7 @@ elements.flashBtn.addEventListener('click', async () => {
     showToast(t('flashDone'));
   } catch (error) {
     console.error('flash failed', error);
-    showToast(t('flashFailed') + ': ' + error.message, 'error');
+    showToast(t('flashFailed') + ' ' + error.message, 'error');
   } finally {
     elements.flashBtn.disabled = false;
     elements.flashBtn.textContent = t('flash');
