@@ -797,6 +797,30 @@ h2::after {
   text-shadow: 0 0 10px rgba(255, 176, 0, 0.3);
 }
 
+.palette-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.palette-grid .field {
+  margin-bottom: 0;
+}
+
+.color-field input[type="color"] {
+  width: 100%;
+  height: 26px;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  background: #080808;
+  cursor: pointer;
+}
+
+.color-field input[type="color"]:hover {
+  border-color: var(--amber);
+}
+
 #sceneHint {
   display: block;
   margin: 2px 0 0;

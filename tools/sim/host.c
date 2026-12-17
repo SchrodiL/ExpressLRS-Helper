@@ -253,36 +253,107 @@ esp_err_t crsf_driver_init(void) { return ESP_OK; }
 const crsf_status_t *crsf_driver_get_status(void) { return &s_status; }
 void crsf_driver_get_status_snapshot(crsf_status_t *out) { *out = s_status; }
 QueueHandle_t crsf_driver_get_event_queue(void) { return NULL; }
+/* Deterministic triangle wave 0..amp so fixtures evolve with virtual time, the
+ * same way hardware link, channel and telemetry streams change on the desk. */
+static int host_tri(uint32_t t, uint32_t period, int amp)
+{
+    if (period < 2u || amp <= 0) {
+        return 0;
+    }
+    uint32_t ph = t % period;
+    const uint32_t half = period / 2u;
+    if (ph >= half) {
+        ph = period - ph;
+    }
+    return (int)((ph * (uint32_t)amp) / half);
+}
+
 void crsf_driver_get_link_stats_snapshot(crsf_link_stats_t *out)
 {
     *out = s_link;
-    /* The fake module keeps reporting, so a live fixture never goes stale. */
-    if (out->valid) out->last_tick = xTaskGetTickCount();
+    const uint32_t t = xTaskGetTickCount();
+    if (out->valid) {
+        out->uplink_rssi1 = (uint8_t)(58 + host_tri(t, 3200u, 7));
+        out->uplink_rssi2 = (uint8_t)(55 + host_tri(t + 800u, 3800u, 8));
+        out->uplink_lq = (uint8_t)(94 + host_tri(t, 4200u, 6));
+        out->downlink_rssi = (uint8_t)(54 + host_tri(t + 300u, 4600u, 8));
+        out->downlink_lq = (uint8_t)(96 + host_tri(t + 1100u, 5600u, 4));
+        out->uplink_snr = (int8_t)(6 + host_tri(t + 200u, 2600u, 5));
+        out->downlink_snr = (int8_t)(5 + host_tri(t + 900u, 3000u, 6));
+        out->active_antenna = (uint8_t)((t / 2500u) & 1u);
+        /* The fake module keeps reporting, so a live fixture never goes stale. */
+        out->last_tick = t;
+    }
 }
 void crsf_driver_get_monitor_snapshot(crsf_monitor_t *out)
 {
     *out = s_mon;
-    const TickType_t now = xTaskGetTickCount();
-    out->last_radio_tick = now;
-    out->last_module_tick = now;
-    if (out->channels_valid) out->channels_tick = now;
+    const uint32_t t = xTaskGetTickCount();
+    out->radio_frames = 1200u + (t * 250u) / 1000u;
+    out->module_frames = 2400u + (t * 150u) / 1000u;
+    out->total_frames = 1u + out->radio_frames + out->module_frames;
+    out->last_radio_tick = t;
+    out->last_module_tick = t;
+    if (out->channels_valid) {
+        for (int i = 0; i < CRSF_CHANNELS_COUNT; i++) {
+            const uint32_t period = 2400u + (uint32_t)i * 260u;
+            out->channels[i] = (uint16_t)(172u + host_tri(
+                t + (uint32_t)i * 310u, period, 1639));
+        }
+        out->channels_tick = t;
+    }
 }
 void crsf_driver_get_elrs_status_snapshot(crsf_elrs_status_t *out)
 {
     *out = s_elrs;
-    if (out->valid) out->last_tick = xTaskGetTickCount();
+    const uint32_t t = xTaskGetTickCount();
+    if (out->valid) {
+        out->pkts_good = (uint16_t)(94 + host_tri(t, 4800u, 6));
+        out->pkts_bad = (uint8_t)host_tri(t + 1500u, 6000u, 2);
+        out->last_tick = t;
+    }
 }
 void crsf_driver_get_telemetry_snapshot(crsf_telemetry_t *out)
 {
     if (!out) return;
     *out = s_tlm;
-    const TickType_t now = xTaskGetTickCount();
-    if (out->battery.valid) out->battery.last_tick = now;
-    if (out->cells.valid) out->cells.last_tick = now;
-    if (out->gps.valid) out->gps.last_tick = now;
-    if (out->gps_time.valid) out->gps_time.last_tick = now;
-    if (out->attitude.valid) out->attitude.last_tick = now;
-    if (out->flight_mode.valid) out->flight_mode.last_tick = now;
+    const uint32_t t = xTaskGetTickCount();
+    if (out->battery.valid) {
+        out->battery.voltage_dv = (int16_t)(121 + host_tri(t, 7000u, 5));
+        out->battery.current_da = (int16_t)(10 + host_tri(t + 400u, 4000u, 8));
+        out->battery.capacity_mah = 345u + t / 3600u;
+        out->battery.remaining_pct = (uint8_t)(82 + host_tri(t, 12000u, 5));
+        out->battery.last_tick = t;
+    }
+    if (out->cells.valid) {
+        out->cells.last_tick = t;
+    }
+    if (out->gps.valid) {
+        out->gps.latitude = 312304000 + (host_tri(t, 8000u, 200) - 100);
+        out->gps.longitude = 1214735000 + (host_tri(t + 700u, 9000u, 240) - 120);
+        out->gps.groundspeed = (uint16_t)(440 + host_tri(t, 3200u, 30));
+        out->gps.heading = (uint16_t)(27000u + (uint32_t)host_tri(t, 9000u, 340) + 340u);
+        out->gps.altitude = (uint16_t)(1110 + host_tri(t + 200u, 5000u, 20));
+        out->gps.satellites = (uint8_t)(11 + host_tri(t, 6000u, 3));
+        out->gps.last_tick = t;
+    }
+    if (out->gps_time.valid) {
+        const uint32_t sec = 10u * 3600u + 30u * 60u + 15u + t / 1000u;
+        out->gps_time.hour = (uint8_t)((sec / 3600u) % 24u);
+        out->gps_time.minute = (uint8_t)((sec / 60u) % 60u);
+        out->gps_time.second = (uint8_t)(sec % 60u);
+        out->gps_time.millisecond = (uint16_t)(t % 1000u);
+        out->gps_time.last_tick = t;
+    }
+    if (out->attitude.valid) {
+        out->attitude.pitch = (int16_t)(460 + host_tri(t, 3000u, 120));
+        out->attitude.roll = (int16_t)(-410 + host_tri(t + 500u, 3600u, 140));
+        out->attitude.yaw = (int16_t)((12345 + (t * 60u) / 1000u) % 36000);
+        out->attitude.last_tick = t;
+    }
+    if (out->flight_mode.valid) {
+        out->flight_mode.last_tick = t;
+    }
 }
 /* Forwarding-mode bridge link: the simulator has no RMT/UART bridge to put in
  * settings mode, so the switch is a no-op here. */
@@ -573,6 +644,13 @@ int sim_monitor_mode(void) { return (int)v2_ui_monitor_mode(); }
 /* The layout the firmware resolved from the theme (0 classic, 1 ELRS). */
 __attribute__((export_name("sim_ui_style")))
 int sim_ui_style(void) { return (int)v2_theme_ui_style(); }
+
+/* Motion profile resolved from the theme (v3 payload; 100 / 0 otherwise). */
+__attribute__((export_name("sim_theme_anim_speed")))
+int sim_theme_anim_speed(void) { return (int)v2_theme_anim_speed(); }
+
+__attribute__((export_name("sim_theme_anim_curve")))
+int sim_theme_anim_curve(void) { return (int)v2_theme_anim_curve(); }
 
 /* The rest of the palette, so a test can pin the defaults and prove a custom
  * theme reaches the UI instead of only being parsed. */

@@ -26,6 +26,7 @@ import { bakeFont, rasteriseFont, validateAtlas } from './fontbake.js';
 import { flashAssets } from './flash.js';
 import { rleDecode } from './rle.js';
 import { joystickKey, knobOffset } from './joystick.js';
+import { rgb565, rgb565ToRgb } from './color.js';
 
 const byId = (id) => document.getElementById(id);
 
@@ -54,6 +55,9 @@ const elements = {
   fitSelect: byId('fitSelect'),
   dimRange: byId('dimRange'),
   dimValue: byId('dimValue'),
+  speedRange: byId('speedRange'),
+  speedValue: byId('speedValue'),
+  curveSelect: byId('curveSelect'),
   joystick: byId('joystick'),
   sceneHint: byId('sceneHint'),
   budgetText: byId('budgetText'),
@@ -70,6 +74,19 @@ const FIT_LABEL = {
   contain: 'fitContain',
   stretch: 'fitStretch',
 };
+
+const colorInputs = Array.from(document.querySelectorAll('input[data-color]'));
+
+function rgb565ToHex(value) {
+  const [r, g, b] = rgb565ToRgb(value);
+  return '#' + [r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToRgb565(hex) {
+  const n = Number.parseInt(String(hex).slice(1), 16);
+  if (!Number.isFinite(n)) return 0;
+  return rgb565((n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff);
+}
 
 const model = createThemeModel();
 const raster = createRaster(PANEL_W, PANEL_H);
@@ -502,6 +519,15 @@ function renderRightPanel() {
   const dim = model.sceneDim[index];
   elements.dimRange.value = String(dim);
   elements.dimValue.textContent = String(dim);
+  if (elements.speedRange) elements.speedRange.value = String(model.animSpeed);
+  if (elements.speedValue) elements.speedValue.textContent = `${model.animSpeed}%`;
+  if (elements.curveSelect) elements.curveSelect.value = String(model.animCurve);
+  for (const input of colorInputs) {
+    const key = input.dataset.color;
+    if (Object.prototype.hasOwnProperty.call(model.colors, key)) {
+      input.value = rgb565ToHex(model.colors[key]);
+    }
+  }
   updateSceneHint();
 }
 
@@ -904,8 +930,7 @@ elements.styleSelect?.addEventListener('change', () => {
   // Layout and palette go together: the ELRS layout is unreadable with the
   // classic black/orange colours.
   model.setUiStyle(Number(elements.styleSelect.value));
-  saveProject();
-  scheduleSimulatorReboot();
+  refreshAll();
 });
 
 elements.fitSelect.addEventListener('change', () => {
@@ -921,6 +946,33 @@ elements.dimRange.addEventListener('input', () => {
   // Longer debounce: the slider fires many input events while dragging.
   scheduleSimulatorReboot(160);
 });
+
+elements.speedRange?.addEventListener('input', () => {
+  const value = model.setAnimSpeed(Number(elements.speedRange.value));
+  elements.speedValue.textContent = `${value}%`;
+  saveProject();
+  scheduleSimulatorReboot(160);
+});
+
+elements.curveSelect?.addEventListener('change', () => {
+  model.setAnimCurve(Number(elements.curveSelect.value));
+  saveProject();
+  scheduleSimulatorReboot();
+});
+
+for (const input of colorInputs) {
+  input.addEventListener('input', () => {
+    const key = input.dataset.color;
+    try {
+      model.setColor(key, hexToRgb565(input.value));
+    } catch (error) {
+      console.warn('colour change ignored', error);
+      return;
+    }
+    saveProject();
+    scheduleSimulatorReboot(120);
+  });
+}
 
 /*
  * Replace the wasm instance with a fresh one carrying the current theme, after
@@ -1183,6 +1235,8 @@ function saveProject() {
       sceneBg: model.sceneBg.slice(),
       sceneDim: model.sceneDim.slice(),
       uiStyle: model.uiStyle,
+      animSpeed: model.animSpeed,
+      animCurve: model.animCurve,
       colors: { ...model.colors },
       activeScene: activeSceneId,
       assets: model.assets.map((asset) => ({
@@ -1247,6 +1301,10 @@ function loadProject() {
      */
     const style = (doc.uiStyle === 0 || doc.uiStyle === 1) ? doc.uiStyle : 0;
     model.setUiStyle(style);
+    if (Number.isFinite(doc.animSpeed)) model.setAnimSpeed(doc.animSpeed);
+    if (Number.isInteger(doc.animCurve) && doc.animCurve >= 0 && doc.animCurve <= 4) {
+      model.setAnimCurve(doc.animCurve);
+    }
     if (doc.colors && typeof doc.colors === 'object') {
       for (const key of Object.keys(model.colors)) {
         if (Number.isInteger(doc.colors[key])) model.colors[key] = doc.colors[key];

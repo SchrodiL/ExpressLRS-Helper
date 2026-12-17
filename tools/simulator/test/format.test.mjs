@@ -10,6 +10,7 @@ import {
   THEME_BYTES,
   THEME_BYTES_V1,
   THEME_BYTES_V2,
+  THEME_BYTES_V3,
   UI_STYLE,
   crc32,
   packContainer,
@@ -224,6 +225,8 @@ test('parseTheme returns the fields written by packTheme', () => {
   assert.deepEqual(parsed.colors, { bg: 0, panel: 1, accent: 2, alert: 3, text: 4, textDim: 5 });
   // A v1 payload has no style byte, so the parser reports the classic layout.
   assert.equal(parsed.uiStyle, UI_STYLE.classic);
+  assert.equal(parsed.animSpeed, 100);
+  assert.equal(parsed.animCurve, 0);
 });
 
 test('parseTheme rejects short and wrong-version payloads; fontIndex is accepted', () => {
@@ -234,6 +237,11 @@ test('parseTheme rejects short and wrong-version payloads; fontIndex is accepted
   const truncatedV2 = new Uint8Array(90);
   truncatedV2[0] = 2;
   assert.throws(() => parseTheme(truncatedV2), /style byte/i);
+
+  // Version 3 also requires its two motion bytes.
+  const truncatedV3 = new Uint8Array(92);
+  truncatedV3[0] = 3;
+  assert.throws(() => parseTheme(truncatedV3), /motion bytes/i);
 
   // An unknown version is rejected.
   const wrongVersion = new Uint8Array(91);
@@ -272,23 +280,72 @@ test('parseTheme reads the v2 style byte and rejects unknown styles', () => {
   assert.equal(parseTheme(packTheme({ version: 1 })).uiStyle, UI_STYLE.classic);
 });
 
-test('packTheme refuses versions and styles outside the contract', () => {
+test('parseTheme reads the v3 motion bytes after the style byte', () => {
+  const v3 = packTheme({
+    version: 3,
+    uiStyle: UI_STYLE.elrs,
+    animSpeed: 175,
+    animCurve: 3,
+  });
+  assert.equal(v3.length, THEME_BYTES_V3);
+  assert.equal(v3[THEME_BYTES_V1], UI_STYLE.elrs);
+  assert.equal(v3[THEME_BYTES_V2], 175);
+  assert.equal(v3[THEME_BYTES_V2 + 1], 3);
+
+  const parsed = parseTheme(v3);
+  assert.equal(parsed.version, 3);
+  assert.equal(parsed.uiStyle, UI_STYLE.elrs);
+  assert.equal(parsed.animSpeed, 175);
+  assert.equal(parsed.animCurve, 3);
+
+  // v2 payloads keep their old defaults even when more bytes trail them.
+  const withTrail = packTheme({ version: 2, uiStyle: UI_STYLE.elrs });
+  const padded = new Uint8Array(93);
+  padded.set(withTrail);
+  padded[THEME_BYTES_V2] = 200;
+  padded[THEME_BYTES_V2 + 1] = 4;
+  const v2Parsed = parseTheme(padded);
+  assert.equal(v2Parsed.animSpeed, 100);
+  assert.equal(v2Parsed.animCurve, 0);
+
+  // Out-of-contract motion bytes are rejected, matching the firmware.
+  const badCurve = packTheme({ version: 3 });
+  badCurve[THEME_BYTES_V2 + 1] = 9;
+  assert.throws(() => parseTheme(badCurve), /curve/i);
+
+  const badSpeed = packTheme({ version: 3 });
+  badSpeed[THEME_BYTES_V2] = 10;
+  assert.throws(() => parseTheme(badSpeed), /speed/i);
+});
+
+test('packTheme refuses versions and motion values outside the contract', () => {
   assert.throws(() => packTheme({ version: 0 }), /version/i);
-  assert.throws(() => packTheme({ version: 3 }), /version/i);
+  assert.throws(() => packTheme({ version: 4 }), /version/i);
   assert.throws(() => packTheme({ version: 2, uiStyle: 2 }), /uiStyle/i);
   assert.throws(() => packTheme({ version: 2, uiStyle: -1 }), /uiStyle/i);
-  // Only 1 and 2 are valid versions.
+  assert.throws(() => packTheme({ version: 3, animSpeed: 24 }), /animSpeed/i);
+  assert.throws(() => packTheme({ version: 3, animSpeed: 251 }), /animSpeed/i);
+  assert.throws(() => packTheme({ version: 3, animSpeed: 100.5 }), /animSpeed/i);
+  assert.throws(() => packTheme({ version: 3, animCurve: 5 }), /animCurve/i);
+  // Versions 1, 2 and 3 are valid, with the documented lengths.
   assert.equal(packTheme({ version: 1 }).length, 90);
   assert.equal(packTheme({ version: 2 }).length, 91);
+  assert.equal(packTheme({ version: 3 }).length, 93);
+  // The default version carries style and motion; defaults keep the old look.
+  const defaults = packTheme({});
+  assert.equal(defaults[0], 3);
+  assert.equal(defaults[THEME_BYTES_V2], 100);
+  assert.equal(defaults[THEME_BYTES_V2 + 1], 0);
 });
 
 test('packContainer references the exported field sizes', () => {
   assert.equal(HEADER_BYTES, 28);
   assert.equal(ENTRY_BYTES, 40);
-  // THEME_BYTES is what the editor writes by default: v2, struct plus style.
-  assert.equal(THEME_BYTES, THEME_BYTES_V2);
+  // THEME_BYTES is what the editor writes by default: v3, struct + style + motion.
+  assert.equal(THEME_BYTES, THEME_BYTES_V3);
   assert.equal(THEME_BYTES_V1, 90);
   assert.equal(THEME_BYTES_V2, 91);
+  assert.equal(THEME_BYTES_V3, 93);
   assert.equal(ASSET_TYPE.ANIM, 3);
   assert.equal(ASSET_FORMAT.PAL4_RLE, 4);
 });

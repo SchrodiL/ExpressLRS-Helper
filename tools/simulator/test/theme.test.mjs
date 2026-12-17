@@ -55,7 +55,7 @@ test('budget reports the 0xA0000 assets partition capacity', () => {
   assert.ok(budget.used > 0);
   assert.ok(budget.used < budget.capacity);
   assert.deepEqual(budget.items[0], { name: 'theme', bytes: THEME_BYTES });
-  assert.equal(THEME_BYTES, 91, 'the editor writes a v2 payload with the style byte');
+  assert.equal(THEME_BYTES, 93, 'the editor writes a v3 payload with style and motion bytes');
 });
 
 test('addImage grows the budget and removeImage shrinks it again', () => {
@@ -204,20 +204,23 @@ test('packed image payloads share one palette and decode to 240x135', () => {
   assert.ok(indices.some((value) => value > 0));
 });
 
-test('themeBytes is a v2 payload and parseTheme round-trips pageOrder', () => {
+test('themeBytes is a v3 payload and parseTheme round-trips pageOrder', () => {
   const model = createThemeModel();
   assert.deepEqual(model.pageOrder.slice(0, 6), [...DEFAULT_PAGE_ORDER]);
 
   model.setPageOrder([3, 2, 1, 0, 5, 4]);
   const bytes = model.themeBytes();
   assert.equal(bytes.length, THEME_BYTES);
-  assert.equal(bytes.length, 91);
+  assert.equal(bytes.length, 93);
 
   const parsed = parseTheme(bytes);
+  assert.equal(parsed.version, 3);
   assert.equal(parsed.pageCount, 6);
   assert.equal(parsed.quickRows, 8);
   assert.deepEqual(parsed.pageOrder.slice(0, 6), [3, 2, 1, 0, 5, 4]);
   assert.deepEqual(parsed.quickRowOrder, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(parsed.animSpeed, 100);
+  assert.equal(parsed.animCurve, 0);
   assert.equal(parsed.sceneBg.length, 25);
   assert.ok(parsed.sceneBg.every((value) => value === NO_BG));
 });
@@ -349,4 +352,57 @@ test('the layout style and its palette are chosen together', () => {
   // A bad override falls back to the default rather than storing something the
   // firmware would reject.
   assert.equal(createThemeModel({ uiStyle: 7 }).uiStyle, 1);
+});
+
+test('animation speed and curve are editable and packed in the v3 payload', () => {
+  const model = createThemeModel();
+  assert.equal(model.animSpeed, 100);
+  assert.equal(model.animCurve, 0);
+  const defaults = model.themeBytes();
+  assert.equal(defaults.length, THEME_BYTES);
+  assert.equal(defaults[0], 3);
+  assert.equal(defaults[91], 100);
+  assert.equal(defaults[92], 0);
+
+  assert.equal(model.setAnimSpeed(175), 175);
+  assert.equal(model.setAnimCurve(3), 3);
+  const packed = model.themeBytes();
+  assert.equal(packed[91], 175);
+  assert.equal(packed[92], 3);
+  assert.equal(model.themeConfig().animSpeed, 175);
+  assert.equal(model.themeConfig().animCurve, 3);
+
+  // Speed is clamped into the supported range; curve rejects bad ids.
+  assert.equal(model.setAnimSpeed(5), 25);
+  assert.equal(model.setAnimSpeed(999), 250);
+  assert.equal(model.setAnimSpeed(100), 100);
+  assert.throws(() => model.setAnimCurve(5), /curve/i);
+  assert.throws(() => model.setAnimCurve(1.5), /curve/i);
+  assert.equal(model.animCurve, 3);
+
+  assert.equal(createThemeModel({ animSpeed: 200, animCurve: 2 }).animSpeed, 200);
+  assert.equal(createThemeModel({ animSpeed: 200, animCurve: 2 }).animCurve, 2);
+  assert.equal(createThemeModel({ animSpeed: 1 }).animSpeed, 100);
+  assert.equal(createThemeModel({ animCurve: 9 }).animCurve, 0);
+});
+
+test('palette colours can be changed and are packed into the theme', () => {
+  const model = createThemeModel();
+  assert.equal(model.setColor('accent', 0xf800), 0xf800);
+  assert.equal(model.setColor('panel', 0x1234), 0x1234);
+  assert.equal(model.colors.accent, 0xf800);
+  const bytes = model.themeBytes();
+  assert.equal(bytes[78 + 2 * 2] | (bytes[78 + 2 * 2 + 1] << 8), 0xf800);
+  assert.equal(bytes[78 + 1 * 2] | (bytes[78 + 1 * 2 + 1] << 8), 0x1234);
+  const parsed = parseTheme(bytes);
+  assert.equal(parsed.colors.accent, 0xf800);
+  assert.equal(parsed.colors.panel, 0x1234);
+
+  assert.throws(() => model.setColor('missing', 1), /colour/i);
+  assert.throws(() => model.setColor('accent', -1), /RGB565/i);
+  assert.throws(() => model.setColor('accent', 0x10000), /RGB565/i);
+  assert.equal(model.colors.accent, 0xf800);
+  // Switching the layout style resets to that layout's palette.
+  model.setUiStyle(1);
+  assert.notEqual(model.colors.accent, 0xf800);
 });

@@ -92,6 +92,57 @@
       </section>
 
       <section class="block">
+        <h2 data-i18n="palette">Palette</h2>
+        <div class="palette-grid">
+          <label class="field color-field">
+            <span data-i18n="colorBg">Background</span>
+            <input type="color" id="colorBg" data-color="bg" value="#000000">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorPanel">Secondary</span>
+            <input type="color" id="colorPanel" data-color="panel" value="#000000">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorAccent">Primary</span>
+            <input type="color" id="colorAccent" data-color="accent" value="#ff6028">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorAlert">Alert</span>
+            <input type="color" id="colorAlert" data-color="alert" value="#f82430">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorText">Text</span>
+            <input type="color" id="colorText" data-color="text" value="#eeeef2">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorTextDim">Dim text</span>
+            <input type="color" id="colorDim" data-color="textDim" value="#80808c">
+          </label>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2 data-i18n="motion">Motion</h2>
+        <label class="field">
+          <span data-i18n="animSpeed">Speed</span>
+          <span class="range-row">
+            <input id="speedRange" type="range" min="25" max="250" step="5" value="100">
+            <output id="speedValue">100%</output>
+          </span>
+        </label>
+        <label class="field">
+          <span data-i18n="animCurve">Curve</span>
+          <select id="curveSelect">
+            <option value="0" data-i18n="curveStandard">Standard</option>
+            <option value="1" data-i18n="curveLinear">Linear</option>
+            <option value="2" data-i18n="curveIn">Ease in</option>
+            <option value="3" data-i18n="curveOut">Ease out</option>
+            <option value="4" data-i18n="curveInOut">Ease in-out</option>
+          </select>
+        </label>
+      </section>
+
+      <section class="block">
         <h2 data-i18n="assets">Assets</h2>
         <div id="dropZone" class="drop-zone">
           <p data-i18n="dropHint">Drop PNG, JPEG, GIF, TTF, or OTF files here.</p>

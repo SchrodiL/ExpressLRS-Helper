@@ -146,7 +146,7 @@ test('the classic layout matches its recorded frame baseline', async () => {
     const s = await boot(UI_STYLE.classic);
     s.advance(600);
     assert.equal(s.ex.sim_scene(), 0);
-    assert.equal(frameHash(s.panel()), 'e78a720e', 'classic monitor home drifted');
+    assert.equal(frameHash(s.panel()), '2530f180', 'classic monitor home drifted');
 
     s.enterSettings();
     assert.equal(s.ex.sim_monitor_mode(), 0);
@@ -419,6 +419,74 @@ test('an animated background plays frame by frame in the simulator', async () =>
         seen.add(s.panel()[100 * W + 1]);
     }
     assert.equal(seen.size, 2, `expected both clip frames on screen, saw ${seen.size}`);
+});
+
+function containerV3({ speed = 100, curve = 0, style = UI_STYLE.elrs } = {}) {
+    const theme = packTheme({
+        version: 3, pageCount: 6, quickRows: 3, fontIndex: 0xff,
+        pageOrder: [0, 1, 2, 3, 4, 5],
+        sceneBg: new Array(25).fill(0xff), sceneDim: new Array(25).fill(0),
+        quickRowOrder: [0, 1, 2],
+        colors: { bg: 0, panel: 0x0841, accent: ACCENT, alert: 0xf800,
+                  text: 0xef7d, textDim: 0x8410 },
+        uiStyle: style, animSpeed: speed, animCurve: curve,
+    });
+    return packContainer([{ type: 0, format: 0, name: 'theme', data: theme }]);
+}
+
+test('the v3 motion profile reaches the firmware and changes transition timing', async () => {
+    const defaults = await boot(UI_STYLE.elrs);
+    assert.equal(defaults.ex.sim_theme_anim_speed(), 100);
+    assert.equal(defaults.ex.sim_theme_anim_curve(), 0);
+
+    const slow = await boot(UI_STYLE.elrs, containerV3({ speed: 50, curve: 2 }));
+    assert.equal(slow.ex.sim_theme_anim_speed(), 50);
+    assert.equal(slow.ex.sim_theme_anim_curve(), 2);
+
+    const slideAt180 = async (speed) => {
+        const s = await boot(UI_STYLE.elrs, containerV3({ speed }));
+        s.enterSettings();
+        // The particle transition from the confirm dialog also follows the
+        // motion speed; let the slowest profile finish before the next key.
+        s.advance(1000);
+        const t0 = s.now();
+        s.ex.sim_add_press(t0 + 30, 120, KEY.right);
+        s.step(t0 + 180);
+        return { active: s.ex.sim_slide_active(), scene: s.ex.sim_scene() };
+    };
+    // The default slide lasts 200 ms: 200% finishes in 100 ms, 50% takes 400 ms.
+    const fast = await slideAt180(200);
+    assert.equal(fast.scene, 2, 'the key must start the page change');
+    assert.equal(fast.active, 0, 'a 200% slide must finish before 180 ms');
+    const normal = await slideAt180(100);
+    assert.equal(normal.active, 1, 'the default 200 ms slide is still running at 180 ms');
+    const slowRun = await slideAt180(50);
+    assert.equal(slowRun.active, 1, 'a 50% slide is still running at 180 ms');
+});
+
+test('the v3 easing curve changes the slide progression', async () => {
+    const midSlide = async (curve) => {
+        const s = await boot(UI_STYLE.elrs, containerV3({ speed: 100, curve }));
+        s.enterSettings();
+        s.advance(1000);
+        const t0 = s.now();
+        s.ex.sim_add_press(t0 + 30, 120, KEY.right);
+        s.step(t0 + 130);
+        return {
+            active: s.ex.sim_slide_active(),
+            scene: s.ex.sim_scene(),
+            hash: frameHash(s.panel()),
+        };
+    };
+    const linear = await midSlide(1);
+    const easeIn = await midSlide(2);
+    const easeOut = await midSlide(3);
+    assert.equal(linear.scene, 2);
+    assert.equal(linear.active, 1);
+    assert.equal(easeIn.active, 1);
+    assert.equal(easeOut.active, 1);
+    assert.notEqual(linear.hash, easeIn.hash, 'ease in must differ from linear mid-slide');
+    assert.notEqual(linear.hash, easeOut.hash, 'ease out must differ from linear mid-slide');
 });
 
 test('a v2 payload is one byte longer than v1 and keeps the prefix', async () => {

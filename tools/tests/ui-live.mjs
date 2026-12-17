@@ -448,6 +448,33 @@ try {
         `${JSON.stringify(focusState)} accent pixels ${ringBefore} -> ${ringAfter}`);
     await evaluate(`document.activeElement?.blur()`);
 
+    /* ------------------------------------- motion and palette controls */
+    const controls = await evaluate(`(() => {
+        const speed = document.getElementById('speedRange');
+        const curve = document.getElementById('curveSelect');
+        const accent = document.getElementById('colorAccent');
+        if (!speed || !curve || !accent) return { ok: false, reason: 'missing control' };
+        speed.value = '175';
+        speed.dispatchEvent(new Event('input', { bubbles: true }));
+        curve.value = '3';
+        curve.dispatchEvent(new Event('change', { bubbles: true }));
+        accent.value = '#00ff00';
+        accent.dispatchEvent(new Event('input', { bubbles: true }));
+        const doc = JSON.parse(localStorage.getItem('elrs-helper-theme-v1') || '{}');
+        return {
+            ok: true,
+            speedOut: document.getElementById('speedValue')?.textContent,
+            speed: doc.animSpeed,
+            curve: doc.animCurve,
+            accent: doc.colors?.accent,
+        };
+    })()`);
+    await sleep(500);
+    check('motion and palette controls update the saved theme',
+        controls.ok && controls.speedOut === '175%' && controls.speed === 175
+        && controls.curve === 3 && controls.accent === 0x07e0,
+        JSON.stringify(controls));
+
     /* ------------------------------------------------------------ errors */
     const errors = cdp.events
         .filter((event) => event.method === 'Runtime.exceptionThrown'

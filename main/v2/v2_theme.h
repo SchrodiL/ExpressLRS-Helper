@@ -3,9 +3,9 @@
  * Theme configuration: page order, quick row order, per-scene background
  * assignment and dim level, plus colour overrides.
  *
- * The firmware parses one V2_ASSET_THEME entry (version 1 or 2) into a static
- * v2_theme_cfg_t. A missing, short or version-mismatched payload leaves the
- * built-in defaults installed and v2_theme_ready() false, so the UI keeps
+ * The firmware parses one V2_ASSET_THEME entry (version 1, 2 or 3) into a
+ * static v2_theme_cfg_t. A missing, short or version-mismatched payload leaves
+ * the built-in defaults installed and v2_theme_ready() false, so the UI keeps
  * working exactly as it does without a theme.
  *
  * V2_THEME_SCENE_COUNT must equal the number of scene_t members in v2_ui.c
@@ -36,16 +36,31 @@ typedef uint16_t v2_color_t;
  * Payload versions. v1 is the 90-byte struct below. v2 appends one byte at
  * offset 90 holding the UI style, so the whole v1 prefix stays byte-identical
  * and an old firmware reading a v2 payload rejects it on version (falling back
- * to its built-in defaults) rather than rendering something wrong.
+ * to its built-in defaults) rather than rendering something wrong. v3 appends
+ * two motion bytes after the style byte: animation speed (percent) and easing
+ * curve id. Old readers reject v3 on the version byte.
  */
 #define V2_THEME_VERSION_V1 1
 #define V2_THEME_VERSION_V2 2
+#define V2_THEME_VERSION_V3 3
 #define V2_THEME_BYTES_V1 90
 #define V2_THEME_BYTES_V2 91
+#define V2_THEME_BYTES_V3 93
 
-/* UI style byte in a v2 payload. */
+/* UI style byte in a v2/v3 payload. */
 #define V2_THEME_UI_CLASSIC 0  /* the original dark/orange layout */
 #define V2_THEME_UI_ELRS 1     /* ELRS radio-tool look: header bar, list rows */
+
+/* Motion bytes in a v3 payload: speed percent and easing curve. */
+#define V2_THEME_ANIM_SPEED_MIN 25
+#define V2_THEME_ANIM_SPEED_MAX 250
+#define V2_THEME_ANIM_SPEED_DEFAULT 100
+#define V2_THEME_ANIM_CURVE_STANDARD 0  /* each animation keeps its own ease */
+#define V2_THEME_ANIM_CURVE_LINEAR 1
+#define V2_THEME_ANIM_CURVE_IN 2
+#define V2_THEME_ANIM_CURVE_OUT 3
+#define V2_THEME_ANIM_CURVE_IN_OUT 4
+#define V2_THEME_ANIM_CURVE_MAX 4
 
 /*
  * Wire layout shared with the browser packer (Task 10). Every field is a
@@ -100,6 +115,12 @@ v2_color_t v2_theme_color_text_dim(void);
 /* V2_THEME_UI_CLASSIC when the payload did not carry a style (v1, or no
  * theme). The UI picks its draw path from this. */
 uint8_t v2_theme_ui_style(void);
+
+/* Motion profile carried by v3 payloads (v1/v2 use the default speed 100 and
+ * the standard per-animation curves). Speed is a percentage within
+ * V2_THEME_ANIM_SPEED_MIN..MAX; curve is a V2_THEME_ANIM_CURVE_* id. */
+uint8_t v2_theme_anim_speed(void);
+uint8_t v2_theme_anim_curve(void);
 
 /* Test seam: supply a payload instead of a real asset. Pass NULL to clear. */
 void v2_theme_test_set_cfg(const uint8_t *cfg, size_t len);

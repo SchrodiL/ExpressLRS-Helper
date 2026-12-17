@@ -371,6 +371,97 @@ static uint32_t now_ms(void)
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 }
 
+/*
+ * Motion profile from the theme (v3 payload). Every animation duration runs
+ * through motion_dur(), and every progress curve through motion_curve():
+ * speed is a percentage (100 = original timing) and curve 0 keeps each
+ * animation's own easing while 1..4 apply one global shape to them all.
+ */
+static uint32_t motion_dur(uint32_t ms)
+{
+    const uint32_t speed = v2_theme_anim_speed();
+    if (ms == 0 || speed == 0 || speed == V2_THEME_ANIM_SPEED_DEFAULT) {
+        return ms;
+    }
+    const uint32_t d = (ms * 100u + speed / 2u) / speed;
+    return d == 0 ? 1 : d;
+}
+
+static int motion_curve(int p)
+{
+    if (p <= 0) {
+        return 0;
+    }
+    if (p >= 256) {
+        return 256;
+    }
+    switch (v2_theme_anim_curve()) {
+    case V2_THEME_ANIM_CURVE_LINEAR:
+        return p;
+    case V2_THEME_ANIM_CURVE_IN:
+        return (p * p) >> 8;
+    case V2_THEME_ANIM_CURVE_OUT: {
+        const int q = 256 - p;
+        return 256 - ((q * q) >> 8);
+    }
+    case V2_THEME_ANIM_CURVE_IN_OUT:
+        if (p < 128) {
+            return (p * p) >> 7;
+        } else {
+            const int q = 256 - p;
+            return 256 - ((q * q) >> 7);
+        }
+    default:
+        return p;   /* STANDARD: keep the animation's own easing */
+    }
+}
+
+static int motion_ease(uint32_t el, uint32_t dur)
+{
+    if (dur == 0 || el >= dur) {
+        return 256;
+    }
+    return motion_curve((int)((el * 256u) / dur));
+}
+
+/* Eased dissolve stage 0..steps-1. STANDARD keeps the original linear math. */
+static int motion_stage(uint32_t el, uint32_t dur, int steps)
+{
+    if (steps <= 0 || dur == 0) {
+        return 0;
+    }
+    if (el >= dur) {
+        return steps - 1;
+    }
+    int stage;
+    if (v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD) {
+        stage = (int)((el * (uint32_t)steps) / dur);
+    } else {
+        stage = (motion_ease(el, dur) * steps) >> 8;
+    }
+    if (stage >= steps) {
+        stage = steps - 1;
+    }
+    return stage;
+}
+
+/* Remaining slide offset (span px down to 0) for row/chip transitions. */
+static int motion_slide_left(int span, uint32_t el, uint32_t dur)
+{
+    if (dur == 0 || el >= dur) {
+        return 0;
+    }
+    if (v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD) {
+        return span - (int)(((uint32_t)span * el) / dur);
+    }
+    return (int)(((uint32_t)span * (256u - (uint32_t)motion_ease(el, dur))) >> 8);
+}
+
+static int motion_hatch_phase(uint32_t now)
+{
+    return (int)(now / motion_dur(V2_UI_HATCH_STEP_MS));
+}
+
 static bool time_due(uint32_t now, uint32_t deadline)
 {
     return (int32_t)(now - deadline) >= 0;
@@ -678,6 +769,7 @@ static void particle_render(bool assemble, int t)
             } else if (p > 256) {
                 p = 256;
             }
+            p = motion_curve(p);
             const int ease = (p * (512 - p)) >> 8;   // 0..256, ease-out
             const int x0 = tx * PART_CELL;
             int x;
@@ -714,8 +806,10 @@ static void particle_render(bool assemble, int t)
 static bool particle_frame(uint32_t now)
 {
     const uint32_t el = now - s.particle_start_ms;
+    const uint32_t dissolve_ms = motion_dur(V2_UI_PARTICLE_DISSOLVE_MS);
+    const uint32_t assemble_ms = motion_dur(V2_UI_PARTICLE_ASSEMBLE_MS);
     if (!s.particle_assemble) {
-        if ((int32_t)(el - V2_UI_PARTICLE_DISSOLVE_MS) >= 0) {
+        if ((int32_t)(el - dissolve_ms) >= 0) {
             // outgoing page is gone: render the incoming page, capture its
             // tiles and start the reassembly pass on the same frame
             s.particle_assemble = true;
@@ -728,20 +822,20 @@ static bool particle_frame(uint32_t now)
             s.last_full_ms = now;
             return true;
         }
-        const int t = (int)((el * PART_T_SPAN) / V2_UI_PARTICLE_DISSOLVE_MS);
+        const int t = (int)((el * PART_T_SPAN) / dissolve_ms);
         particle_render(false, t);
         v2_display_flush();
         s.last_full_ms = now;
         return true;
     }
-    if ((int32_t)(el - V2_UI_PARTICLE_ASSEMBLE_MS) >= 0) {
+    if ((int32_t)(el - assemble_ms) >= 0) {
         s.particle_active = false;
         draw_scene();
         v2_display_flush();
         s.last_full_ms = now;
         return false;
     }
-    const int t = (int)((el * PART_T_SPAN) / V2_UI_PARTICLE_ASSEMBLE_MS);
+    const int t = (int)((el * PART_T_SPAN) / assemble_ms);
     particle_render(true, t);
     v2_display_flush();
     s.last_full_ms = now;
@@ -1138,6 +1232,7 @@ static int elrs_tri(uint32_t now, uint32_t period, int span)
     if (period == 0) {
         return 0;
     }
+    period = motion_dur(period);
     const uint32_t half = period / 2;
     if (half == 0) {
         return 0;
@@ -1146,7 +1241,11 @@ static int elrs_tri(uint32_t now, uint32_t period, int span)
     if (ph >= half) {
         ph = period - ph;
     }
-    return (int)((ph * (uint32_t)span) / half);
+    if (v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD) {
+        return (int)((ph * (uint32_t)span) / half);
+    }
+    const int p = (int)((ph * 256u) / half);
+    return (motion_curve(p) * span) >> 8;
 }
 
 static void draw_toast(void)
@@ -2133,17 +2232,18 @@ static void draw_quick_elrs(void)
      * carousel uses, so a row change or a value change reads as movement rather
      * than a jump. */
     int rdy = 0;
+    const uint32_t val_dur = motion_dur(V2_UI_VAL_MS);
     const int row_el = (int)(now_ms() - s.quick_sel_ms);
-    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < (int32_t)val_dur &&
         s.quick_sel_from != s.quick_sel) {
         const int span = 40;
-        rdy = s.quick_row_dir * (span - (span * row_el) / V2_UI_VAL_MS);
+        rdy = s.quick_row_dir * motion_slide_left(span, (uint32_t)row_el, val_dur);
     }
     int vdx = 0;
     const int val_el = (int)(now_ms() - s.quick_val_ms);
-    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < V2_UI_VAL_MS) {
+    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < (int32_t)val_dur) {
         const int span = 26;
-        vdx = s.quick_val_dir * (span - (span * val_el) / V2_UI_VAL_MS);
+        vdx = s.quick_val_dir * motion_slide_left(span, (uint32_t)val_el, val_dur);
     }
 
     for (int i = 0; i < visible; i++) {
@@ -2386,7 +2486,7 @@ static void draw_device(void)
         v2_display_text(100, label_y, "ANT", 1, V2_G3);
         if (module_ok) {
             draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
-                              (int)((now_ms() / V2_UI_ANT_STEP_MS) % 3));
+                              (int)((now_ms() / motion_dur(V2_UI_ANT_STEP_MS)) % 3));
         } else {
             v2_display_fill(100, 86, 32, 2, V2_WHITE);   // "--" placeholder
         }
@@ -4305,11 +4405,12 @@ static void draw_quick_carousel(int rows)
 
     // UP/DOWN switch: the whole column slides one step in the key's direction
     int rdy = 0;
+    const uint32_t val_dur = motion_dur(V2_UI_VAL_MS);
     const int row_el = (int)(now_ms() - s.quick_sel_ms);
-    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < (int32_t)val_dur &&
         s.quick_sel_from != s.quick_sel) {
         const int span = 40;
-        rdy = s.quick_row_dir * (span - (span * row_el) / V2_UI_VAL_MS);
+        rdy = s.quick_row_dir * motion_slide_left(span, (uint32_t)row_el, val_dur);
     }
 
     // rail: a tick centred on each grey option, the arrow on the selected one
@@ -4338,7 +4439,7 @@ static void draw_quick_carousel(int rows)
     const int hatch_w = v2_display_text_width(cnt, 1) + 2 +
                         v2_display_text_width(total, 1);
     const int hatch_y = 2 * y_sel - (y_cnt + 6) + rdy;
-    const int phase = s.quick_edit ? (int)(now_ms() / V2_UI_HATCH_STEP_MS) : 0;
+    const int phase = s.quick_edit ? motion_hatch_phase(now_ms()) : 0;
     s.hatch_x = (int16_t)x_text;
     s.hatch_y = (int16_t)hatch_y;
     s.hatch_w = (int16_t)hatch_w;
@@ -4351,9 +4452,9 @@ static void draw_quick_carousel(int rows)
     // option switch: the value chip slides in from the key's direction
     int vdx = 0;
     const int val_el = (int)(now_ms() - s.quick_val_ms);
-    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < V2_UI_VAL_MS) {
+    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < (int32_t)val_dur) {
         const int span = 26;
-        vdx = s.quick_val_dir * (span - (span * val_el) / V2_UI_VAL_MS);
+        vdx = s.quick_val_dir * motion_slide_left(span, (uint32_t)val_el, val_dur);
     }
     const bool inverted = s.quick_edit || quick_row_running(sel);
     quick_fill_round(vx - 5 + vdx, vy - 5 + rdy, vw + 10, vh, 5, V2_ORANGE);
@@ -4495,12 +4596,13 @@ static void draw_model(void)
 
     // UP/DOWN switch: the whole column slides one step in the key's direction
     int rdy = 0;
+    const uint32_t row_dur = motion_dur(V2_UI_VAL_MS);
     const int row_el = (int)(now_ms() - s.model_row_ms);
-    if (s.model_row_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+    if (s.model_row_ms != 0 && row_el >= 0 && row_el < (int32_t)row_dur &&
         s.model_row_from != (int8_t)s.model_row) {
         const int span = 40;
         const int d = (s.model_row > s.model_row_from) ? 1 : -1;
-        rdy = d * (span - (span * row_el) / V2_UI_VAL_MS);
+        rdy = d * motion_slide_left(span, (uint32_t)row_el, row_dur);
     }
 
     tri_left(16, y_sel + rdy, V2_RED);
@@ -4522,7 +4624,7 @@ static void draw_model(void)
     const int hatch_w = v2_display_text_width(cnt, 1) + 2 +
                         v2_display_text_width(total, 1);
     const int hatch_y = 2 * y_sel - (y_cnt + 6) + rdy;
-    const int phase = s.model_edit ? (int)(now_ms() / V2_UI_HATCH_STEP_MS) : 0;
+    const int phase = s.model_edit ? motion_hatch_phase(now_ms()) : 0;
     s.hatch_x = (int16_t)x_text;
     s.hatch_y = (int16_t)hatch_y;
     s.hatch_w = (int16_t)hatch_w;
@@ -4802,9 +4904,11 @@ static void draw_binding(void)
         const int ring_to = (sel == 0) ? 124 : 6;
         int ring_x = ring_to;
         const uint32_t el = now_ms() - s.sel_anim_ms;
-        if (s.sel_anim_ms != 0 && (int32_t)(el - V2_UI_SEL_MS) < 0) {
+        const uint32_t sel_dur = motion_dur(V2_UI_SEL_MS);
+        if (s.sel_anim_ms != 0 && (int32_t)(el - sel_dur) < 0) {
             const int ring_from = (s.sel_from == 0) ? 124 : 6;
-            ring_x = ring_from + (ring_to - ring_from) * (int)el / V2_UI_SEL_MS;
+            ring_x = ring_from + (ring_to - ring_from) *
+                                     motion_ease(el, sel_dur) / 256;
         }
         bind_box(ring_x, box_y, 110, box_h, true, false);
         if (flashing) {
@@ -5924,7 +6028,10 @@ static void pad_pos(uint32_t now, int *dx, int *dy)
     const int d = (int)s.pad_dur;
     const int num = t * t * (3 * d - 2 * t);   // 3t^2 - 2t^3, scaled by d^3
     const int den = d * d * d;
-    const int f = (int)((int64_t)num * 1024 / den);   // 0..1024
+    int f = (int)((int64_t)num * 1024 / den);   // 0..1024
+    if (v2_theme_anim_curve() != V2_THEME_ANIM_CURVE_STANDARD) {
+        f = motion_curve(f >> 2) << 2;
+    }
     *dx = s.pad_x0 + ((int)s.pad_x1 - s.pad_x0) * f / 1024;
     *dy = s.pad_y0 + ((int)s.pad_y1 - s.pad_y0) * f / 1024;
 }
@@ -5960,8 +6067,8 @@ static void pad_tick(uint32_t now)
     s.pad_x1 = (int8_t)nx;
     s.pad_y1 = (int8_t)ny;
     s.pad_t0 = now;
-    s.pad_dur = (uint16_t)(220 + pad_rand() % 260);   // 220..479 ms glide
-    s.pad_next_ms = now + s.pad_dur + pad_rand() % 120;
+    s.pad_dur = (uint16_t)motion_dur(220 + pad_rand() % 260);   // 220..479 ms
+    s.pad_next_ms = now + s.pad_dur + pad_rand() % motion_dur(120);
 }
 
 static void pad_line(int x0, int y0, int x1, int y1, v2_color_t c)
@@ -6027,7 +6134,7 @@ static void draw_ble_status_elrs(void)
 
     draw_gamepad_icon(now);
 
-    const int live_phase = (int)(now / V2_UI_HATCH_STEP_MS);
+    const int live_phase = motion_hatch_phase(now);
     live_hatch(live_phase);
     s.live_phase = live_phase;
     v2_display_text(LIVE_TX, LIVE_TY, "LIVE", 3,
@@ -6062,7 +6169,7 @@ static void draw_ble_status(void)
     draw_gamepad_icon(now_ms());
 
     // LIVE flanked by flowing hatch blocks
-    const int live_phase = (int)(now_ms() / V2_UI_HATCH_STEP_MS);
+    const int live_phase = motion_hatch_phase(now_ms());
     live_hatch(live_phase);
     s.live_phase = live_phase;
     v2_display_text(LIVE_TX, LIVE_TY, "LIVE", 3, V2_ORANGE);
@@ -7891,9 +7998,10 @@ static void draw_profile_elrs(void)
 
     int vdx = 0;
     const int el = (int)(now - s.profile_sel_ms);
-    if (s.profile_sel_ms != 0 && el >= 0 && el < V2_UI_VAL_MS) {
+    const uint32_t prof_dur = motion_dur(V2_UI_VAL_MS);
+    if (s.profile_sel_ms != 0 && el >= 0 && el < (int32_t)prof_dur) {
         const int span = 26;
-        vdx = s.profile_sel_dir * (span - (span * el) / V2_UI_VAL_MS);
+        vdx = s.profile_sel_dir * motion_slide_left(span, (uint32_t)el, prof_dur);
     }
     for (int i = 0; i < PROFILE_SLOTS; i++) {
         const bool sel = s.profile_sel == i;
@@ -8037,9 +8145,11 @@ static void draw_profile(void)
     const int y0 = 4;
     int dx = 0;
     const int sel_el = (int)(now_ms() - s.profile_sel_ms);
-    if (s.profile_sel_ms != 0 && sel_el >= 0 && sel_el < V2_UI_VAL_MS) {
+    const uint32_t slot_dur = motion_dur(V2_UI_VAL_MS);
+    if (s.profile_sel_ms != 0 && sel_el >= 0 && sel_el < (int32_t)slot_dur) {
         const int span = 14;
-        dx = s.profile_sel_dir * (span - (span * sel_el) / V2_UI_VAL_MS);
+        dx = s.profile_sel_dir * motion_slide_left(span, (uint32_t)sel_el,
+                                                   slot_dur);
     }
     for (int i = 0; i < PROFILE_SLOTS; i++) {
         const int x = i * (w + gap) + dx;
@@ -8156,11 +8266,13 @@ static void draw_profile_slot(void)
         const int bh = 34;
         int ring_y = -1;
         const int bel = (int)(now_ms() - s.profile_btn_ms);
-        if (s.profile_btn_ms != 0 && bel >= 0 && bel < PROFILE_BTN_ANIM_MS &&
+        const uint32_t btn_dur = motion_dur(PROFILE_BTN_ANIM_MS);
+        if (s.profile_btn_ms != 0 && bel >= 0 && bel < (int32_t)btn_dur &&
             s.profile_btn_from != s.profile_btn) {
             const int y_from = s.profile_btn_from ? by1 : by0;
             const int y_to = s.profile_btn == 1 ? by1 : by0;
-            ring_y = y_from + (y_to - y_from) * bel / PROFILE_BTN_ANIM_MS;
+            ring_y = y_from + (y_to - y_from) *
+                                  motion_ease((uint32_t)bel, btn_dur) / 256;
         }
         if (ring_y >= 0) {
             // neutral buttons, then one orange ring slides across them
@@ -8276,11 +8388,13 @@ static void draw_mode_confirm(void)
 
     int ring_y = -1;
     const int el = (int)(now_ms() - s.mode_confirm_ms);
-    if (s.mode_confirm_ms != 0 && el >= 0 && el < MODE_CONFIRM_ANIM_MS &&
+    const uint32_t mode_dur = motion_dur(MODE_CONFIRM_ANIM_MS);
+    if (s.mode_confirm_ms != 0 && el >= 0 && el < (int32_t)mode_dur &&
         s.mode_confirm_from != s.mode_confirm_sel) {
         const int y_from = s.mode_confirm_from ? by1 : by0;
         const int y_to = s.mode_confirm_sel ? by1 : by0;
-        ring_y = y_from + (y_to - y_from) * el / MODE_CONFIRM_ANIM_MS;
+        ring_y = y_from + (y_to - y_from) *
+                              motion_ease((uint32_t)el, mode_dur) / 256;
     }
     if (ring_y >= 0) {
         // neutral buttons, then the orange preselection ring slides between
@@ -9669,25 +9783,28 @@ void v2_ui_task(void *arg)
             }
         }
 
+        const uint32_t val_dur = motion_dur(V2_UI_VAL_MS);
+        const uint32_t btn_dur = motion_dur(PROFILE_BTN_ANIM_MS);
+        const uint32_t mode_dur = motion_dur(MODE_CONFIRM_ANIM_MS);
         const bool val_anim =
             (s.scene == SC_QUICK && s.quick_val_ms != 0 &&
-             (int32_t)(now - s.quick_val_ms) < V2_UI_VAL_MS) ||
+             (int32_t)(now - s.quick_val_ms) < (int32_t)val_dur) ||
             (s.scene == SC_MODEL && s.model_val_ms != 0 &&
-             (int32_t)(now - s.model_val_ms) < V2_UI_VAL_MS);
+             (int32_t)(now - s.model_val_ms) < (int32_t)val_dur);
         const bool row_anim =
             (s.scene == SC_QUICK && s.quick_sel_ms != 0 &&
-             (int32_t)(now - s.quick_sel_ms) < V2_UI_VAL_MS &&
+             (int32_t)(now - s.quick_sel_ms) < (int32_t)val_dur &&
              s.quick_sel_from != s.quick_sel) ||
             (s.scene == SC_MODEL && s.model_row_ms != 0 &&
-             (int32_t)(now - s.model_row_ms) < V2_UI_VAL_MS &&
+             (int32_t)(now - s.model_row_ms) < (int32_t)val_dur &&
              s.model_row_from != (int8_t)s.model_row);
         const bool prof_anim =
             (s.scene == SC_PROFILE && s.profile_sel_ms != 0 &&
-             (int32_t)(now - s.profile_sel_ms) < V2_UI_VAL_MS) ||
+             (int32_t)(now - s.profile_sel_ms) < (int32_t)val_dur) ||
             (s.scene == SC_PROFILE_SLOT && s.profile_btn_ms != 0 &&
-             (int32_t)(now - s.profile_btn_ms) < PROFILE_BTN_ANIM_MS) ||
+             (int32_t)(now - s.profile_btn_ms) < (int32_t)btn_dur) ||
             (s.scene == SC_MODE_CONFIRM && s.mode_confirm_ms != 0 &&
-             (int32_t)(now - s.mode_confirm_ms) < MODE_CONFIRM_ANIM_MS &&
+             (int32_t)(now - s.mode_confirm_ms) < (int32_t)mode_dur &&
              s.mode_confirm_from != s.mode_confirm_sel);
         // editing a value animates the hatch stripes, and the device page
         // sweeps the antenna arcs: keep redrawing at the loop's full rate
@@ -9744,14 +9861,14 @@ void v2_ui_task(void *arg)
                 // flow-only frame: repaint the hatch rect and flush just that
                 // band (a full-frame flush would take ~13 ms over SPI)
                 quick_draw_hatch(s.hatch_x, s.hatch_y, s.hatch_w, 7,
-                                 (int)(now / V2_UI_HATCH_STEP_MS));
+                                 motion_hatch_phase(now));
                 v2_display_flush_strip(s.hatch_x, s.hatch_y, s.hatch_w, 7, 0);
             } else if (ant_flow && s.ant_flush_on && !flow_sync &&
                        !s_bg_animating) {
                 // arc sweep frame: repaint the icon rect and push its four
                 // 8-row strips
                 draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
-                                  (int)((now / V2_UI_ANT_STEP_MS) % 3));
+                                  (int)((now / motion_dur(V2_UI_ANT_STEP_MS)) % 3));
                 for (int ay = ANT_ICON_Y; ay < ANT_ICON_Y + ICON_H; ay += 8) {
                     v2_display_flush_strip(ANT_ICON_X, ay, ICON_W, 8, 0);
                 }
@@ -9768,7 +9885,7 @@ void v2_ui_task(void *arg)
                                                0);
                     }
                 }
-                const int phase = (int)(now / V2_UI_HATCH_STEP_MS);
+                const int phase = motion_hatch_phase(now);
                 if (phase != s.live_phase) {
                     live_hatch(phase);
                     live_hatch_flush();
@@ -9785,15 +9902,13 @@ void v2_ui_task(void *arg)
                     // transition on its first frame.
                     const uint32_t draw_now = now_ms();
                     const uint32_t el = draw_now - s.slide_start_ms;
-                    if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
+                    const uint32_t slide_dur = motion_dur(V2_UI_SLIDE_MS);
+                    if ((int32_t)(el - slide_dur) >= 0) {
                         s.slide_active = false;
                         v2_display_flush();
                     } else {
-                        int stage = (int)((el * V2_UI_DISSOLVE_STEPS) /
-                                          V2_UI_SLIDE_MS);
-                        if (stage >= V2_UI_DISSOLVE_STEPS) {
-                            stage = V2_UI_DISSOLVE_STEPS - 1;
-                        }
+                        int stage = motion_stage(el, slide_dur,
+                                                 V2_UI_DISSOLVE_STEPS);
                         if (stage > s.slide_reveal) {
                             const int prev = s.slide_reveal;
                             for (int ty = 0; ty < DISS_ROWS; ty++) {

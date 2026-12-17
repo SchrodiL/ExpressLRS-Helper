@@ -482,6 +482,29 @@ test('the OTA hotspot opens from a 5 s DOWN hold, shows progress, and closes on 
     assert.equal(s.ex.sim_monitor_mode(), 1, 'closing OTA must stay in monitor mode');
 });
 
+test('live monitor data animates like the hardware link and telemetry streams', async () => {
+    const s = await boot();
+    s.advanceTo(1500);
+    for (let i = 0; i < 3; i++) s.tap(ADC.right);
+    assert.equal(s.scene(), SC.TLM_CH, 'RIGHT x3 must reach the channels page');
+    const chA = s.panel();
+    s.advance(400);
+    const chB = s.panel();
+    const barDiff = regionDiff(chA, chB, 8, 22, 232, 112);
+    assert.ok(barDiff > 100,
+        `channel bars did not move with simulated RC channels (${barDiff} px changed)`);
+
+    s.tap(ADC.right);
+    s.tap(ADC.right);
+    assert.equal(s.scene(), SC.TLM_ATT, 'RIGHT x2 more must reach the attitude page');
+    const attA = s.panel();
+    s.advance(400);
+    const attB = s.panel();
+    const attDiff = regionDiff(attA, attB, 4, 22, 236, 90);
+    assert.ok(attDiff > 40,
+        `attitude values did not move with simulated telemetry (${attDiff} px changed)`);
+});
+
 test('classic submenus do not get the ELRS header bar', async () => {
     const s = await boot({ style: UI_STYLE.classic });
     s.advanceTo(1400);

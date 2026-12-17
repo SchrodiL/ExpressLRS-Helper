@@ -240,6 +240,16 @@ export function createThemeModel(overrides = {}) {
     fontIndex: Number.isInteger(overrides.fontIndex) ? overrides.fontIndex : 0xff,
     // 0 = classic dark/orange layout, 1 = ELRS radio-tool layout.
     uiStyle: style,
+    // Motion profile written in the v3 payload. 100% keeps the original
+    // timing; curve 0 keeps each animation's own easing.
+    animSpeed: Number.isInteger(overrides.animSpeed) &&
+      overrides.animSpeed >= 25 && overrides.animSpeed <= 250
+      ? overrides.animSpeed
+      : 100,
+    animCurve: Number.isInteger(overrides.animCurve) &&
+      overrides.animCurve >= 0 && overrides.animCurve <= 4
+      ? overrides.animCurve
+      : 0,
   };
 
   /*
@@ -255,9 +265,38 @@ export function createThemeModel(overrides = {}) {
     model.colors = { ...paletteForStyle(styleValue) };
   }
 
+  function setAnimSpeed(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) {
+      throw new RangeError(`animation speed must be a number (got ${value})`);
+    }
+    model.animSpeed = Math.max(25, Math.min(250, Math.round(n)));
+    return model.animSpeed;
+  }
+
+  function setAnimCurve(value) {
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 0 || n > 4) {
+      throw new RangeError(`animation curve must be 0..4 (got ${value})`);
+    }
+    model.animCurve = n;
+    return n;
+  }
+
+  function setColor(key, value) {
+    if (!Object.prototype.hasOwnProperty.call(model.colors, key)) {
+      throw new RangeError(`unknown theme colour ${key}`);
+    }
+    if (!Number.isInteger(value) || value < 0 || value > 0xffff) {
+      throw new RangeError(`colour must be an RGB565 value (got ${value})`);
+    }
+    model.colors[key] = value;
+    return value;
+  }
+
   function themeConfig() {
     return {
-      version: 2,
+      version: 3,
       pageCount: model.pageCount,
       quickRows: model.quickRows,
       pageOrder: model.pageOrder.slice(0, MAX_PAGE_ORDER),
@@ -267,6 +306,8 @@ export function createThemeModel(overrides = {}) {
       fontIndex: model.fontIndex,
       colors: { ...model.colors },
       uiStyle: model.uiStyle,
+      animSpeed: model.animSpeed,
+      animCurve: model.animCurve,
     };
   }
 
@@ -583,6 +624,9 @@ export function createThemeModel(overrides = {}) {
     setPageOrder,
     movePage,
     setUiStyle,
+    setAnimSpeed,
+    setAnimCurve,
+    setColor,
     imageForBackground,
   });
   return model;

@@ -49,11 +49,13 @@ _Static_assert(offsetof(v2_theme_cfg_t, color_text_dim) + 2 == V2_THEME_BYTES_V1
 static v2_theme_cfg_t s_cfg;
 static bool s_ready;
 static uint8_t s_ui_style;
+static uint8_t s_anim_speed;
+static uint8_t s_anim_curve;
 
 /* Host seam. The buffer is copied so the caller's array need not outlive the
  * call; without the copy a later v2_theme_init() would read a dead stack
- * frame if the caller forgot to reset the seam. Sized for a v2 payload. */
-static uint8_t s_test_cfg[V2_THEME_BYTES_V2];
+ * frame if the caller forgot to reset the seam. Sized for a v3 payload. */
+static uint8_t s_test_cfg[V2_THEME_BYTES_V3];
 static size_t s_test_len;
 
 /* Today's UI, byte for byte: the five main pages, no backgrounds, no dim,
@@ -63,6 +65,8 @@ static void install_defaults(void)
     memset(&s_cfg, 0, sizeof(s_cfg));
     s_cfg.version = V2_THEME_VERSION_V1;
     s_ui_style = V2_THEME_UI_CLASSIC;
+    s_anim_speed = V2_THEME_ANIM_SPEED_DEFAULT;
+    s_anim_curve = V2_THEME_ANIM_CURVE_STANDARD;
     s_cfg.page_count = 5;
     s_cfg.font_index = 0xFF;   /* built-in 5x7 */
 
@@ -106,13 +110,30 @@ static bool apply_cfg(const uint8_t *payload, size_t len)
     memcpy(&in, payload, sizeof(in));
 
     uint8_t style = V2_THEME_UI_CLASSIC;
-    if (in.version == V2_THEME_VERSION_V2) {
+    uint8_t speed = V2_THEME_ANIM_SPEED_DEFAULT;
+    uint8_t curve = V2_THEME_ANIM_CURVE_STANDARD;
+    if (in.version == V2_THEME_VERSION_V2 || in.version == V2_THEME_VERSION_V3) {
         if (len < V2_THEME_BYTES_V2) {
-            return false;   /* claims v2 but the style byte is missing */
+            return false;   /* claims v2/v3 but the style byte is missing */
         }
         style = payload[V2_THEME_BYTES_V1];
         if (style != V2_THEME_UI_CLASSIC && style != V2_THEME_UI_ELRS) {
             return false;   /* unknown style: do not guess a layout */
+        }
+        if (in.version == V2_THEME_VERSION_V3) {
+            if (len < V2_THEME_BYTES_V3) {
+                return false;   /* claims v3 but the motion bytes are missing */
+            }
+            speed = payload[V2_THEME_BYTES_V2];
+            curve = payload[V2_THEME_BYTES_V2 + 1];
+            if (curve > V2_THEME_ANIM_CURVE_MAX) {
+                return false;   /* unknown curve: do not guess a shape */
+            }
+            if (speed < V2_THEME_ANIM_SPEED_MIN) {
+                speed = V2_THEME_ANIM_SPEED_MIN;
+            } else if (speed > V2_THEME_ANIM_SPEED_MAX) {
+                speed = V2_THEME_ANIM_SPEED_MAX;
+            }
         }
     } else if (in.version != V2_THEME_VERSION_V1) {
         return false;
@@ -127,6 +148,8 @@ static bool apply_cfg(const uint8_t *payload, size_t len)
 
     s_cfg = in;
     s_ui_style = style;
+    s_anim_speed = speed;
+    s_anim_curve = curve;
     return true;
 }
 
@@ -245,6 +268,16 @@ uint8_t v2_theme_ui_style(void)
     return s_ui_style;
 }
 
+uint8_t v2_theme_anim_speed(void)
+{
+    return s_anim_speed;
+}
+
+uint8_t v2_theme_anim_curve(void)
+{
+    return s_anim_curve;
+}
+
 void v2_theme_test_set_cfg(const uint8_t *cfg, size_t len)
 {
     if (cfg == NULL || len < V2_THEME_BYTES_V1) {
@@ -252,10 +285,10 @@ void v2_theme_test_set_cfg(const uint8_t *cfg, size_t len)
         return;
     }
     /*
-     * The seam buffer is one byte larger than the v1 struct so a v2 payload
-     * (struct + style byte) fits without truncating the style.
+     * The seam buffer holds a full v3 payload (struct + style + motion bytes)
+     * so the parser can validate complete v3 payloads without truncation.
      */
-    const size_t n = len < V2_THEME_BYTES_V2 ? len : V2_THEME_BYTES_V2;
+    const size_t n = len < V2_THEME_BYTES_V3 ? len : V2_THEME_BYTES_V3;
     memcpy(s_test_cfg, cfg, n);
     s_test_len = n;
 }

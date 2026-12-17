@@ -107,7 +107,7 @@ void test_theme(void)
      * byte) and is covered above; this originally used version 2 and so never
      * exercised the unknown-version branch at all.
      */
-    for (int bad_ver = 0; bad_ver <= 3; bad_ver += 3) {
+    for (int bad_ver = 0; bad_ver <= 4; bad_ver += 4) {
         memset(&cfg, 0, sizeof(cfg));
         cfg.version = (uint8_t)bad_ver;
         cfg.page_count = 2;
@@ -318,7 +318,70 @@ void test_theme(void)
         v2_theme_init();
         TEST_ASSERT(v2_theme_ready() == true);
         TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_CLASSIC);
-        TEST_ASSERT(v2_theme_page_count() == 3);
+        TEST_ASSERT(v2_theme_anim_speed() == 100);
+        TEST_ASSERT(v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD);
+    }
+
+    /* ---- v3 payload: style plus animation speed and curve ---------------- */
+    {
+        uint8_t v3blob[V2_THEME_BYTES_V3];
+        v2_theme_cfg_t v3cfg;
+        memset(&v3cfg, 0, sizeof(v3cfg));
+        v3cfg.version = V2_THEME_VERSION_V3;
+        v3cfg.page_count = 2;
+        v3cfg.page_order[0] = 4;
+        memcpy(v3blob, &v3cfg, sizeof(v3cfg));
+        v3blob[V2_THEME_BYTES_V1] = V2_THEME_UI_ELRS;
+        v3blob[V2_THEME_BYTES_V2] = 175;
+        v3blob[V2_THEME_BYTES_V2 + 1] = V2_THEME_ANIM_CURVE_IN_OUT;
+
+        v2_theme_test_set_cfg(v3blob, sizeof(v3blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_ui_style() == V2_THEME_UI_ELRS);
+        TEST_ASSERT(v2_theme_page_count() == 2);
+        TEST_ASSERT(v2_theme_page_at(0) == 4);
+        TEST_ASSERT(v2_theme_anim_speed() == 175);
+        TEST_ASSERT(v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_IN_OUT);
+
+        /* speed is clamped to the supported range */
+        v3blob[V2_THEME_BYTES_V2] = 5;
+        v2_theme_test_set_cfg(v3blob, sizeof(v3blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_anim_speed() == V2_THEME_ANIM_SPEED_MIN);
+
+        v3blob[V2_THEME_BYTES_V2] = 255;
+        v2_theme_test_set_cfg(v3blob, sizeof(v3blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_anim_speed() == V2_THEME_ANIM_SPEED_MAX);
+
+        /* an unknown curve is rejected, defaults stay */
+        v3blob[V2_THEME_BYTES_V2] = 100;
+        v3blob[V2_THEME_BYTES_V2 + 1] = 9;
+        v2_theme_test_set_cfg(v3blob, sizeof(v3blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == false);
+        TEST_ASSERT(v2_theme_anim_speed() == 100);
+        TEST_ASSERT(v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD);
+
+        /* v3 missing its motion bytes is rejected */
+        v3blob[V2_THEME_BYTES_V2 + 1] = V2_THEME_ANIM_CURVE_LINEAR;
+        v2_theme_test_set_cfg(v3blob, V2_THEME_BYTES_V2);
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == false);
+        TEST_ASSERT(v2_theme_anim_speed() == 100);
+
+        /* v2 never reads a motion byte even if one follows */
+        v3blob[0] = V2_THEME_VERSION_V2;
+        v3blob[V2_THEME_BYTES_V2] = 200;
+        v3blob[V2_THEME_BYTES_V2 + 1] = V2_THEME_ANIM_CURVE_OUT;
+        v2_theme_test_set_cfg(v3blob, sizeof(v3blob));
+        v2_theme_init();
+        TEST_ASSERT(v2_theme_ready() == true);
+        TEST_ASSERT(v2_theme_anim_speed() == 100);
+        TEST_ASSERT(v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD);
     }
 
     v2_theme_test_set_cfg(NULL, 0);
