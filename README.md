@@ -1,4 +1,4 @@
-# ELRS Helper (V2 Bridge Board)
+# ELRS Helper
 
 **English** | [中文](#中文)
 
@@ -37,19 +37,19 @@ For OTA, upload the built `build/elrshelper.bin` from the `http://10.0.0.1` web 
 
 - Power the board from the radio module bay; it boots into forwarding/monitor mode.
 - On the radio (PL18U or ST16), enable **External RF** and select **CRSF2** mode.
-- **Monitor**: LEFT/RIGHT cycle the home page and six telemetry pages; UP opens ABOUT, DOWN returns; on CHANNELS, short-press CENTER toggles bar/numeric view.
-- **OTA update**: on the monitor home page hold DOWN for 5 s, confirm `ENTER OTA UPDATE` with UP/DOWN + CENTER (LEFT cancels), then upload firmware at `http://10.0.0.1`; press CENTER on the OTA page (when idle) to close the hotspot.
+- **Monitor**: LEFT/RIGHT cycle the home page and six telemetry pages; long-press LEFT or RIGHT returns to device home. UP opens ABOUT, DOWN returns; on CHANNELS, short-press CENTER toggles bar/numeric view.
+- **OTA update**: on the monitor home page hold DOWN for 5 s, choose `CONFIRM`/`EXIT` with UP/DOWN and press CENTER to confirm `ENTER OTA UPDATE`, then upload firmware at `http://10.0.0.1`; press CENTER on the OTA page (when idle) to close the hotspot.
 - **Enter/exit settings**: long-press CENTER from any monitor page, then confirm `ENTERING SETUP` with UP/DOWN + CENTER (LEFT cancels). Forwarding pauses while the helper acts as CRSF host on the module side. Long-press CENTER again and confirm `EXITING SETUP` to resume forwarding.
 - **Logs** (USB-Serial-JTAG): silent by default; send `read` + Enter to enable, `stop` + Enter or unplug USB to disable.
-- UI details: [V2_UI.md](V2_UI.md) · CRSF2 protocol notes: [CRSF2.md](CRSF2.md).
+- UI details: [UI.md](UI.md) · CRSF2 protocol notes: [CRSF2.md](CRSF2.md).
 
 #### Settings mode
 
 - **Device home**: LEFT/RIGHT cycle quick-setting pages (`RF MODE`, `RF POWER`, `RF LINK`, `VTX`, `WIFI/BLE`, `BACKPACK`); pages the module does not expose are skipped, and stepping past either end returns to device home. UP opens PROFILE, DOWN opens BINDING, CENTER opens MODEL.
-- **Quick-setting pages**: UP/DOWN select a row; CENTER enters edit for select/number rows or executes commands; LEFT/RIGHT change the value; CENTER saves. While editing, long-press LEFT cancels back to device home. WIFI/BLE commands switch to a locked status page; press CENTER there to stop.
+- **Quick-setting pages**: UP/DOWN select a row; CENTER enters edit for select/number rows or executes commands; LEFT/RIGHT change the value; CENTER saves. In non-editing state, long-press LEFT or RIGHT returns to device home. WIFI/BLE commands switch to a locked status page; press CENTER there to stop.
 - **MODEL**: UP/DOWN select `ID` or `MATCH`; CENTER enters edit; LEFT/RIGHT change the ID or toggle match; CENTER sends/applies; LEFT/RIGHT while browsing returns to device home.
 - **PROFILE**: LEFT/RIGHT choose one of 3 slots, CENTER opens it; UP/DOWN select `OVERWRITE`/`SAVE` or `APPLY` (empty slots only offer `SAVE`); CENTER opens the confirmation page, CENTER confirms and LEFT cancels; LEFT/RIGHT return from a slot, DOWN returns from the slot list to device home.
-- **BINDING**: LEFT/RIGHT switch between `BIND` and `SET BINDING PHRASE` (ELRS 4.1+); CENTER triggers binding or opens the 3×4 keypad (UP/DOWN/LEFT/RIGHT move, CENTER types/RTN/OK, RTN deletes or exits); UP or long-press LEFT returns to device home.
+- **BINDING**: LEFT/RIGHT switch between `BIND` and `SET BINDING PHRASE` (ELRS 4.1+); CENTER triggers binding or opens the 3×4 keypad (UP/DOWN/LEFT/RIGHT move, CENTER types/RTN/OK, RTN deletes or exits); UP returns to device home.
 
 ### Community
 
@@ -91,19 +91,19 @@ OTA 更新：在 `http://10.0.0.1` 页面上传编译生成的 `build/elrshelper
 
 - 由遥控器模块仓供电，开机直接进入转发/监视模式。
 - 在遥控器（PL18U 或 ST16）上开启**外置射频**并选择 **CRSF2** 模式。
-- **监视模式**：LEFT/RIGHT 循环切换首页与六个回传页；UP 进入 ABOUT，DOWN 返回；在 CHANNELS 页短按中键切换条形/数值视图。
-- **OTA 更新**：在监视首页长按 DOWN 5 s，UP/DOWN 选择并用中键确认 `ENTER OTA UPDATE`（LEFT 取消），再在 `http://10.0.0.1` 上传固件；空闲时在 OTA 页按中键关闭热点。
+- **监视模式**：LEFT/RIGHT 循环切换首页与六个回传页，长按 LEFT 或 RIGHT 直接回到设备首页；UP 进入 ABOUT，DOWN 返回；在 CHANNELS 页短按中键切换条形/数值视图。
+- **OTA 更新**：在监视首页长按 DOWN 5 s，UP/DOWN 选择 `CONFIRM`/`EXIT` 并用中键确认 `ENTER OTA UPDATE`，再在 `http://10.0.0.1` 上传固件；空闲时在 OTA 页按中键关闭热点。
 - **进入/退出设置**：在任意监视页长按中键，UP/DOWN 选择并用中键确认 `ENTERING SETUP`（LEFT 取消）。进入后暂停遥控转发，helper 在模块侧作为 CRSF 主机工作；再次长按中键并确认 `EXITING SETUP` 恢复转发。
 - **日志**（USB-Serial-JTAG）：默认不输出；在串口发送 `read` 加回车打开，发送 `stop` 加回车或拔掉 USB 关闭。
-- 界面说明：[V2_UI.md](V2_UI.md) · CRSF2 协议说明：[CRSF2.md](CRSF2.md)。
+- 界面说明：[UI.md](UI.md) · CRSF2 协议说明：[CRSF2.md](CRSF2.md)。
 
 #### 设置模式
 
 - **设备首页**：LEFT/RIGHT 循环切换快捷设置页（`RF MODE`、`RF POWER`、`RF LINK`、`VTX`、`WIFI/BLE`、`BACKPACK`），模块未提供的页面自动跳过，越过首尾返回设备首页；UP 进入配置档 PROFILE，DOWN 进入绑定 BINDING，CENTER 进入 MODEL。
-- **快捷设置页**：UP/DOWN 选择行；CENTER 对选项/数值行进入编辑，对命令行直接执行；LEFT/RIGHT 修改数值；CENTER 保存。编辑时长按 LEFT 取消并返回设备首页。WIFI/BLE 命令会进入锁定状态页，按 CENTER 停止。
+- **快捷设置页**：UP/DOWN 选择行；CENTER 对选项/数值行进入编辑，对命令行直接执行；LEFT/RIGHT 修改数值；CENTER 保存。非编辑状态下长按 LEFT 或 RIGHT 返回设备首页。WIFI/BLE 命令会进入锁定状态页，按 CENTER 停止。
 - **MODEL**：UP/DOWN 选择 `ID` 或 `MATCH`；CENTER 进入编辑；LEFT/RIGHT 修改 ID 或切换 MATCH；CENTER 发送/应用；浏览时按 LEFT/RIGHT 返回设备首页。
 - **PROFILE**：LEFT/RIGHT 选择 3 个槽位之一，CENTER 进入；UP/DOWN 选择 `OVERWRITE`/`SAVE` 或 `APPLY`（空槽只有 `SAVE`）；CENTER 进入确认页，CENTER 确认、LEFT 取消；槽位内 LEFT/RIGHT 返回槽位列表，槽位列表按 DOWN 返回设备首页。
-- **BINDING**：LEFT/RIGHT 在 `BIND` 和 `SET BINDING PHRASE`（需 ELRS 4.1+）之间切换；CENTER 执行绑定或打开 3×4 键盘（UP/DOWN/LEFT/RIGHT 移动，CENTER 输入/RTN/OK，RTN 删除或退出）；按 UP 或长按 LEFT 返回设备首页。
+- **BINDING**：LEFT/RIGHT 在 `BIND` 和 `SET BINDING PHRASE`（需 ELRS 4.1+）之间切换；CENTER 执行绑定或打开 3×4 键盘（UP/DOWN/LEFT/RIGHT 移动，CENTER 输入/RTN/OK，RTN 删除或退出）；按 UP 返回设备首页。
 
 ### 交流
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// Bridge/forwarder board (ELRS helper V2): ST7789V 240x135 SPI,
+// Bridge/forwarder board (ELRS helper): ST7789V 240x135 SPI,
 // 3.3V 5-way key ladder.
 // Topology: radio (PL18 Ultra CRSF2, SPORTI) -> GPIO7 (RMT 8N0.5)
 //           module (ELRS TX, SPORTO)          -> GPIO0 (UART 8N1 half-duplex)

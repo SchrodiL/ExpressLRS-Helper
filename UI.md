@@ -1,4 +1,4 @@
-# V2 转发板 UI 使用说明
+# ELRS Helper 转发板 UI 使用说明
 
 界面按 ExpressLRS PR #3884（`feature/cool-ui`，160×80 TFT）的参考图复刻：
 黑底、灰色细线、信号橙强调、红色告警；头部色块 + 标题，数值用大字号，右侧单位小字，
@@ -75,13 +75,13 @@ UP/DOWN 翻页，LEFT 回 LINK，CENTER 进 SETTINGS。
   LQ / BAT 一列位于 x=86（RSSI / POWER 一列位于 x=6）。
   转发模式下的页面导航：设备首页与六个回传页组成横向循环页面环，RIGHT 前进、
   LEFT 后退，首尾循环（设备首页 ↔ 第 1 页 ↔ … ↔ 第 6 页），转场为对应方向的
-  横向溶解；UP/DOWN 不翻页，其中 UP 进入 About 页（左侧 GitHub 项目二维码、
-  右侧 QQ 群二维码，DOWN 返回进入前的页面），CENTER 短按仅在
-  `CHANNELS` 页切换条形/数值视图（其余页面不动作），长按 CENTER 仍弹出进入设置
-  确认页。
-  About 页两个二维码均为白底 99×99 卡片，均由 `v2_config.h` 中的 URL 实时编码：
-  左侧 `V2_ABOUT_GITHUB_URL`（`https://github.com/SchrodiL/ExpressLRS-Helper`），
-  右侧 `V2_ABOUT_QQ_URL`（`https://qm.qq.com/q/LIcQjd0Ec`）；两者都强制为
+  横向溶解；长按 LEFT 或 RIGHT 直接回到设备首页；UP/DOWN 不翻页，其中 UP 进入
+  About 页（左侧 GitHub 项目二维码、右侧 QQ 群二维码，DOWN 返回进入前的页面），
+  CENTER 短按仅在 `CHANNELS` 页切换条形/数值视图（其余页面不动作），长按 CENTER
+  仍弹出进入设置确认页。
+  About 页两个二维码均为白底 99×99 卡片，均由配置文件中的 URL 实时编码：
+  左侧为 GitHub 项目地址（`https://github.com/SchrodiL/ExpressLRS-Helper`），
+  右侧为 QQ 群地址（`https://qm.qq.com/q/LIcQjd0Ec`）；两者都强制为
   Version 3（29×29 模块），模块大小 3 px，二维码外框同为 99×99。
   六个回传页（标题右上角为 `n/6` 页码）：
   - `LINK STATS`：左右两张卡片显示上行/下行大号 LQ（4 倍字体）与 10 段橙色分段条；
@@ -111,16 +111,17 @@ UP/DOWN 翻页，LEFT 回 LINK，CENTER 进 SETTINGS。
   `crsf_parse_rc_channels()` 更新，用于判断 0x16 数据是否过期。
 - 设置模式：任意页面（OTA 页除外）长按 CENTER 弹出确认页，进入时标题显示 `ENTERING SETUP`，
   退出时显示 `EXITING SETUP`（标题字母两端与按钮左右边缘对齐）；下方为上下两个按钮 `CONFIRM` / `EXIT`，橙色预选框随 UP/DOWN
-  在按钮间滑动切换，CENTER 执行当前选项、LEFT 直接取消。确认页的进入与退出（确认、EXIT、LEFT）都播放全屏粒子转场：
+  在按钮间滑动切换，CENTER 执行当前选项、LEFT 直接取消（OTA 确认页除外）。确认页的进入与退出（确认、EXIT、LEFT）都播放全屏粒子转场：
   当前页按 4x4 像素块打散成全屏粒子并淡出（220 ms），随后目标页从全屏散点汇聚、放大回亮（260 ms），
   转场期间忽略按键。确认进入后关闭遥控转发，helper 作为
   CRSF 主机在模块侧做设备查询、参数读取/写入，界面切到旧的设置页面（`SC_DEVICE` 为首页，
-  短按 CENTER 进模型页、UP 配置档、DOWN 绑定、LEFT/RIGHT 快速设置页）。再次长按 CENTER
+  短按 CENTER 进模型页、UP 配置档、DOWN 绑定、LEFT/RIGHT 快速设置页；快速设置页
+  非编辑状态下长按 LEFT 或 RIGHT 返回设备首页）。再次长按 CENTER
   弹出 `EXITING SETUP` 确认页，确认后恢复转发并回到 `SC_DEVICE`。
 - CENTER 短按改为释放时触发，长按不会先触发页面动作。
-- OTA 更新入口：监视模式设备首页（`SC_DEVICE`）长按 DOWN 5 s（`V2_OTA_HOLD_MS`）弹出
+- OTA 更新入口：监视模式设备首页（`SC_DEVICE`）长按 DOWN 5 s 弹出
   二次确认页 `ENTER OTA UPDATE`，与设置模式确认页共用 CONFIRM/EXIT 按钮与全屏粒子
-  消散/重组特效（UP/DOWN 切换选项、CENTER 确认、LEFT 取消；取消后粒子返回首页）。
+  消散/重组特效（UP/DOWN 切换选项、CENTER 确认；选择 EXIT 后粒子返回首页，LEFT 无动作）。
   确认后以粒子转场进入 OTA WiFi 页并打开热点；页面空闲时按 CENTER 关闭热点并粒子
   返回首页，模块连接时也会自动退出热点。OTA WiFi 页面右下角显示橙色 `OTA` 标签
   （与左下角状态灰字同为 1 倍字号）。上传期间页面锁定，完成后自动重启。

@@ -33,7 +33,7 @@ void v2_app_main(void)
 	ESP_ERROR_CHECK(v2_key_init());
 
 	ESP_LOGI(TAG,
-	         "ELRS helper V2 bridge: module IO%d %lu 8N1 | radio IO%d %d 8N0.5",
+	         "ELRS helper bridge: module IO%d %lu 8N1 | radio IO%d %d 8N0.5",
 	         CRSF_GPIO_TXRX, (unsigned long)crsf_driver_get_current_baudrate(),
 	         V2_RADIO_GPIO, V2_RADIO_BAUDRATE);
 

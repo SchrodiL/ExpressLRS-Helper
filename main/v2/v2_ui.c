@@ -94,6 +94,7 @@ typedef struct {
     uint32_t last_input_ms;    // last key event timestamp
     bool ota_hold_active;      // monitor home: DOWN hold in progress
     uint32_t ota_hold_ms;      // timestamp when DOWN was pressed
+    int8_t hnav_dir;           // pending LEFT/RIGHT short-press on carousels
     bool prev_connected;       // module link edge detection
     scene_t ota_return_scene;  // page restored when the hotspot closes
     uint32_t ota_restart_ms;   // 0 = none; deadline to reboot after OTA
@@ -6491,6 +6492,7 @@ static void ota_scene_enter_from_confirm(void)
         s.ota_return_scene = SC_DEVICE;
     }
     s.ota_restart_ms = 0;
+    s.hnav_dir = 0;
     s.scene = SC_OTA_WIFI;
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
@@ -6522,6 +6524,7 @@ static void enter_settings_mode(void)
     s.rebuild_pending = false;
     s.reload_scheduled = false;
     s.refresh_quiet = false;
+    s.hnav_dir = 0;
     s.menu_n = 0;
     s.menu_sel = 0;
     s.menu_top = 0;
@@ -6563,6 +6566,7 @@ static void leave_settings_mode(void)
     s.load_requested = false;
     s.rebuild_pending = false;
     s.reload_scheduled = false;
+    s.hnav_dir = 0;
     s.scene = SC_DEVICE;
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
@@ -6579,6 +6583,7 @@ static void mode_confirm_open(mode_confirm_kind_t kind)
     s.mode_confirm_from = 0;
     s.mode_confirm_ms = 0;
     s.ota_hold_active = false;
+    s.hnav_dir = 0;
     s.scene = SC_MODE_CONFIRM;
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
@@ -6681,7 +6686,9 @@ static void handle_key(const v2_key_event_t *ev)
             return;
         }
         if (ev->key == V2_KEY_LEFT && press) {
-            mode_confirm_close_to(s.mode_confirm_back);
+            if (s.mode_confirm_kind != MODE_CONFIRM_OTA) {
+                mode_confirm_close_to(s.mode_confirm_back);
+            }
             return;
         }
         return;
@@ -6744,11 +6751,6 @@ static void handle_key(const v2_key_event_t *ev)
 
     if (s.scene == SC_QUICK) {
         if (s.quick_edit) {
-            if (ev->key == V2_KEY_LEFT && longp) {
-                s.quick_edit = false;
-                scene_slide(SC_DEVICE, 1, -1);
-                return;
-            }
             if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
                 const int i = s.quick_row_slot[s.quick_sel];
                 if ((press || repeat) && s.quick_id[i] >= 0) {
@@ -6782,15 +6784,24 @@ static void handle_key(const v2_key_event_t *ev)
             }
             return;
         }
-        if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
-            const int next = quick_page_step(s.quick_page,
-                                             ev->key == V2_KEY_RIGHT ? 1 : -1);
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
             const int hdir = ev->key == V2_KEY_RIGHT ? 1 : -1;
-            if (next < 0) {
+            if (press) {
+                s.hnav_dir = (int8_t)hdir;
+            } else if (longp) {
+                s.hnav_dir = 0;
                 scene_slide(SC_DEVICE, 1, hdir);
-            } else {
-                quick_goto(next);
-                slide_begin(1, hdir);
+            } else if (ev->evt == V2_KEY_EVT_RELEASE) {
+                if (s.hnav_dir == (int8_t)hdir) {
+                    s.hnav_dir = 0;
+                    const int next = quick_page_step(s.quick_page, hdir);
+                    if (next < 0) {
+                        scene_slide(SC_DEVICE, 1, hdir);
+                    } else {
+                        quick_goto(next);
+                        slide_begin(1, hdir);
+                    }
+                }
             }
             return;
         }
@@ -6877,10 +6888,6 @@ static void handle_key(const v2_key_event_t *ev)
         const int sel = uid_ok ? s.bind_sel : 1;
         if (ev->key == V2_KEY_UP && press) {
             scene_slide(SC_DEVICE, 0, -1);
-            return;
-        }
-        if (ev->key == V2_KEY_LEFT && longp) {
-            scene_slide(SC_DEVICE, 1, -1);
             return;
         }
         if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && (press || repeat)) {
@@ -7090,8 +7097,21 @@ static void handle_key(const v2_key_event_t *ev)
             }
             return;
         }
-        if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
-            monitor_page_step(ev->key == V2_KEY_RIGHT ? 1 : -1);
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            const int mdir = ev->key == V2_KEY_RIGHT ? 1 : -1;
+            if (press) {
+                s.hnav_dir = (int8_t)mdir;
+            } else if (longp) {
+                s.hnav_dir = 0;
+                if (s.scene != SC_DEVICE) {
+                    scene_slide(SC_DEVICE, 1, mdir);
+                }
+            } else if (ev->evt == V2_KEY_EVT_RELEASE) {
+                if (s.hnav_dir == (int8_t)mdir) {
+                    s.hnav_dir = 0;
+                    monitor_page_step(mdir);
+                }
+            }
         } else if (ev->key == V2_KEY_UP && press) {
             s.about_back = s.scene;
             scene_slide(SC_ABOUT, 0, -1);
@@ -7324,6 +7344,7 @@ static void v2_ui_task(void *arg)
     s.last_fps_ms = now;
     s.last_input_ms = now;
     s.ota_hold_active = false;
+    s.hnav_dir = 0;
 
     while (1) {
         now = now_ms();

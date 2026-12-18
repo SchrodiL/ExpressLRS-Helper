@@ -38,7 +38,7 @@ ESP-IDF 插件默认也用它。`sdkconfig.defaults` 已写入转发板控制台
 RX 同理：`gpio_set_direction(INPUT)` 释放输出后，再
 `gpio_matrix_in(pin, U1RXD_IN_IDX, inverted)`。
 
-## 转发板（V2）
+## 转发板
 
 | 功能 | 引脚 / 说明 |
 |---|---|
@@ -58,7 +58,7 @@ RX 同理：`gpio_set_direction(INPUT)` 释放输出后，再
 构建：
 
 ```bash
-idf.py build                 # 默认就是 V2
+idf.py build                 # 默认构建转发板固件
 idf.py -p COMx flash
 ```
 
