@@ -85,7 +85,8 @@ static int64_t s_helper_reply_until_us = 0;
 static int64_t s_module_reply_us = 0;
 
 static volatile bool s_settings_req = false;
-static bool s_settings_active = false;
+static volatile bool s_ble_config_req = false;
+static volatile bool s_settings_active = false;
 static TickType_t s_last_step_tick = 0;
 
 typedef struct {
@@ -445,7 +446,9 @@ static void bridge_task(void *arg)
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
 
         // Mode transition: RC forwarding <-> helper-owned CRSF settings.
-        const bool settings_req = s_settings_req;
+        // The physical UI and BLE have separate requests; only one owner is
+        // admitted at a time by v2_bridge_ble_config_enter() / the UI guard.
+        const bool settings_req = s_settings_req || s_ble_config_req;
         if (settings_req != s_settings_active) {
             s_settings_active = settings_req;
             txq_clear();
@@ -525,7 +528,38 @@ static void bridge_task(void *arg)
 
 void v2_bridge_set_settings_mode(bool enable)
 {
+    if (enable && s_ble_config_req) {
+        // BLE owns config mode; ignore a stray local-UI request.
+        return;
+    }
     s_settings_req = enable;
+}
+
+bool v2_bridge_ble_config_enter(void)
+{
+    if (s_ble_config_req) {
+        return true;
+    }
+    if (s_settings_req || s_settings_active) {
+        return false;
+    }
+    s_ble_config_req = true;
+    return true;
+}
+
+void v2_bridge_ble_config_exit(void)
+{
+    s_ble_config_req = false;
+}
+
+bool v2_bridge_ble_config_active(void)
+{
+    return s_ble_config_req;
+}
+
+bool v2_bridge_settings_active(void)
+{
+    return s_settings_active;
 }
 
 esp_err_t v2_bridge_start(void)

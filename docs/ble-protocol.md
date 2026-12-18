@@ -1,0 +1,323 @@
+# ELRS Helper BLE GATT Protocol (v1)
+
+Status: implemented by ESP32-C3 firmware (`main/ble_protocol.c`, `main/ble_app.c`) and
+the Android app (`android/`). The protocol is platform neutral so a future native
+iOS app can implement the same specification without sharing app code.
+
+## Advertising and GATT layout
+
+Device name: `ELRS-Helper` (advertised name and GAP device name).
+Only one BLE connection is supported at a time.
+
+Service UUID (128-bit, lowercase canonical form):
+
+```
+e1a50001-6c2f-4b7a-9d3e-1a2b3c4d5e6f
+```
+
+| Characteristic | UUID | Properties | Direction |
+|---|---|---|---|
+| Command | `e1a50003-6c2f-4b7a-9d3e-1a2b3c4d5e6f` | WRITE, WRITE_NO_RESPONSE | phone -> firmware |
+| Response | `e1a50004-6c2f-4b7a-9d3e-1a2b3c4d5e6f` | NOTIFY | firmware -> phone |
+| Telemetry | `e1a50002-6c2f-4b7a-9d3e-1a2b3c4d5e6f` | NOTIFY | firmware -> phone |
+
+The phone must enable notifications on both the Response and Telemetry
+characteristics (write `0x01 0x00` to their CCCD `0x2902`).
+Response frames are sent on the Response characteristic. Telemetry event frames
+are sent on the Telemetry characteristic. Responses and telemetry have separate
+chunk reassembly state and message-id counters.
+
+All UUIDs use the same 128-bit suffix; use the full UUIDs, do not rely on Android's
+base-UUID shortcut.
+
+## Chunk transport
+
+Every ATT write or notification carries **one chunk** with a 4-byte header and at
+most 16 data bytes, so it fits a default 23-byte ATT MTU without negotiation:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | start marker `0xA5` |
+| 1 | 1 | message id (`msg_id`, 1..255, wraps; one id per reassembled frame) |
+| 2 | 1 | chunk index, 0-based |
+| 3 | 1 | chunk count, 1..255 |
+| 4 | 0..16 | chunk payload bytes |
+
+Rules:
+
+- A frame is split into `chunk_count = ceil(frame_len / 16)` chunks; the last
+  chunk may be shorter. All chunks of one frame use the same `msg_id`,
+  `chunk_count` and an increasing `chunk_index` starting at 0.
+- The sender must not start a new frame on a characteristic until the current
+  frame's chunks have been written/notified on that characteristic.
+- The receiver assembles a frame when chunks `0..count-1` with the same
+  `msg_id`/`count` have arrived; if a chunk with a different `msg_id` arrives,
+  the old partial frame is dropped and reassembly restarts at that chunk.
+  Duplicate chunk indices are ignored. A single frame is limited to 512 bytes.
+- A chunk whose length is not 4..20, or marker != `0xA5`, is ignored.
+- On the Command characteristic the phone writes with WRITE-with-response and
+  waits for the reply on Response (or times out after 3 s). BLE guarantees
+  in-order delivery per connection.
+
+## Frame format
+
+After chunk reassembly the logical frame is:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | version = `0x01` |
+| 1 | 1 | opcode |
+| 2 | 1 | sequence (`seq`, request id; response echoes it; events use 0) |
+| 3 | 2 | payload length, u16 little-endian |
+| 5 | N | payload bytes |
+| 5+N | 2 | CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`, no reflection, xorout `0x0000`) over bytes `0..5+N-1`, u16 little-endian |
+
+Total frame length is `7 + N` (5-byte header + N payload + 2 CRC bytes); payload length N <= 502. A frame with a bad
+version, length mismatch or CRC mismatch is discarded (no response).
+
+Multi-byte integers in this protocol are **little-endian unless explicitly
+marked BE**. CRSF parameter wire values are the exception (see WRITE_PARAM).
+
+## Authentication and modes
+
+The connection starts unauthenticated. `AUTH` unlocks configuration/parameter
+requests; up to 5 failed attempts are allowed per connection, then every AUTH
+attempt returns `LOCKED` until disconnect. Default PIN: `123456` (decimal,
+encoded as u32 LE in the AUTH payload; firmware constant `BLE_APP_PIN`).
+
+Modes reported by the firmware:
+
+- `0` = MONITOR: normal bridge/forwarding mode (RC forwarding active).
+- `1` = CONFIG: helper-owned CRSF settings mode (`v2_bridge_set_settings_mode`)
+  in which RC forwarding is paused. Entering requires AUTH and explicit
+  `ENTER_CONFIG`. Only one owner is supported: if the physical UI is in its own
+  settings mode, `ENTER_CONFIG` returns `BUSY`. While BLE owns config mode the
+  physical UI must not enter its own settings mode or OTA; the UI shows a toast
+  and ignores the long-press/OTA gesture.
+- If the BLE connection drops while BLE owns CONFIG, or no authenticated control
+  request arrives for 60 seconds, the firmware automatically exits CONFIG and
+  resumes RC forwarding. The app should send `PING` or `GET_STATUS` at least
+  every 2 s while connected in CONFIG to keep ownership alive.
+
+## Opcodes
+
+Responses have opcode `request_opcode | 0x80` and echo the request `seq`.
+
+### 0x01 PING -> 0x81 PONG
+
+Request payload empty. Response payload:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | protocol version = 1 |
+| 1 | 1 | helper firmware major |
+| 2 | 1 | helper firmware minor |
+| 3 | 1 | helper firmware patch |
+| 4 | 2 | capabilities bitmap (see below), u16 LE |
+| 6 | 1 | current mode (0 monitor, 1 config) |
+
+Capabilities: bit0 telemetry notify, bit1 parameter read, bit2 parameter write,
+bit3 config mode request, bit4 reload parameters.
+
+### 0x02 GET_STATUS -> 0x82 STATUS
+
+Request empty. Response payload:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | mode (0 monitor, 1 config) |
+| 1 | 1 | flags: bit0 module connected, bit1 device info ready, bit2 params loaded, bit3 ELRS valid, bit4 ELRS connected, bit5 ELRS armed, bit6 ELRS model mismatch, bit7 BLE owns config |
+| 2 | 1 | parameter count (0..64) |
+| 3 | 1 | module CRSF device id (`0xEE`) |
+| 4 | 4 | parameter cache revision, u32 LE |
+| 8 | 4 | uptime ms, u32 LE |
+| 12 | 1 | module FW major |
+| 13 | 1 | module FW minor |
+| 14 | 1 | module FW patch |
+| 15 | 1 | module name length `L1` (0..31) |
+| 16 | L1 | module name UTF-8 |
+| 16+L1 | 1 | ELRS status message length `L2` (0..23) |
+| 17+L1 | L2 | ELRS status message UTF-8 |
+
+### 0x03 AUTH -> 0x83 AUTH_RESP
+
+Request payload: u32 LE PIN (default `123456`).
+Response payload: `[status u8]`, where status: 0 OK, 1 BAD_PIN, 2 LOCKED.
+
+### 0x10 ENTER_CONFIG -> 0x90 CONFIG_ENTER_RESP
+
+Requires AUTH. Request payload empty.
+Response payload: `[status u8]`: 0 OK, 1 AUTH_REQUIRED, 2 BUSY (physical UI is in
+settings mode), 3 NO_MODULE, 4 FAILED.
+On 0 the firmware stops RC forwarding, resets the parameter cache and starts
+loading the CRSF parameter tree. The phone polls `GET_STATUS` until
+`params_loaded` (bit2) is set before reading parameters; a full CRSF load can
+take ~1 s.
+
+### 0x11 EXIT_CONFIG -> 0x91 CONFIG_EXIT_RESP
+
+Requires AUTH. Request payload empty.
+Response payload: `[status u8]`: 0 OK, 1 AUTH_REQUIRED, 2 NOT_OWNER, 3 FAILED.
+On 0 RC forwarding resumes and parameters may be cleared on next monitor entry.
+
+### 0x20 GET_PARAM -> 0xA0 PARAM_RESP
+
+Requires AUTH + CONFIG. Request payload: `[device_id u8][field_id u8]`
+(device_id normally `0xEE`).
+
+Response payload starts with `[status u8]`; on status 0 it continues with the
+field descriptor:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status: 0 OK, 1 AUTH_REQUIRED, 2 NOT_CONFIG, 3 NOT_LOADED, 4 NOT_FOUND, 5 BAD_ARGS |
+| 1 | 1 | device_id |
+| 2 | 1 | field_id |
+| 3 | 1 | parent field id (0 = root) |
+| 4 | 1 | CRSF type byte: bits 0..6 type enum (0 uint8, 1 int8, 2 uint16, 3 int16, 4 uint32, 5 int32, 6 uint64, 7 int64, 8 float, 9 select, 10 string, 11 folder, 12 info, 13 command, 14 back, 15 device, 16 device folder), bit7 hidden flag |
+| 5 | 1 | decimals |
+| 6 | 1 | string max length (`crsf_param_field_t.string_max_len`) |
+| 7 | 2 | reserved (0) |
+| 9 | 4 | step, i32 LE |
+| 13 | 4 | value union `value`, u32 LE (unsigned/raw) |
+| 17 | 4 | min, i32 LE |
+| 21 | 4 | max, i32 LE |
+| 25 | 4 | default value, i32 LE |
+| 29 | 4 | float value, f32 LE |
+| 33 | 4 | float min, f32 LE |
+| 37 | 4 | float max, f32 LE |
+| 41 | 4 | float default, f32 LE |
+| 45 | 1 | name length `LN` (0..31) |
+| 46 | LN | name UTF-8 |
+| 46+LN | 1 | unit length `LU` (0..7) |
+| 47+LN | LU | unit UTF-8 |
+| 47+LN+LU | 2 | text length `LT`, u16 LE (0..320) |
+| 49+LN+LU | LT | type-specific text UTF-8: select option string with `;` separators, info text, command info, string value, or empty |
+
+The descriptor fits one protocol frame (max ~430 bytes < 502). Signed numeric
+values for int8/int16/int32 are obtained by sign-extending the low 8/16/32 bits
+of `value`; unsigned types use the low bits as-is. Float fields use the float
+fields. Select value is the option index (`value` low byte). Command status is
+`value` low byte (0 idle/ready, 1 running?, values follow existing firmware).
+
+### 0x21 WRITE_PARAM -> 0xA1 WRITE_RESP
+
+Requires AUTH + CONFIG. Request payload:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | device_id |
+| 1 | 1 | field_id |
+| 2 | 2 | value length `VL`, u16 LE (1..57) |
+| 4 | VL | value bytes in CRSF wire format |
+
+Value bytes are passed to the existing CRSF parameter write path unchanged:
+- UINT8/INT8/SELECT: 1 byte (select option index; command writes `0x04` = confirm
+  for COMMAND fields, matching the local UI)
+- UINT16/INT16: 2 bytes **big-endian**
+- UINT32/INT32: 4 bytes **big-endian**
+- FLOAT: 4 bytes IEEE-754 **big-endian** (raw float bits; see note below)
+- STRING: UTF-8 bytes, may include trailing NUL; max 57 bytes including NUL
+
+Note for FLOAT: the current CRSF UI sends `edit_raw` big-endian 4 bytes; the
+firmware accepts the 4 bytes and the existing `crsf_params_apply_write`/module
+logic handles them. Send the raw float bits in big-endian network order
+(`Float.floatToIntBits` manual byte swap; do not use Java `ByteBuffer` LE for
+this field).
+Response payload: `[status u8]`: 0 QUEUED, 1 AUTH_REQUIRED, 2 NOT_CONFIG,
+3 NOT_LOADED, 4 NOT_FOUND, 5 BAD_VALUE, 6 TX_QUEUE_FULL, 7 BAD_ARGS.
+On success the firmware also applies the echoed value to its local cache only
+when the module confirms (or optionally echoes immediately like the local UI;
+protocol clients should re-read GET_PARAM / params_revision to refresh).
+
+### 0x22 RELOAD_PARAMS -> 0xA2 RELOAD_RESP
+
+Requires AUTH + CONFIG. Request empty. Response `[status u8]`: 0 OK,
+1 AUTH_REQUIRED, 2 NOT_CONFIG, 3 FAILED. The firmware clears/reloads the CRSF
+parameter tree; poll `GET_STATUS` / `params_revision`.
+
+### 0xE0 Telemetry event (notify on Telemetry characteristic)
+
+`seq` is 0; no request. Sent at ~5 Hz while the phone has notifications enabled
+on the Telemetry characteristic (also once immediately after subscribing). If
+no new data is available, the latest snapshots are sent with validity flags.
+
+Payload (little-endian unless noted):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | flags: bit0 link valid, bit1 elrs valid, bit2 battery valid, bit3 gps valid, bit4 attitude valid, bit5 flight mode valid, bit6 channels valid, bit7 module connected |
+| 1 | 1 | mode (0 monitor, 1 config) |
+| 2 | 1 | ELRS status bits: bit0 connected, bit1 armed, bit2 model mismatch |
+| 3 | 1 | reserved (0) |
+| 4 | 4 | uptime ms, u32 LE |
+| 8 | 1 | uplink_rssi1 (dBm magnitude) |
+| 9 | 1 | uplink_rssi2 |
+| 10 | 1 | uplink_lq (0..100) |
+| 11 | 1 | uplink_snr (i8) |
+| 12 | 1 | active_antenna (0/1) |
+| 13 | 1 | rf_mode (CRSF RF mode index) |
+| 14 | 1 | tx_power (CRSF power index) |
+| 15 | 1 | downlink_rssi |
+| 16 | 1 | downlink_lq (0..100) |
+| 17 | 1 | downlink_snr (i8) |
+| 18 | 2 | ELRS pkts_good, u16 LE |
+| 20 | 1 | ELRS pkts_bad |
+| 21 | 1 | reserved |
+| 22 | 24 | ELRS status message, UTF-8, NUL padded |
+| 46 | 2 | battery voltage_dv (i16 LE, 0.1 V) |
+| 48 | 2 | battery current_da (i16 LE, 0.1 A) |
+| 50 | 4 | battery capacity_mah (u32 LE) |
+| 54 | 1 | battery remaining_pct (u8) |
+| 55 | 1 | battery cell count (u8, 0 = unknown) |
+| 56 | 4 | GPS latitude (i32 LE, deg * 1e7) |
+| 60 | 4 | GPS longitude (i32 LE, deg * 1e7) |
+| 64 | 2 | GPS groundspeed (u16 LE, 0.1 km/h) |
+| 66 | 2 | GPS heading (u16 LE, 0.01 deg) |
+| 68 | 2 | GPS altitude (u16 LE, m + 1000) |
+| 70 | 1 | GPS satellites |
+| 71 | 1 | reserved |
+| 72 | 2 | attitude pitch (i16 LE, rad * 10000) |
+| 74 | 2 | attitude roll (i16 LE, rad * 10000) |
+| 76 | 2 | attitude yaw (i16 LE, rad * 10000) |
+| 78 | 16 | flight mode text, UTF-8, NUL padded |
+| 94 | 2 | channel 1 (u16 LE, CRSF raw 172..1811) |
+| ... | ... | channels 2..16, 2 bytes each |
+| 124 | 2 | channel 16 |
+| 126 | 2 | reserved (0) |
+
+Total payload: 128 bytes. `mode`/`elrs_flags` reflect the current state; if the
+corresponding valid flag is clear the numeric fields are still present but must
+be treated as stale by the app.
+
+## Firmware integration constraints
+
+- BLE only (ESP32-C3 has no Classic BT/A2DP); NimBLE peripheral, one connection.
+- Telemetry notifications never stop RC forwarding; parameter reads/writes and
+  CONFIG mode do (they require the helper to own the half-duplex CRSF bus).
+- The physical UI and BLE must not both own settings mode; BLE CONFIG is refused
+  while the local UI is in settings mode, and local long-press/OTA entry is
+  ignored while BLE owns CONFIG.
+- Disconnect and 60 s inactivity auto-exit CONFIG and resume forwarding.
+- PIN/auth is required for CONFIG and all parameter operations. BLE link
+  encryption/bonding can be layered on later without changing this framing.
+
+## Fixed voice pack IDs (phone-side, no TTS)
+
+The app bundles short fixed clips (16 kHz mono 16-bit WAV, same files for future
+iOS). Alert rules and cooldowns live in the app; the board only sends telemetry.
+
+| ID | File | Trigger (app default) |
+|---|---|---|
+| `config_enter` | `raw/config_enter.wav` | CONFIG entered (RC forwarding paused) |
+| `config_exit` | `raw/config_exit.wav` | CONFIG exited (forwarding resumed) |
+| `module_lost` | `raw/module_lost.wav` | module disconnected / telemetry stale |
+| `link_lost` | `raw/link_lost.wav` | ELRS link invalid or uplink_lq == 0 |
+| `low_lq` | `raw/low_lq.wav` | uplink_lq below threshold (default 70%) |
+| `low_rssi` | `raw/low_rssi.wav` | active antenna RSSI magnitude below threshold |
+| `low_battery` | `raw/low_battery.wav` | remaining_pct <= 25% or voltage <= threshold |
+| `critical_battery` | `raw/critical_battery.wav` | remaining_pct <= 10% or voltage <= 3.3 V/cell equivalent |
+| `gps_lost` | `raw/gps_lost.wav` | GPS valid lost after being valid |
+| `telemetry_lost` | `raw/telemetry_lost.wav` | no telemetry notify for > 2 s while connected |
+
+Clips are fixed recorded/generated audio; the app never uses Android TTS.

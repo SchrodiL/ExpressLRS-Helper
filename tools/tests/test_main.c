@@ -16,6 +16,7 @@ void test_image(void);
 void test_font(void);
 void test_theme(void);
 void test_anim(void);
+void test_ble_protocol(void);
 
 /* Shared with every test translation unit through test_harness.h. */
 int g_pass;
@@ -28,6 +29,7 @@ int test_run_all(void)
     test_font();
     test_theme();
     test_anim();
+    test_ble_protocol();
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

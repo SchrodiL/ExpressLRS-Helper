@@ -399,7 +399,7 @@ test('full UI boots and draws monitor frame at t=200ms, byte-identical to ui.was
   const ms = performance.now() - t0;
   assert.equal(sim.haltReason, 'ebreak', `expected clean ebreak halt, got ${sim.haltReason}`);
   assert.ok(total > 1_000_000 && total < 2_000_000, `unexpected instruction count ${total}`);
-  assert.equal(total, 1_300_087);
+  assert.equal(total, 1_300_407);
   assert.equal(sim.lastRunSteps > 0, true);
 
   const call = (name) => {

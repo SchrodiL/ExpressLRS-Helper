@@ -1,0 +1,560 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/Card">
+
+    <!-- header -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/SectionTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="实时遥测" />
+
+        <TextView
+            android:id="@+id/tvTelemetryChip"
+            style="@style/Chip"
+            android:text="等待数据" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvAlertLine"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:text="语音告警：开启 · 当前无告警"
+        android:textColor="@color/text_muted"
+        android:textSize="12sp" />
+
+    <!-- ===== link ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/BlockTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="链路" />
+
+        <TextView
+            android:id="@+id/tvLinkState"
+            style="@style/Chip"
+            android:text="--" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="RSSI 1 dBm" />
+            <TextView
+                android:id="@+id/tvRssi1"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="RSSI 2 dBm" />
+            <TextView
+                android:id="@+id/tvRssi2"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="LQ %" />
+            <TextView
+                android:id="@+id/tvLq"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="SNR dB" />
+            <TextView
+                android:id="@+id/tvSnr"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="有源天线" />
+            <TextView
+                android:id="@+id/tvAntenna"
+                style="@style/MetricValueSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="RF 模式" />
+            <TextView
+                android:id="@+id/tvRfMode"
+                style="@style/MetricValueSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="TX 功率" />
+            <TextView
+                android:id="@+id/tvTxPower"
+                style="@style/MetricValueSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="包 好/坏" />
+            <TextView
+                android:id="@+id/tvPackets"
+                style="@style/MetricValueSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvDownlink"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:fontFamily="monospace"
+        android:text="下行 RSSI -- · LQ -- · SNR --"
+        android:textColor="@color/text_muted"
+        android:textSize="11sp" />
+
+    <View style="@style/Divider" />
+
+    <!-- ===== battery ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/BlockTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="电池" />
+
+        <TextView
+            android:id="@+id/tvBatteryState"
+            style="@style/Chip"
+            android:text="--" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="电压 V" />
+            <TextView
+                android:id="@+id/tvBatteryVoltage"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="电流 A" />
+            <TextView
+                android:id="@+id/tvBatteryCurrent"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="剩余 %" />
+            <TextView
+                android:id="@+id/tvBatteryRemaining"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="电芯" />
+            <TextView
+                android:id="@+id/tvBatteryCells"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvBatteryPerCell"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:fontFamily="monospace"
+        android:text="单芯 -- · 已用容量 -- mAh"
+        android:textColor="@color/text_muted"
+        android:textSize="11sp" />
+
+    <View style="@style/Divider" />
+
+    <!-- ===== GPS ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/BlockTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="GPS" />
+
+        <TextView
+            android:id="@+id/tvGpsState"
+            style="@style/Chip"
+            android:text="--" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="纬度" />
+            <TextView
+                android:id="@+id/tvGpsLat"
+                style="@style/MetricValueSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="经度" />
+            <TextView
+                android:id="@+id/tvGpsLon"
+                style="@style/MetricValueSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="卫星" />
+            <TextView
+                android:id="@+id/tvGpsSats"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="高度 m" />
+            <TextView
+                android:id="@+id/tvGpsAlt"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="速度 km/h" />
+            <TextView
+                android:id="@+id/tvGpsSpeed"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="航向 °" />
+            <TextView
+                android:id="@+id/tvGpsHeading"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <View style="@style/Divider" />
+
+    <!-- ===== attitude + flight mode ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/BlockTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="姿态与飞行模式" />
+
+        <TextView
+            android:id="@+id/tvAttitudeState"
+            style="@style/Chip"
+            android:text="--" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="俯仰 °" />
+            <TextView
+                android:id="@+id/tvPitch"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="横滚 °" />
+            <TextView
+                android:id="@+id/tvRoll"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="偏航 °" />
+            <TextView
+                android:id="@+id/tvYaw"
+                style="@style/MetricValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="--" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/MetricCell">
+            <TextView
+                style="@style/MetricLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="飞行模式" />
+            <TextView
+                android:id="@+id/tvFlightMode"
+                style="@style/MetricValueSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:text="--" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <View style="@style/Divider" />
+
+    <!-- ===== ELRS status ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/BlockTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="ELRS 链路" />
+
+        <TextView
+            android:id="@+id/tvElrsState"
+            style="@style/Chip"
+            android:text="--" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvElrsLine"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:text="—"
+        android:textColor="@color/text_primary"
+        android:textSize="13sp" />
+
+    <TextView
+        android:id="@+id/tvElrsMessage"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:lineSpacingExtra="2dp"
+        android:text="状态消息：—"
+        android:textColor="@color/text_secondary"
+        android:textSize="12sp" />
+
+    <View style="@style/Divider" />
+
+    <!-- ===== channels ===== -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/BlockTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="遥控通道 (16)" />
+
+        <TextView
+            android:id="@+id/tvChannelsState"
+            style="@style/Chip"
+            android:text="--" />
+    </LinearLayout>
+
+    <com.elrshelper.remote.ui.ChannelBarsView
+        android:id="@+id/channelBars"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp" />
+</LinearLayout>

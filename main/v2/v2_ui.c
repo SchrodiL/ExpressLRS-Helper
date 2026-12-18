@@ -315,6 +315,9 @@ typedef struct {
 
 static ui_state_t s;
 
+/* -1 none, 0 "BLE CONFIG OFF", 1 "BLE CONFIG ON"; written by the BLE task. */
+static volatile int8_t s_ble_notify_pending = -1;
+
 // One decoded 240x135 frame of palette indices, allocated from the heap the
 // first time a scene maps a background. A static array would overflow
 // dram0_0_seg by ~4.5 KB; the runtime heap has ~100 KB from _heap_start, so
@@ -9063,6 +9066,13 @@ static void handle_key(const v2_key_event_t *ev)
         }
         if (ev->key == V2_KEY_CENTER && press) {
             if (s.mode_confirm_sel == 0) {
+                if ((s.mode_confirm_kind == MODE_CONFIRM_OTA ||
+                     s.mode_confirm_kind == MODE_CONFIRM_ENTER_SETUP) &&
+                    v2_bridge_ble_config_active()) {
+                    toast("BLE CONFIG MODE");
+                    mode_confirm_close_to(s.mode_confirm_back);
+                    return;
+                }
                 if (s.mode_confirm_kind == MODE_CONFIRM_OTA) {
                     ota_scene_enter_from_confirm();
                     return;
@@ -9090,6 +9100,10 @@ static void handle_key(const v2_key_event_t *ev)
 
     // Long-press CENTER toggles settings mode from anywhere outside OTA.
     if (longp && ev->key == V2_KEY_CENTER) {
+        if (v2_bridge_ble_config_active()) {
+            toast("BLE CONFIG MODE");
+            return;
+        }
         mode_confirm_open(s.monitor ? MODE_CONFIRM_ENTER_SETUP
                                     : MODE_CONFIRM_EXIT_SETUP);
         return;
@@ -9477,12 +9491,20 @@ static void handle_key(const v2_key_event_t *ev)
         if (ev->key == V2_KEY_DOWN) {
             const uint32_t tnow = now_ms();
             if (ev->evt == V2_KEY_EVT_PRESS && s.scene == SC_DEVICE) {
-                s.ota_hold_active = true;
-                s.ota_hold_ms = tnow;
+                if (v2_bridge_ble_config_active()) {
+                    s.ota_hold_active = false;
+                    toast("BLE CONFIG MODE");
+                } else {
+                    s.ota_hold_active = true;
+                    s.ota_hold_ms = tnow;
+                }
             } else if ((ev->evt == V2_KEY_EVT_REPEAT ||
                         ev->evt == V2_KEY_EVT_LONG) &&
                        s.ota_hold_active && s.scene == SC_DEVICE) {
-                if ((uint32_t)(tnow - s.ota_hold_ms) >= V2_OTA_HOLD_MS) {
+                if (v2_bridge_ble_config_active()) {
+                    s.ota_hold_active = false;
+                    toast("BLE CONFIG MODE");
+                } else if ((uint32_t)(tnow - s.ota_hold_ms) >= V2_OTA_HOLD_MS) {
                     s.ota_hold_active = false;
                     mode_confirm_open(MODE_CONFIRM_OTA);
                 }
@@ -9750,6 +9772,21 @@ void v2_ui_task(void *arg)
             key_seen = true;
         }
 
+        // BLE config ownership: show the pending enter/exit toast and keep the
+        // local UI in monitor mode. A confirm page opened before BLE took over
+        // is dismissed instead of being allowed to enter settings/OTA.
+        const int8_t ble_note = s_ble_notify_pending;
+        if (ble_note >= 0 && !s.particle_active) {
+            s_ble_notify_pending = -1;
+            toast(ble_note ? "BLE CONFIG ON" : "BLE CONFIG OFF");
+        }
+        if (v2_bridge_ble_config_active() && !s.particle_active &&
+            s.scene == SC_MODE_CONFIRM &&
+            (s.mode_confirm_kind == MODE_CONFIRM_ENTER_SETUP ||
+             s.mode_confirm_kind == MODE_CONFIRM_OTA)) {
+            mode_confirm_close_to(SC_DEVICE);
+        }
+
         if (s.scene == SC_BIND && (int32_t)(now - s.scene_ms) >= 15000) {
             go_home();
         }
@@ -10005,6 +10042,11 @@ uint8_t v2_ui_slide_active(void)
 uint8_t v2_ui_monitor_mode(void)
 {
     return s.monitor ? 1 : 0;
+}
+
+void v2_ui_ble_config_notify(bool active)
+{
+    s_ble_notify_pending = active ? 1 : 0;
 }
 
 void v2_ui_refresh_dashboard(void)

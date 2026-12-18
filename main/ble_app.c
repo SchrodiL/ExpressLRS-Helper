@@ -1,0 +1,1274 @@
+#include "ble_app.h"
+
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "esp_log.h"
+
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_hs_mbuf.h"
+#include "host/util/util.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+
+#include "ble_protocol.h"
+#include "crsf_driver.h"
+#include "crsf_params.h"
+#include "v2_bridge.h"
+#include "v2_ui.h"
+
+static const char *TAG = "ble_app";
+
+#define BLE_DEVICE_NAME "ELRS-Helper"
+
+/* Helper firmware version reported in PONG. */
+#define BLE_HELPER_FW_MAJOR 1
+#define BLE_HELPER_FW_MINOR 0
+#define BLE_HELPER_FW_PATCH 0
+
+#define BLE_MAX_AUTH_FAILURES 5u
+#define BLE_CONFIG_INACTIVITY_MS 60000u
+#define BLE_TELEMETRY_PERIOD_MS 200u
+#define BLE_PARAM_LOAD_RETRY_MS 1000u
+#define BLE_ELRS_STATUS_PERIOD_MS 1000u
+#define BLE_LINK_STALE_MS 2000u
+#define BLE_TELEMETRY_STALE_MS 2000u
+#define BLE_ELRS_STALE_MS 3000u
+
+#define BLE_APP_TASK_STACK 5120
+#define BLE_APP_TASK_PRIO 5
+
+#define BLE_CMD_RING_LEN 32
+#define BLE_EVT_RING_LEN 8
+
+/* ------------------------------------------------------------------------- */
+/* GATT layout                                                               */
+/* ------------------------------------------------------------------------- */
+
+/* Canonical UUIDs (docs/ble-protocol.md); NimBLE stores them little-endian. */
+static const ble_uuid128_t s_svc_uuid = BLE_UUID128_INIT(
+    0x6f, 0x5e, 0x4d, 0x3c, 0x2b, 0x1a, 0x3e, 0x9d,
+    0x7a, 0x4b, 0x2f, 0x6c, 0x01, 0x00, 0xa5, 0xe1);
+
+static const ble_uuid128_t s_tlm_uuid = BLE_UUID128_INIT(
+    0x6f, 0x5e, 0x4d, 0x3c, 0x2b, 0x1a, 0x3e, 0x9d,
+    0x7a, 0x4b, 0x2f, 0x6c, 0x02, 0x00, 0xa5, 0xe1);
+
+static const ble_uuid128_t s_cmd_uuid = BLE_UUID128_INIT(
+    0x6f, 0x5e, 0x4d, 0x3c, 0x2b, 0x1a, 0x3e, 0x9d,
+    0x7a, 0x4b, 0x2f, 0x6c, 0x03, 0x00, 0xa5, 0xe1);
+
+static const ble_uuid128_t s_resp_uuid = BLE_UUID128_INIT(
+    0x6f, 0x5e, 0x4d, 0x3c, 0x2b, 0x1a, 0x3e, 0x9d,
+    0x7a, 0x4b, 0x2f, 0x6c, 0x04, 0x00, 0xa5, 0xe1);
+
+static uint16_t s_cmd_val_handle;
+static uint16_t s_resp_val_handle;
+static uint16_t s_tlm_val_handle;
+
+/* ------------------------------------------------------------------------- */
+/* Host-callback -> BLE task queues                                          */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint8_t len;
+    uint8_t data[BLE_CHUNK_MAX_LEN];
+} ble_cmd_chunk_t;
+
+typedef enum {
+    BLE_EVT_CONNECT = 1,
+    BLE_EVT_DISCONNECT,
+    BLE_EVT_SUBSCRIBE,
+    BLE_EVT_ADV_RESTART,
+    BLE_EVT_RESET,
+} ble_evt_type_t;
+
+typedef struct {
+    uint8_t type;
+    uint16_t conn_handle;
+    uint16_t attr_handle;
+    uint8_t value;
+} ble_evt_t;
+
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static ble_cmd_chunk_t s_cmd_ring[BLE_CMD_RING_LEN];
+static uint8_t s_cmd_head;
+static uint8_t s_cmd_tail;
+static uint8_t s_cmd_count;
+static uint32_t s_cmd_drops;
+static ble_evt_t s_evt_ring[BLE_EVT_RING_LEN];
+static uint8_t s_evt_head;
+static uint8_t s_evt_tail;
+static uint8_t s_evt_count;
+
+static TaskHandle_t s_ble_task;
+static volatile bool s_synced;
+static uint8_t s_own_addr_type;
+
+/* ------------------------------------------------------------------------- */
+/* Protocol/session state (owned by ble_app_task)                            */
+/* ------------------------------------------------------------------------- */
+
+static bool s_connected;
+static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static bool s_authenticated;
+static uint8_t s_auth_failures;
+static bool s_auth_locked;
+static bool s_config_owned;
+static bool s_resp_subscribed;
+static bool s_tlm_subscribed;
+static TickType_t s_last_ctrl_tick;
+static TickType_t s_next_telemetry_tick;
+static bool s_telemetry_now;
+static TickType_t s_next_load_tick;
+static TickType_t s_next_status_tick;
+/* Command reassembler is for phone -> firmware. Response and telemetry carry
+ * their own ble_msg_id_t counters (separate chunk streams); the matching RX
+ * reassemblers live on the phone side. */
+static ble_reassembler_t s_cmd_reasm;
+static ble_msg_id_t s_resp_msg_id;
+static ble_msg_id_t s_tlm_msg_id;
+
+/* ------------------------------------------------------------------------- */
+/* Small helpers                                                             */
+/* ------------------------------------------------------------------------- */
+
+static uint32_t ble_uptime_ms(void)
+{
+    return (uint32_t)((uint64_t)xTaskGetTickCount() * (uint64_t)portTICK_PERIOD_MS);
+}
+
+static bool ble_tick_fresh(TickType_t now, TickType_t last, uint32_t max_age_ms)
+{
+    return (TickType_t)(now - last) < pdMS_TO_TICKS(max_age_ms);
+}
+
+static bool ble_tick_due(TickType_t now, TickType_t due)
+{
+    return (int32_t)(now - due) >= 0;
+}
+
+static void ble_copy_str(char *dst, size_t dst_cap, const char *src, size_t max_len)
+{
+    if (!dst || dst_cap == 0) {
+        return;
+    }
+    size_t n = 0;
+    if (src) {
+        while (n < max_len && n + 1 < dst_cap && src[n] != '\0') {
+            n++;
+        }
+        if (n > 0) {
+            memcpy(dst, src, n);
+        }
+    }
+    dst[n] = '\0';
+}
+
+static void ble_notify_task(void)
+{
+    TaskHandle_t task = s_ble_task;
+    if (task) {
+        (void)xTaskNotifyGive(task);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Queues (short critical sections; never block in NimBLE callbacks)         */
+/* ------------------------------------------------------------------------- */
+
+static bool ble_evt_push(uint8_t type, uint16_t conn_handle,
+                         uint16_t attr_handle, uint8_t value)
+{
+    bool pushed = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_evt_count < BLE_EVT_RING_LEN) {
+        ble_evt_t *ev = &s_evt_ring[s_evt_tail];
+        ev->type = type;
+        ev->conn_handle = conn_handle;
+        ev->attr_handle = attr_handle;
+        ev->value = value;
+        s_evt_tail = (uint8_t)((s_evt_tail + 1u) % BLE_EVT_RING_LEN);
+        s_evt_count++;
+        pushed = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (pushed) {
+        ble_notify_task();
+    }
+    return pushed;
+}
+
+static bool ble_evt_pop(ble_evt_t *out)
+{
+    bool have = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_evt_count > 0) {
+        *out = s_evt_ring[s_evt_head];
+        s_evt_head = (uint8_t)((s_evt_head + 1u) % BLE_EVT_RING_LEN);
+        s_evt_count--;
+        have = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return have;
+}
+
+static bool ble_cmd_pop(ble_cmd_chunk_t *out)
+{
+    bool have = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_cmd_count > 0) {
+        *out = s_cmd_ring[s_cmd_head];
+        s_cmd_head = (uint8_t)((s_cmd_head + 1u) % BLE_CMD_RING_LEN);
+        s_cmd_count--;
+        have = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return have;
+}
+
+static void ble_cmd_clear(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_cmd_head = 0;
+    s_cmd_tail = 0;
+    s_cmd_count = 0;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+/* ------------------------------------------------------------------------- */
+/* NimBLE callbacks                                                          */
+/* ------------------------------------------------------------------------- */
+
+static int ble_gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
+                              struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)arg;
+    if (!ctxt || ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR ||
+        attr_handle != s_cmd_val_handle) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    const uint16_t om_len = (uint16_t)OS_MBUF_PKTLEN(ctxt->om);
+    if (om_len == 0 || om_len > BLE_CHUNK_MAX_LEN) {
+        /* Not a chunk-sized ATT write (4..20 bytes): ignore it. */
+        return 0;
+    }
+
+    ble_cmd_chunk_t chunk;
+    uint16_t copied = 0;
+    const int rc = ble_hs_mbuf_to_flat(ctxt->om, chunk.data,
+                                       (uint16_t)sizeof(chunk.data), &copied);
+    if (rc != 0 || copied != om_len) {
+        return 0;
+    }
+    chunk.len = (uint8_t)copied;
+
+    bool queued = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_cmd_count < BLE_CMD_RING_LEN) {
+        s_cmd_ring[s_cmd_tail] = chunk;
+        s_cmd_tail = (uint8_t)((s_cmd_tail + 1u) % BLE_CMD_RING_LEN);
+        s_cmd_count++;
+        queued = true;
+    } else {
+        s_cmd_drops++;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (queued) {
+        ble_notify_task();
+    }
+    return 0;
+}
+
+static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    if (!event) {
+        return 0;
+    }
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            (void)ble_evt_push(BLE_EVT_CONNECT, event->connect.conn_handle, 0, 0);
+        } else {
+            (void)ble_evt_push(BLE_EVT_ADV_RESTART, 0, 0, 0);
+        }
+        return 0;
+    case BLE_GAP_EVENT_DISCONNECT:
+        (void)ble_evt_push(BLE_EVT_DISCONNECT, event->disconnect.conn.conn_handle, 0, 0);
+        return 0;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        (void)ble_evt_push(BLE_EVT_SUBSCRIBE, event->subscribe.conn_handle,
+                           event->subscribe.attr_handle,
+                           (uint8_t)(event->subscribe.cur_notify ? 1 : 0));
+        return 0;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        (void)ble_evt_push(BLE_EVT_ADV_RESTART, 0, 0, 0);
+        return 0;
+    case BLE_GAP_EVENT_MTU:
+        ESP_LOGI(TAG, "MTU updated: %u", (unsigned)event->mtu.value);
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+static void ble_on_reset(int reason)
+{
+    s_synced = false;
+    ESP_LOGW(TAG, "NimBLE host reset: %d", reason);
+    (void)ble_evt_push(BLE_EVT_RESET, 0, 0, 0);
+}
+
+static void ble_on_sync(void)
+{
+    int rc = ble_hs_util_ensure_addr(0);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ensure_addr failed: %d", rc);
+        return;
+    }
+    rc = ble_hs_id_infer_auto(0, &s_own_addr_type);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "infer_auto failed: %d", rc);
+        return;
+    }
+    s_synced = true;
+    (void)ble_evt_push(BLE_EVT_ADV_RESTART, 0, 0, 0);
+    ESP_LOGI(TAG, "NimBLE host synced");
+}
+
+static void ble_host_task(void *param)
+{
+    (void)param;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+/* ------------------------------------------------------------------------- */
+/* Outgoing notifications                                                    */
+/* ------------------------------------------------------------------------- */
+
+static void ble_start_advertising(void)
+{
+    if (!s_synced || s_connected) {
+        return;
+    }
+    struct ble_hs_adv_fields fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.name = (const uint8_t *)BLE_DEVICE_NAME;
+    fields.name_len = (uint8_t)strlen(BLE_DEVICE_NAME);
+    fields.name_is_complete = 1;
+
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "adv fields failed: %d", rc);
+        return;
+    }
+    /* Main advertisement carries the name (fits legacy 31 bytes); the scan
+     * response carries the 128-bit service UUID for UUID-filtered scanners. */
+    struct ble_hs_adv_fields rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.uuids128 = &s_svc_uuid;
+    rsp.num_uuids128 = 1;
+    rsp.uuids128_is_complete = 1;
+    rc = ble_gap_adv_rsp_set_fields(&rsp);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "adv scan response failed: %d", rc);
+    }
+    struct ble_gap_adv_params params;
+    memset(&params, 0, sizeof(params));
+    params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER,
+                           &params, ble_gap_event_cb, NULL);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGE(TAG, "adv start failed: %d", rc);
+    }
+}
+
+static bool ble_notify_chunk(uint16_t val_handle, const uint8_t *data, size_t len)
+{
+    if (!s_connected || s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return false;
+    }
+    /*
+     * The NimBLE MSYS pools are small to keep DRAM free for WiFi OTA. When a
+     * burst of chunks temporarily fills the host TX queue, wait briefly for
+     * the NimBLE host task to drain completed HCI packets instead of dropping
+     * a chunk and corrupting the reassembled frame.
+     */
+    struct os_mbuf *om = NULL;
+    for (int attempt = 0; attempt < 50; attempt++) {
+        om = ble_hs_mbuf_from_flat(data, (uint16_t)len);
+        if (om != NULL) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    if (!om) {
+        ESP_LOGW(TAG, "notify mbuf alloc failed");
+        return false;
+    }
+    /* ble_gatts_notify_custom consumes the mbuf regardless of the outcome. */
+    const int rc = ble_gatts_notify_custom(s_conn_handle, val_handle, om);
+    if (rc != 0) {
+        ESP_LOGD(TAG, "notify failed: %d", rc);
+        return false;
+    }
+    return true;
+}
+
+static void ble_send_frame_chunked(uint16_t val_handle, ble_msg_id_t *ids,
+                                   const uint8_t *frame, size_t frame_len,
+                                   bool subscribed)
+{
+    if (!subscribed || !s_connected || frame_len == 0 ||
+        frame_len > BLE_PROTO_MAX_FRAME) {
+        return;
+    }
+    const uint8_t count = (uint8_t)ble_chunk_count_for_frame(frame_len);
+    if (count == 0) {
+        return;
+    }
+    const uint8_t msg_id = ble_msg_id_next(ids);
+    for (uint8_t i = 0; i < count; i++) {
+        const size_t off = (size_t)i * BLE_CHUNK_DATA_MAX;
+        size_t dl = frame_len - off;
+        if (dl > BLE_CHUNK_DATA_MAX) {
+            dl = BLE_CHUNK_DATA_MAX;
+        }
+        uint8_t chunk[BLE_CHUNK_MAX_LEN];
+        const size_t clen = ble_chunk_encode(msg_id, i, count, frame + off, dl,
+                                             chunk, sizeof(chunk));
+        if (clen == 0) {
+            return;
+        }
+        if (!ble_notify_chunk(val_handle, chunk, clen)) {
+            return; /* phone drops the partial frame on the next msg_id */
+        }
+    }
+}
+
+static void ble_send_response(uint8_t opcode, uint8_t seq,
+                              const uint8_t *payload, size_t payload_len)
+{
+    uint8_t frame[BLE_PROTO_MAX_FRAME];
+    const size_t flen = ble_frame_encode(opcode, seq, payload, payload_len,
+                                         frame, sizeof(frame));
+    if (flen == 0) {
+        return;
+    }
+    ble_send_frame_chunked(s_resp_val_handle, &s_resp_msg_id, frame, flen,
+                           s_resp_subscribed);
+}
+
+static void ble_send_u8_response(uint8_t opcode, uint8_t seq, uint8_t status)
+{
+    const uint8_t payload[1] = { status };
+    ble_send_response(opcode, seq, payload, sizeof(payload));
+}
+
+/* ------------------------------------------------------------------------- */
+/* Session / config ownership                                                */
+/* ------------------------------------------------------------------------- */
+
+static void ble_exit_config(bool notify_ui)
+{
+    const bool was_owned = s_config_owned;
+    s_config_owned = false;
+    if (was_owned) {
+        v2_bridge_ble_config_exit();
+        if (notify_ui) {
+            v2_ui_ble_config_notify(false);
+        }
+        ESP_LOGI(TAG, "BLE config mode OFF");
+    }
+}
+
+static void ble_session_clear(bool notify_ui)
+{
+    if (s_config_owned) {
+        ble_exit_config(notify_ui);
+    }
+    s_connected = false;
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_authenticated = false;
+    s_auth_failures = 0;
+    s_auth_locked = false;
+    s_resp_subscribed = false;
+    s_tlm_subscribed = false;
+    s_telemetry_now = false;
+    ble_reassembler_reset(&s_cmd_reasm);
+    ble_msg_id_init(&s_resp_msg_id);
+    ble_msg_id_init(&s_tlm_msg_id);
+    ble_cmd_clear();
+}
+
+static void ble_send_status_response(uint8_t seq)
+{
+    crsf_status_t st;
+    crsf_driver_get_status_snapshot(&st);
+    crsf_elrs_status_t elrs;
+    crsf_driver_get_elrs_status_snapshot(&elrs);
+
+    const TickType_t now = xTaskGetTickCount();
+    const bool elrs_valid =
+        elrs.valid && ble_tick_fresh(now, elrs.last_tick, BLE_ELRS_STALE_MS);
+    const bool loaded = crsf_params_is_loaded(BLE_STATUS_MODULE_ID);
+    const uint8_t count = crsf_params_get_count(BLE_STATUS_MODULE_ID);
+
+    ble_status_payload_t s;
+    memset(&s, 0, sizeof(s));
+    s.mode = s_config_owned ? 1u : 0u;
+    if (st.connected) {
+        s.flags |= BLE_STATUS_FLAG_MODULE_CONNECTED;
+    }
+    if (st.device_info_ready) {
+        s.flags |= BLE_STATUS_FLAG_DEVICE_INFO_READY;
+    }
+    if (loaded) {
+        s.flags |= BLE_STATUS_FLAG_PARAMS_LOADED;
+    }
+    if (elrs_valid) {
+        s.flags |= BLE_STATUS_FLAG_ELRS_VALID;
+        if (elrs.connected) {
+            s.flags |= BLE_STATUS_FLAG_ELRS_CONNECTED;
+        }
+        if (elrs.armed) {
+            s.flags |= BLE_STATUS_FLAG_ELRS_ARMED;
+        }
+        if (elrs.model_mismatch) {
+            s.flags |= BLE_STATUS_FLAG_ELRS_MODEL_MISMATCH;
+        }
+    }
+    if (s_config_owned) {
+        s.flags |= BLE_STATUS_FLAG_BLE_OWNS_CONFIG;
+    }
+    s.param_count = count;
+    s.device_id = BLE_STATUS_MODULE_ID;
+    s.param_revision = crsf_params_get_revision();
+    s.uptime_ms = ble_uptime_ms();
+    s.fw_major = st.fw_major;
+    s.fw_minor = st.fw_minor;
+    s.fw_patch = st.fw_revision;
+    ble_copy_str(s.module_name, sizeof(s.module_name), st.device_name,
+                 BLE_STATUS_NAME_MAX);
+    if (elrs_valid) {
+        ble_copy_str(s.elrs_message, sizeof(s.elrs_message), elrs.message,
+                     BLE_STATUS_MESSAGE_MAX);
+    }
+
+    uint8_t payload[128];
+    const size_t plen = ble_build_status(&s, payload, sizeof(payload));
+    if (plen > 0) {
+        ble_send_response(BLE_OP_STATUS, seq, payload, plen);
+    }
+}
+
+static void ble_send_pong_response(uint8_t seq)
+{
+    ble_pong_payload_t pong;
+    memset(&pong, 0, sizeof(pong));
+    pong.protocol_version = BLE_PROTO_VERSION;
+    pong.fw_major = BLE_HELPER_FW_MAJOR;
+    pong.fw_minor = BLE_HELPER_FW_MINOR;
+    pong.fw_patch = BLE_HELPER_FW_PATCH;
+    pong.capabilities = BLE_CAP_ALL;
+    pong.mode = s_config_owned ? 1u : 0u;
+    uint8_t payload[7];
+    const size_t n = ble_build_pong(&pong, payload, sizeof(payload));
+    if (n > 0) {
+        ble_send_response(BLE_OP_PONG, seq, payload, n);
+    }
+}
+
+static void ble_handle_auth(const ble_frame_t *frame)
+{
+    uint8_t status;
+    if (s_auth_locked) {
+        status = BLE_AUTH_LOCKED;
+    } else {
+        uint32_t pin = 0;
+        const bool parsed =
+            ble_parse_auth_request(frame->payload, frame->payload_len, &pin);
+        if (parsed && pin == BLE_APP_PIN) {
+            s_authenticated = true;
+            s_auth_failures = 0;
+            s_last_ctrl_tick = xTaskGetTickCount();
+            status = BLE_AUTH_OK;
+            ESP_LOGI(TAG, "authenticated");
+        } else {
+            s_authenticated = false;
+            if (s_auth_failures < 255u) {
+                s_auth_failures++;
+            }
+            if (s_auth_failures >= BLE_MAX_AUTH_FAILURES) {
+                s_auth_locked = true;
+                ESP_LOGW(TAG, "auth locked after %u failures",
+                         (unsigned)s_auth_failures);
+            } else {
+                ESP_LOGW(TAG, "auth failed (%u/%u)",
+                         (unsigned)s_auth_failures,
+                         (unsigned)BLE_MAX_AUTH_FAILURES);
+            }
+            status = BLE_AUTH_BAD_PIN;
+        }
+    }
+    ble_send_u8_response(BLE_OP_AUTH_RESP, frame->seq, status);
+}
+
+static void ble_handle_enter_config(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_CONFIG_ENTER_OK;
+    if (!s_authenticated) {
+        status = BLE_CONFIG_ENTER_AUTH_REQUIRED;
+    } else if (frame->payload_len != 0) {
+        return;
+    } else if (s_config_owned) {
+        status = BLE_CONFIG_ENTER_OK;
+    } else if (!v2_ui_monitor_mode()) {
+        status = BLE_CONFIG_ENTER_BUSY;
+    } else {
+        crsf_status_t st;
+        crsf_driver_get_status_snapshot(&st);
+        if (!st.connected) {
+            status = BLE_CONFIG_ENTER_NO_MODULE;
+        } else if (!v2_bridge_ble_config_enter()) {
+            status = BLE_CONFIG_ENTER_BUSY;
+        } else {
+            s_config_owned = true;
+            const TickType_t now = xTaskGetTickCount();
+            s_last_ctrl_tick = now;
+            s_next_load_tick = now;
+            s_next_status_tick = now + pdMS_TO_TICKS(BLE_ELRS_STATUS_PERIOD_MS);
+            v2_ui_ble_config_notify(true);
+            ESP_LOGI(TAG, "BLE config mode ON");
+            status = BLE_CONFIG_ENTER_OK;
+        }
+    }
+    ble_send_u8_response(BLE_OP_CONFIG_ENTER_RESP, frame->seq, status);
+}
+
+static void ble_handle_exit_config(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_CONFIG_EXIT_OK;
+    if (!s_authenticated) {
+        status = BLE_CONFIG_EXIT_AUTH_REQUIRED;
+    } else if (frame->payload_len != 0) {
+        return;
+    } else if (!s_config_owned) {
+        status = BLE_CONFIG_EXIT_NOT_OWNER;
+    } else {
+        ble_exit_config(true);
+        status = BLE_CONFIG_EXIT_OK;
+    }
+    ble_send_u8_response(BLE_OP_CONFIG_EXIT_RESP, frame->seq, status);
+}
+
+static void ble_fill_param_descriptor(const crsf_param_field_t *f,
+                                      uint8_t device_id, uint8_t field_id,
+                                      ble_param_descriptor_t *d)
+{
+    memset(d, 0, sizeof(*d));
+    const uint8_t type = (uint8_t)(f->type & BLE_PARAM_TYPE_MASK);
+    d->status = BLE_PARAM_OK;
+    d->device_id = device_id;
+    d->field_id = field_id;
+    d->parent = f->parent;
+    d->type = (uint8_t)(type | (f->hidden ? BLE_PARAM_HIDDEN_FLAG : 0u));
+    d->decimals = f->decimals;
+    d->string_max_len = (type == BLE_PARAM_TYPE_STRING) ? f->string_max_len : 0u;
+    d->step = f->step;
+    /* COMMAND status lives in the union's command_status byte, not in value;
+     * the protocol exposes it as value's low byte. */
+    d->value = (type == BLE_PARAM_TYPE_COMMAND) ? (uint32_t)f->command_status
+                                                : f->value;
+    d->min = f->min;
+    d->max = f->max;
+    d->default_value = f->default_val;
+    if (type == BLE_PARAM_TYPE_FLOAT) {
+        d->float_value = f->float_value;
+        d->float_min = f->float_min;
+        d->float_max = f->float_max;
+        d->float_default = f->float_default;
+    }
+    ble_copy_str(d->name, sizeof(d->name), f->name, BLE_PARAM_NAME_MAX);
+    ble_copy_str(d->unit, sizeof(d->unit), f->unit, BLE_PARAM_UNIT_MAX);
+
+    const char *text = "";
+    switch (type) {
+    case BLE_PARAM_TYPE_SELECT:
+        text = f->values;
+        break;
+    case BLE_PARAM_TYPE_INFO:
+        text = f->info_value;
+        break;
+    case BLE_PARAM_TYPE_COMMAND:
+        text = f->command_info;
+        break;
+    case BLE_PARAM_TYPE_STRING:
+        text = f->string_value;
+        break;
+    default:
+        break;
+    }
+    ble_copy_str(d->text, sizeof(d->text), text, BLE_PARAM_TEXT_MAX);
+}
+
+static void ble_handle_get_param(const ble_frame_t *frame)
+{
+    if (!s_authenticated) {
+        ble_send_u8_response(BLE_OP_PARAM_RESP, frame->seq, BLE_PARAM_AUTH_REQUIRED);
+        return;
+    }
+    if (!s_config_owned) {
+        ble_send_u8_response(BLE_OP_PARAM_RESP, frame->seq, BLE_PARAM_NOT_CONFIG);
+        return;
+    }
+    uint8_t device_id = 0;
+    uint8_t field_id = 0;
+    if (!ble_parse_get_param_request(frame->payload, frame->payload_len,
+                                     &device_id, &field_id)) {
+        ble_send_u8_response(BLE_OP_PARAM_RESP, frame->seq, BLE_PARAM_BAD_ARGS);
+        return;
+    }
+    if (device_id != BLE_STATUS_MODULE_ID) {
+        ble_send_u8_response(BLE_OP_PARAM_RESP, frame->seq, BLE_PARAM_NOT_FOUND);
+        return;
+    }
+    if (!crsf_params_is_loaded(device_id)) {
+        ble_send_u8_response(BLE_OP_PARAM_RESP, frame->seq, BLE_PARAM_NOT_LOADED);
+        return;
+    }
+    crsf_param_field_t field;
+    if (field_id >= crsf_params_get_count(device_id) ||
+        !crsf_params_get_field_snapshot(device_id, field_id, &field)) {
+        ble_send_u8_response(BLE_OP_PARAM_RESP, frame->seq, BLE_PARAM_NOT_FOUND);
+        return;
+    }
+
+    ble_param_descriptor_t desc;
+    ble_fill_param_descriptor(&field, device_id, field_id, &desc);
+    uint8_t payload[BLE_PROTO_MAX_FRAME];
+    const size_t plen = ble_build_param_descriptor(&desc, payload, sizeof(payload));
+    if (plen > 0) {
+        ble_send_response(BLE_OP_PARAM_RESP, frame->seq, payload, plen);
+    }
+}
+
+static uint8_t ble_check_write_length(const crsf_param_field_t *field, size_t len)
+{
+    const uint8_t type = (uint8_t)(field->type & BLE_PARAM_TYPE_MASK);
+    switch (type) {
+    case BLE_PARAM_TYPE_UINT8:
+    case BLE_PARAM_TYPE_INT8:
+    case BLE_PARAM_TYPE_SELECT:
+    case BLE_PARAM_TYPE_COMMAND:
+        return (len == 1) ? BLE_WRITE_QUEUED : BLE_WRITE_BAD_VALUE;
+    case BLE_PARAM_TYPE_UINT16:
+    case BLE_PARAM_TYPE_INT16:
+        return (len == 2) ? BLE_WRITE_QUEUED : BLE_WRITE_BAD_VALUE;
+    case BLE_PARAM_TYPE_UINT32:
+    case BLE_PARAM_TYPE_INT32:
+    case BLE_PARAM_TYPE_FLOAT:
+        return (len == 4) ? BLE_WRITE_QUEUED : BLE_WRITE_BAD_VALUE;
+    case BLE_PARAM_TYPE_UINT64:
+    case BLE_PARAM_TYPE_INT64:
+        return (len == 8) ? BLE_WRITE_QUEUED : BLE_WRITE_BAD_VALUE;
+    case BLE_PARAM_TYPE_STRING:
+        return (len >= 1 && len <= BLE_PARAM_VALUE_MAX)
+                   ? BLE_WRITE_QUEUED
+                   : BLE_WRITE_BAD_VALUE;
+    default:
+        return BLE_WRITE_BAD_VALUE;
+    }
+}
+
+static void ble_handle_write_param(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_WRITE_QUEUED;
+    ble_write_param_request_t req;
+    if (!s_authenticated) {
+        status = BLE_WRITE_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        status = BLE_WRITE_NOT_CONFIG;
+    } else if (!ble_parse_write_param_request(frame->payload, frame->payload_len,
+                                              &req)) {
+        status = BLE_WRITE_BAD_ARGS;
+    } else if (req.device_id != BLE_STATUS_MODULE_ID) {
+        status = BLE_WRITE_NOT_FOUND;
+    } else if (!crsf_params_is_loaded(req.device_id)) {
+        status = BLE_WRITE_NOT_LOADED;
+    } else {
+        crsf_param_field_t field;
+        if (req.field_id >= crsf_params_get_count(req.device_id) ||
+            !crsf_params_get_field_snapshot(req.device_id, req.field_id, &field)) {
+            status = BLE_WRITE_NOT_FOUND;
+        } else {
+            status = ble_check_write_length(&field, req.value_len);
+            if (status == BLE_WRITE_QUEUED) {
+                if (!crsf_driver_write_param(req.device_id, req.field_id,
+                                             req.value, req.value_len)) {
+                    status = BLE_WRITE_TX_QUEUE_FULL;
+                } else {
+                    crsf_params_apply_write(req.device_id, req.field_id,
+                                            req.value, req.value_len);
+                }
+            }
+        }
+    }
+    ble_send_u8_response(BLE_OP_WRITE_RESP, frame->seq, status);
+}
+
+static void ble_handle_reload_params(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_RELOAD_OK;
+    if (!s_authenticated) {
+        status = BLE_RELOAD_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        status = BLE_RELOAD_NOT_CONFIG;
+    } else if (frame->payload_len != 0) {
+        return;
+    } else if (!crsf_driver_trigger_param_load()) {
+        status = BLE_RELOAD_FAILED;
+    } else {
+        /* A manual reload may refresh an already-loaded cache; poll revision. */
+        s_next_load_tick = xTaskGetTickCount() + pdMS_TO_TICKS(BLE_PARAM_LOAD_RETRY_MS);
+        status = BLE_RELOAD_OK;
+    }
+    ble_send_u8_response(BLE_OP_RELOAD_RESP, frame->seq, status);
+}
+
+static bool ble_is_request_opcode(uint8_t opcode)
+{
+    switch (opcode) {
+    case BLE_OP_PING:
+    case BLE_OP_GET_STATUS:
+    case BLE_OP_AUTH:
+    case BLE_OP_ENTER_CONFIG:
+    case BLE_OP_EXIT_CONFIG:
+    case BLE_OP_GET_PARAM:
+    case BLE_OP_WRITE_PARAM:
+    case BLE_OP_RELOAD_PARAMS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void ble_handle_frame(const ble_frame_t *frame)
+{
+    if (s_authenticated && ble_is_request_opcode(frame->opcode)) {
+        s_last_ctrl_tick = xTaskGetTickCount();
+    }
+    switch (frame->opcode) {
+    case BLE_OP_PING:
+        if (frame->payload_len == 0) {
+            ble_send_pong_response(frame->seq);
+        }
+        break;
+    case BLE_OP_GET_STATUS:
+        if (frame->payload_len == 0) {
+            ble_send_status_response(frame->seq);
+        }
+        break;
+    case BLE_OP_AUTH:
+        ble_handle_auth(frame);
+        break;
+    case BLE_OP_ENTER_CONFIG:
+        ble_handle_enter_config(frame);
+        break;
+    case BLE_OP_EXIT_CONFIG:
+        ble_handle_exit_config(frame);
+        break;
+    case BLE_OP_GET_PARAM:
+        ble_handle_get_param(frame);
+        break;
+    case BLE_OP_WRITE_PARAM:
+        ble_handle_write_param(frame);
+        break;
+    case BLE_OP_RELOAD_PARAMS:
+        ble_handle_reload_params(frame);
+        break;
+    default:
+        /* Unknown opcode: discard without a response. */
+        break;
+    }
+}
+
+static void ble_process_cmd_chunk(const ble_cmd_chunk_t *chunk)
+{
+    if (!s_connected) {
+        return;
+    }
+    const ble_reasm_result_t res =
+        ble_reassembler_feed(&s_cmd_reasm, chunk->data, chunk->len);
+    if (res != BLE_REASM_COMPLETE) {
+        return;
+    }
+    ble_frame_t frame;
+    if (!ble_frame_decode(s_cmd_reasm.buf, s_cmd_reasm.len, &frame)) {
+        /* Bad version / length / CRC: discard, no response. */
+        return;
+    }
+    ble_handle_frame(&frame);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Telemetry event 0xE0                                                      */
+/* ------------------------------------------------------------------------- */
+
+static void ble_send_telemetry(void)
+{
+    if (!s_tlm_subscribed || !s_connected) {
+        return;
+    }
+    crsf_status_t st;
+    crsf_driver_get_status_snapshot(&st);
+    crsf_link_stats_t link;
+    crsf_driver_get_link_stats_snapshot(&link);
+    crsf_monitor_t mon;
+    crsf_driver_get_monitor_snapshot(&mon);
+    crsf_elrs_status_t elrs;
+    crsf_driver_get_elrs_status_snapshot(&elrs);
+    crsf_telemetry_t tlm;
+    crsf_driver_get_telemetry_snapshot(&tlm);
+
+    const TickType_t now = xTaskGetTickCount();
+    const bool link_valid =
+        link.valid && ble_tick_fresh(now, link.last_tick, BLE_LINK_STALE_MS);
+    const bool elrs_valid =
+        elrs.valid && ble_tick_fresh(now, elrs.last_tick, BLE_ELRS_STALE_MS);
+    const bool battery_valid =
+        tlm.battery.valid && ble_tick_fresh(now, tlm.battery.last_tick,
+                                            BLE_TELEMETRY_STALE_MS);
+    const bool gps_valid =
+        tlm.gps.valid && ble_tick_fresh(now, tlm.gps.last_tick,
+                                        BLE_TELEMETRY_STALE_MS);
+    const bool att_valid =
+        tlm.attitude.valid && ble_tick_fresh(now, tlm.attitude.last_tick,
+                                             BLE_TELEMETRY_STALE_MS);
+    const bool fm_valid =
+        tlm.flight_mode.valid && ble_tick_fresh(now, tlm.flight_mode.last_tick,
+                                                BLE_TELEMETRY_STALE_MS);
+    const bool ch_valid =
+        mon.channels_valid && ble_tick_fresh(now, mon.channels_tick,
+                                             BLE_TELEMETRY_STALE_MS);
+    const bool cells_valid =
+        tlm.cells.valid && ble_tick_fresh(now, tlm.cells.last_tick,
+                                          BLE_TELEMETRY_STALE_MS);
+
+    ble_telemetry_payload_t t;
+    memset(&t, 0, sizeof(t));
+    if (link_valid) {
+        t.flags |= BLE_TLM_FLAG_LINK_VALID;
+    }
+    if (elrs_valid) {
+        t.flags |= BLE_TLM_FLAG_ELRS_VALID;
+    }
+    if (battery_valid) {
+        t.flags |= BLE_TLM_FLAG_BATTERY_VALID;
+    }
+    if (gps_valid) {
+        t.flags |= BLE_TLM_FLAG_GPS_VALID;
+    }
+    if (att_valid) {
+        t.flags |= BLE_TLM_FLAG_ATTITUDE_VALID;
+    }
+    if (fm_valid) {
+        t.flags |= BLE_TLM_FLAG_FLIGHT_MODE_VALID;
+    }
+    if (ch_valid) {
+        t.flags |= BLE_TLM_FLAG_CHANNELS_VALID;
+    }
+    if (st.connected) {
+        t.flags |= BLE_TLM_FLAG_MODULE_CONNECTED;
+    }
+    t.mode = s_config_owned ? 1u : 0u;
+    if (elrs_valid) {
+        if (elrs.connected) {
+            t.elrs_flags |= BLE_ELRS_FLAG_CONNECTED;
+        }
+        if (elrs.armed) {
+            t.elrs_flags |= BLE_ELRS_FLAG_ARMED;
+        }
+        if (elrs.model_mismatch) {
+            t.elrs_flags |= BLE_ELRS_FLAG_MODEL_MISMATCH;
+        }
+    }
+    t.uptime_ms = ble_uptime_ms();
+    t.uplink_rssi1 = link.uplink_rssi1;
+    t.uplink_rssi2 = link.uplink_rssi2;
+    t.uplink_lq = link.uplink_lq;
+    t.uplink_snr = link.uplink_snr;
+    t.active_antenna = link.active_antenna;
+    t.rf_mode = link.rf_mode;
+    t.tx_power = link.tx_power;
+    t.downlink_rssi = link.downlink_rssi;
+    t.downlink_lq = link.downlink_lq;
+    t.downlink_snr = link.downlink_snr;
+    t.pkts_good = elrs.pkts_good;
+    t.pkts_bad = elrs.pkts_bad;
+    ble_copy_str(t.elrs_message, sizeof(t.elrs_message), elrs.message,
+                 BLE_TELEMETRY_ELRS_MSG_LEN - 1);
+    t.battery_voltage_dv = tlm.battery.voltage_dv;
+    t.battery_current_da = tlm.battery.current_da;
+    t.battery_capacity_mah = tlm.battery.capacity_mah;
+    t.battery_remaining_pct = tlm.battery.remaining_pct;
+    t.battery_cell_count = cells_valid ? tlm.cells.cell_count : 0u;
+    t.gps_latitude = tlm.gps.latitude;
+    t.gps_longitude = tlm.gps.longitude;
+    t.gps_groundspeed = tlm.gps.groundspeed;
+    t.gps_heading = tlm.gps.heading;
+    t.gps_altitude = tlm.gps.altitude;
+    t.gps_satellites = tlm.gps.satellites;
+    t.attitude_pitch = tlm.attitude.pitch;
+    t.attitude_roll = tlm.attitude.roll;
+    t.attitude_yaw = tlm.attitude.yaw;
+    ble_copy_str(t.flight_mode, sizeof(t.flight_mode), tlm.flight_mode.mode,
+                 BLE_TELEMETRY_FLIGHT_MODE_LEN - 1);
+    for (size_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
+        t.channels[i] = mon.channels[i];
+    }
+
+    uint8_t payload[BLE_TELEMETRY_PAYLOAD_LEN];
+    const size_t plen = ble_build_telemetry(&t, payload, sizeof(payload));
+    if (plen != BLE_TELEMETRY_PAYLOAD_LEN) {
+        return;
+    }
+    uint8_t frame[BLE_PROTO_MAX_FRAME];
+    const size_t flen = ble_frame_encode(BLE_OP_TELEMETRY_EVENT, 0, payload,
+                                         plen, frame, sizeof(frame));
+    if (flen == 0) {
+        return;
+    }
+    ble_send_frame_chunked(s_tlm_val_handle, &s_tlm_msg_id, frame, flen,
+                           s_tlm_subscribed);
+}
+
+/* ------------------------------------------------------------------------- */
+/* BLE application task                                                      */
+/* ------------------------------------------------------------------------- */
+
+static void ble_handle_event(const ble_evt_t *ev, TickType_t now)
+{
+    switch (ev->type) {
+    case BLE_EVT_CONNECT:
+        ble_session_clear(true);
+        s_connected = true;
+        s_conn_handle = ev->conn_handle;
+        s_last_ctrl_tick = now;
+        ESP_LOGI(TAG, "connected handle=%u", (unsigned)s_conn_handle);
+        break;
+    case BLE_EVT_DISCONNECT:
+        ESP_LOGI(TAG, "disconnected handle=%u", (unsigned)ev->conn_handle);
+        ble_session_clear(true);
+        ble_start_advertising();
+        break;
+    case BLE_EVT_SUBSCRIBE:
+        if (!s_connected || ev->conn_handle != s_conn_handle) {
+            break;
+        }
+        if (ev->attr_handle == s_resp_val_handle) {
+            s_resp_subscribed = ev->value != 0;
+        } else if (ev->attr_handle == s_tlm_val_handle) {
+            const bool was = s_tlm_subscribed;
+            s_tlm_subscribed = ev->value != 0;
+            if (s_tlm_subscribed && !was) {
+                s_telemetry_now = true;
+                s_next_telemetry_tick = now;
+            }
+        }
+        break;
+    case BLE_EVT_ADV_RESTART:
+        ble_start_advertising();
+        break;
+    case BLE_EVT_RESET:
+        ble_session_clear(true);
+        break;
+    default:
+        break;
+    }
+}
+
+static void ble_periodic(TickType_t now)
+{
+    if (!s_config_owned) {
+        return;
+    }
+    if ((TickType_t)(now - s_last_ctrl_tick) >=
+        pdMS_TO_TICKS(BLE_CONFIG_INACTIVITY_MS)) {
+        ESP_LOGW(TAG, "config inactivity timeout; exiting BLE config mode");
+        ble_exit_config(true);
+        return;
+    }
+    if (!s_connected || !v2_bridge_ble_config_active()) {
+        return;
+    }
+
+    crsf_status_t st;
+    crsf_driver_get_status_snapshot(&st);
+    const bool loaded = crsf_params_is_loaded(BLE_STATUS_MODULE_ID);
+    const bool settings_active = v2_bridge_settings_active();
+
+    if (st.connected && st.device_info_ready && !loaded && settings_active &&
+        ble_tick_due(now, s_next_load_tick)) {
+        if (crsf_driver_trigger_param_load()) {
+            s_next_load_tick = now + pdMS_TO_TICKS(BLE_PARAM_LOAD_RETRY_MS);
+            ESP_LOGI(TAG, "triggered CRSF param load");
+        } else {
+            s_next_load_tick = now + pdMS_TO_TICKS(100);
+        }
+    }
+
+    /* Ask the module for ELRS status once parsing is done; a pending write
+     * would otherwise take a slot from the parameter tree loader. */
+    if (st.connected && st.device_info_ready && loaded && settings_active &&
+        ble_tick_due(now, s_next_status_tick)) {
+        s_next_status_tick = now + pdMS_TO_TICKS(BLE_ELRS_STATUS_PERIOD_MS);
+        (void)crsf_driver_request_elrs_status();
+    }
+}
+
+static void ble_app_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+        TickType_t now = xTaskGetTickCount();
+
+        ble_evt_t ev;
+        while (ble_evt_pop(&ev)) {
+            ble_handle_event(&ev, now);
+            now = xTaskGetTickCount();
+        }
+
+        ble_cmd_chunk_t chunk;
+        while (ble_cmd_pop(&chunk)) {
+            ble_process_cmd_chunk(&chunk);
+        }
+
+        now = xTaskGetTickCount();
+        ble_periodic(now);
+
+        if (s_connected && s_tlm_subscribed) {
+            if (s_telemetry_now || ble_tick_due(now, s_next_telemetry_tick)) {
+                s_telemetry_now = false;
+                ble_send_telemetry();
+                s_next_telemetry_tick =
+                    xTaskGetTickCount() + pdMS_TO_TICKS(BLE_TELEMETRY_PERIOD_MS);
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Initialization                                                            */
+/* ------------------------------------------------------------------------- */
+
+static const struct ble_gatt_svc_def s_gatt_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &s_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &s_cmd_uuid.u,
+                .access_cb = ble_gatt_access_cb,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .val_handle = &s_cmd_val_handle,
+            },
+            {
+                .uuid = &s_resp_uuid.u,
+                .access_cb = ble_gatt_access_cb,
+                .flags = BLE_GATT_CHR_F_NOTIFY,
+                .val_handle = &s_resp_val_handle,
+            },
+            {
+                .uuid = &s_tlm_uuid.u,
+                .access_cb = ble_gatt_access_cb,
+                .flags = BLE_GATT_CHR_F_NOTIFY,
+                .val_handle = &s_tlm_val_handle,
+            },
+            { 0 },
+        },
+    },
+    { 0 },
+};
+
+void ble_store_config_init(void);
+
+esp_err_t ble_app_start(void)
+{
+    static bool s_started;
+    if (s_started) {
+        return ESP_OK;
+    }
+
+    memset(s_cmd_ring, 0, sizeof(s_cmd_ring));
+    memset(s_evt_ring, 0, sizeof(s_evt_ring));
+    s_cmd_head = s_cmd_tail = s_cmd_count = 0;
+    s_evt_head = s_evt_tail = s_evt_count = 0;
+    s_cmd_drops = 0;
+    s_connected = false;
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_authenticated = false;
+    s_auth_failures = 0;
+    s_auth_locked = false;
+    s_config_owned = false;
+    s_resp_subscribed = false;
+    s_tlm_subscribed = false;
+    ble_reassembler_init(&s_cmd_reasm);
+    ble_msg_id_init(&s_resp_msg_id);
+    ble_msg_id_init(&s_tlm_msg_id);
+
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    ble_hs_cfg.reset_cb = ble_on_reset;
+    ble_hs_cfg.sync_cb = ble_on_sync;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+
+    int rc = ble_gatts_count_cfg(s_gatt_svcs);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "gatts_count_cfg failed: %d", rc);
+        return ESP_FAIL;
+    }
+    rc = ble_gatts_add_svcs(s_gatt_svcs);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "gatts_add_svcs failed: %d", rc);
+        return ESP_FAIL;
+    }
+    rc = ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "gap device name set failed: %d", rc);
+    }
+
+    ble_store_config_init();
+
+    const BaseType_t ok =
+        xTaskCreate(ble_app_task, "ble_app", BLE_APP_TASK_STACK, NULL,
+                    BLE_APP_TASK_PRIO, &s_ble_task);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "BLE app task create failed");
+        s_ble_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    nimble_port_freertos_init(ble_host_task);
+    s_started = true;
+    ESP_LOGI(TAG, "BLE GATT server started (%s)", BLE_DEVICE_NAME);
+    return ESP_OK;
+}

@@ -1,0 +1,913 @@
+/* Host tests for main/ble_protocol.c (pure C protocol codec). */
+#include <string.h>
+
+#include "ble_protocol.h"
+#include "test_harness.h"
+
+static size_t fill_pattern(uint8_t *buf, size_t len, uint8_t seed)
+{
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = (uint8_t)(seed + (uint8_t)(i * 37u) + (uint8_t)(i >> 3));
+    }
+    return len;
+}
+
+static void test_crc(void)
+{
+    static const uint8_t vec[] = "123456789";
+    TEST_ASSERT(ble_crc16_ccitt_false(vec, 9) == 0x29B1u);
+    TEST_ASSERT(ble_crc16_ccitt_false(NULL, 0) == 0xFFFFu);
+    const uint8_t zero = 0;
+    TEST_ASSERT(ble_crc16_ccitt_false(&zero, 1) == 0xE1F0u);
+    /* CRC covers the header, payload and length, not the CRC bytes themselves. */
+    uint8_t buf[7] = { 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00 };
+    const uint16_t crc = ble_crc16_ccitt_false(buf, 5);
+    buf[5] = (uint8_t)(crc & 0xFFu);
+    buf[6] = (uint8_t)(crc >> 8);
+    TEST_ASSERT(ble_crc16_ccitt_false(buf, 5) == crc);
+}
+
+static void test_frame(void)
+{
+    uint8_t frame[BLE_PROTO_MAX_FRAME];
+    const uint8_t payload[] = { 0xDE, 0xAD, 0xBE, 0xEF };
+    uint8_t copy[sizeof(payload)];
+    uint8_t out[64];
+
+    size_t n = ble_frame_encode(BLE_OP_GET_PARAM, 0x5A, payload, sizeof(payload),
+                                out, sizeof(out));
+    TEST_ASSERT(n == 7 + sizeof(payload));
+    TEST_ASSERT(out[0] == BLE_PROTO_VERSION);
+    TEST_ASSERT(out[1] == BLE_OP_GET_PARAM);
+    TEST_ASSERT(out[2] == 0x5A);
+    TEST_ASSERT(out[3] == sizeof(payload) && out[4] == 0);
+    TEST_ASSERT(memcmp(&out[5], payload, sizeof(payload)) == 0);
+    const uint16_t crc = ble_crc16_ccitt_false(out, 5 + sizeof(payload));
+    TEST_ASSERT(out[5 + sizeof(payload)] == (uint8_t)(crc & 0xFFu));
+    TEST_ASSERT(out[6 + sizeof(payload)] == (uint8_t)(crc >> 8));
+
+    ble_frame_t view;
+    TEST_ASSERT(ble_frame_decode(out, n, &view));
+    TEST_ASSERT(view.version == BLE_PROTO_VERSION);
+    TEST_ASSERT(view.opcode == BLE_OP_GET_PARAM);
+    TEST_ASSERT(view.seq == 0x5A);
+    TEST_ASSERT(view.payload_len == sizeof(payload));
+    memcpy(copy, view.payload, view.payload_len);
+    TEST_ASSERT(memcmp(copy, payload, sizeof(payload)) == 0);
+
+    /* Empty payload frame. */
+    n = ble_frame_encode(BLE_OP_PING, 1, NULL, 0, out, sizeof(out));
+    TEST_ASSERT(n == 7);
+    TEST_ASSERT(ble_frame_decode(out, n, &view));
+    TEST_ASSERT(view.payload_len == 0);
+    TEST_ASSERT(view.opcode == BLE_OP_PING && view.seq == 1);
+
+    /* Maximum payload of 502 bytes fits the 512-byte frame buffer (509 bytes). */
+    uint8_t big_payload[BLE_PROTO_MAX_PAYLOAD];
+    fill_pattern(big_payload, sizeof(big_payload), 3);
+    n = ble_frame_encode(BLE_OP_TELEMETRY_EVENT, 0, big_payload,
+                         sizeof(big_payload), frame, sizeof(frame));
+    TEST_ASSERT(n == 7 + 502);
+    TEST_ASSERT(ble_frame_decode(frame, n, &view));
+    TEST_ASSERT(view.payload_len == 502);
+    TEST_ASSERT(memcmp(view.payload, big_payload, 502) == 0);
+
+    /* Encoder rejects too-large payloads, missing payload and small buffers. */
+    TEST_ASSERT(ble_frame_encode(BLE_OP_PING, 0, big_payload, 503, frame, sizeof(frame)) == 0);
+    TEST_ASSERT(ble_frame_encode(BLE_OP_PING, 0, NULL, 4, out, sizeof(out)) == 0);
+    TEST_ASSERT(ble_frame_encode(BLE_OP_PING, 0, NULL, 0, out, 6) == 0);
+    TEST_ASSERT(ble_frame_encode(BLE_OP_PING, 0, NULL, 0, NULL, sizeof(out)) == 0);
+
+    /* Malformed frames are rejected: version, length, CRC, size. */
+    n = ble_frame_encode(BLE_OP_PING, 9, payload, sizeof(payload), out, sizeof(out));
+    uint8_t bad[64];
+    memcpy(bad, out, n);
+    bad[0] = 2;
+    TEST_ASSERT(!ble_frame_decode(bad, n, &view));
+    memcpy(bad, out, n);
+    bad[1] = 0xFFu; /* opcode is not CRC-covered? it is - mutate opcode + recompute */
+    uint16_t c = ble_crc16_ccitt_false(bad, 5 + sizeof(payload));
+    bad[5 + sizeof(payload)] = (uint8_t)(c & 0xFFu);
+    bad[6 + sizeof(payload)] = (uint8_t)(c >> 8);
+    TEST_ASSERT(ble_frame_decode(bad, n, &view)); /* only CRC matters at this layer */
+    memcpy(bad, out, n);
+    bad[5] ^= 0x01u;
+    TEST_ASSERT(!ble_frame_decode(bad, n, &view)); /* CRC mismatch */
+    memcpy(bad, out, n);
+    bad[3] = (uint8_t)(sizeof(payload) + 1);
+    TEST_ASSERT(!ble_frame_decode(bad, n, &view)); /* length mismatch */
+    memcpy(bad, out, n);
+    bad[3] = 0xF6;
+    bad[4] = 0x01; /* 502 */
+    TEST_ASSERT(!ble_frame_decode(bad, n, &view));
+    TEST_ASSERT(!ble_frame_decode(out, n - 1, &view));
+    TEST_ASSERT(!ble_frame_decode(out, n + 1, &view));
+    TEST_ASSERT(!ble_frame_decode(out, 6, &view));
+    TEST_ASSERT(!ble_frame_decode(NULL, n, &view));
+    TEST_ASSERT(!ble_frame_decode(out, n, NULL));
+
+    uint8_t too_long[BLE_PROTO_MAX_FRAME + 1];
+    memset(too_long, 0, sizeof(too_long));
+    TEST_ASSERT(!ble_frame_decode(too_long, sizeof(too_long), &view));
+}
+
+static void test_chunk_headers(void)
+{
+    uint8_t data[16];
+    fill_pattern(data, sizeof(data), 0x11);
+    uint8_t chunk[BLE_CHUNK_MAX_LEN];
+
+    TEST_ASSERT(ble_chunk_count_for_frame(0) == 0);
+    TEST_ASSERT(ble_chunk_count_for_frame(1) == 1);
+    TEST_ASSERT(ble_chunk_count_for_frame(16) == 1);
+    TEST_ASSERT(ble_chunk_count_for_frame(17) == 2);
+    TEST_ASSERT(ble_chunk_count_for_frame(32) == 2);
+    TEST_ASSERT(ble_chunk_count_for_frame(100) == 7);
+    TEST_ASSERT(ble_chunk_count_for_frame(512) == 32);
+    TEST_ASSERT(ble_chunk_count_for_frame(513) == 0);
+
+    size_t n = ble_chunk_encode(5, 2, 7, data, 16, chunk, sizeof(chunk));
+    TEST_ASSERT(n == 20);
+    TEST_ASSERT(chunk[0] == BLE_CHUNK_MARKER);
+    TEST_ASSERT(chunk[1] == 5 && chunk[2] == 2 && chunk[3] == 7);
+    TEST_ASSERT(memcmp(&chunk[4], data, 16) == 0);
+
+    ble_chunk_t c;
+    TEST_ASSERT(ble_chunk_decode(chunk, n, &c));
+    TEST_ASSERT(c.msg_id == 5 && c.index == 2 && c.count == 7 && c.data_len == 16);
+    TEST_ASSERT(c.data == &chunk[4]);
+    TEST_ASSERT(memcmp(c.data, data, 16) == 0);
+
+    /* Empty-payload chunks are syntactically valid (length 4..20). */
+    n = ble_chunk_encode(255, 0, 1, NULL, 0, chunk, sizeof(chunk));
+    TEST_ASSERT(n == 4);
+    TEST_ASSERT(ble_chunk_decode(chunk, n, &c));
+    TEST_ASSERT(c.msg_id == 255 && c.data_len == 0 && c.index == 0 && c.count == 1);
+
+    /* Encoder rejects invalid headers. */
+    TEST_ASSERT(ble_chunk_encode(0, 0, 1, data, 1, chunk, sizeof(chunk)) == 0);
+    TEST_ASSERT(ble_chunk_encode(1, 0, 0, data, 1, chunk, sizeof(chunk)) == 0);
+    TEST_ASSERT(ble_chunk_encode(1, 0, 33, data, 1, chunk, sizeof(chunk)) == 0);
+    TEST_ASSERT(ble_chunk_encode(1, 2, 2, data, 1, chunk, sizeof(chunk)) == 0);
+    TEST_ASSERT(ble_chunk_encode(1, 0, 1, data, 17, chunk, sizeof(chunk)) == 0);
+    TEST_ASSERT(ble_chunk_encode(1, 0, 1, NULL, 1, chunk, sizeof(chunk)) == 0);
+    TEST_ASSERT(ble_chunk_encode(1, 0, 1, data, 4, chunk, 7) == 0);
+    TEST_ASSERT(ble_chunk_encode(1, 0, 1, data, 1, NULL, sizeof(chunk)) == 0);
+
+    /* Decoder rejects bad marker/length/count/index/msg id. */
+    uint8_t bad[BLE_CHUNK_MAX_LEN + 1];
+    memset(bad, 0, sizeof(bad));
+    bad[0] = BLE_CHUNK_MARKER;
+    bad[1] = 1;
+    bad[2] = 0;
+    bad[3] = 1;
+    TEST_ASSERT(ble_chunk_decode(bad, 4, &c));
+    bad[0] = 0xA4;
+    TEST_ASSERT(!ble_chunk_decode(bad, 4, &c));
+    bad[0] = BLE_CHUNK_MARKER;
+    TEST_ASSERT(!ble_chunk_decode(bad, 3, &c));
+    TEST_ASSERT(!ble_chunk_decode(bad, 21, &c));
+    bad[1] = 0;
+    TEST_ASSERT(!ble_chunk_decode(bad, 4, &c));
+    bad[1] = 1;
+    bad[3] = 0;
+    TEST_ASSERT(!ble_chunk_decode(bad, 4, &c));
+    bad[3] = 2;
+    bad[2] = 2;
+    TEST_ASSERT(!ble_chunk_decode(bad, 4, &c));
+    bad[2] = 1;
+    TEST_ASSERT(ble_chunk_decode(bad, 4, &c));
+    TEST_ASSERT(!ble_chunk_decode(NULL, 4, &c));
+    TEST_ASSERT(!ble_chunk_decode(bad, 4, NULL));
+}
+
+/* Fragments a frame into default <=20-byte chunks and feeds them in `order`. */
+static bool feed_frame_with_order(ble_reassembler_t *r, uint8_t msg_id,
+                                  const uint8_t *frame, size_t frame_len,
+                                  const uint8_t *order, size_t order_len,
+                                  unsigned *complete_count, size_t *out_len,
+                                  uint8_t *out_buf)
+{
+    const uint8_t count = (uint8_t)ble_chunk_count_for_frame(frame_len);
+    bool saw_other = false;
+    for (size_t oi = 0; oi < order_len; oi++) {
+        const uint8_t idx = order[oi];
+        const size_t off = (size_t)idx * BLE_CHUNK_DATA_MAX;
+        size_t dl = frame_len - off;
+        if (dl > BLE_CHUNK_DATA_MAX) {
+            dl = BLE_CHUNK_DATA_MAX;
+        }
+        uint8_t chunk[BLE_CHUNK_MAX_LEN];
+        const size_t clen = ble_chunk_encode(msg_id, idx, count, frame + off, dl,
+                                             chunk, sizeof(chunk));
+        TEST_ASSERT(clen == 4 + dl);
+        const ble_reasm_result_t res = ble_reassembler_feed(r, chunk, clen);
+        if (res == BLE_REASM_COMPLETE) {
+            (*complete_count)++;
+            *out_len = r->len;
+            memcpy(out_buf, r->buf, r->len);
+        } else if (res == BLE_REASM_PROGRESS) {
+            TEST_ASSERT(*complete_count == 0);
+        } else {
+            saw_other = true;
+        }
+    }
+    (void)saw_other;
+    return *complete_count > 0;
+}
+
+static void feed_chunk(ble_reassembler_t *r, uint8_t msg_id, uint8_t idx, uint8_t count,
+                       const uint8_t *data, size_t data_len, ble_reasm_result_t expect)
+{
+    uint8_t chunk[BLE_CHUNK_MAX_LEN];
+    const size_t clen = ble_chunk_encode(msg_id, idx, count, data, data_len,
+                                         chunk, sizeof(chunk));
+    TEST_ASSERT(clen == 4 + data_len);
+    TEST_ASSERT(ble_reassembler_feed(r, chunk, clen) == expect);
+}
+
+static void test_reassembly(void)
+{
+    uint8_t frame[512];
+    uint8_t out[512];
+    ble_reassembler_t r;
+    ble_reassembler_t r2;
+
+    /* Sequential reassembly of a 100-byte frame (7 chunks, last is short). */
+    fill_pattern(frame, 100, 0x42);
+    ble_reassembler_init(&r);
+    unsigned complete = 0;
+    size_t out_len = 0;
+    uint8_t order[7] = { 0, 1, 2, 3, 4, 5, 6 };
+    TEST_ASSERT(feed_frame_with_order(&r, 9, frame, 100, order, 7, &complete, &out_len, out));
+    TEST_ASSERT(complete == 1 && out_len == 100 && memcmp(out, frame, 100) == 0);
+
+    /* Single-chunk frame completes immediately. */
+    ble_reassembler_init(&r);
+    static const uint8_t tiny[7] = { 1, 1, 1, 0, 0, 0xAA, 0xBB };
+    feed_chunk(&r, 1, 0, 1, tiny, sizeof(tiny), BLE_REASM_COMPLETE);
+    TEST_ASSERT(r.len == 7 && memcmp(r.buf, tiny, 7) == 0);
+
+    /* Out-of-order chunks; the short last chunk arriving first must work. */
+    fill_pattern(frame, 100, 0x77);
+    ble_reassembler_init(&r);
+    complete = 0;
+    out_len = 0;
+    static const uint8_t shuffled[7] = { 3, 0, 6, 1, 5, 2, 4 };
+    TEST_ASSERT(feed_frame_with_order(&r, 42, frame, 100, shuffled, 7, &complete, &out_len, out));
+    TEST_ASSERT(complete == 1 && out_len == 100 && memcmp(out, frame, 100) == 0);
+
+    /* Two-chunk frame, last chunk (short) first. */
+    fill_pattern(frame, 20, 0x19);
+    ble_reassembler_init(&r);
+    static const uint8_t rev2[2] = { 1, 0 };
+    complete = 0;
+    out_len = 0;
+    TEST_ASSERT(feed_frame_with_order(&r, 3, frame, 20, rev2, 2, &complete, &out_len, out));
+    TEST_ASSERT(complete == 1 && out_len == 20 && memcmp(out, frame, 20) == 0);
+
+    /* Duplicate chunk indices are ignored and must not complete early. */
+    fill_pattern(frame, 40, 0x23); /* 3 chunks */
+    uint8_t c0[16], c1[16], c2[8];
+    memcpy(c0, frame, 16);
+    memcpy(c1, frame + 16, 16);
+    memcpy(c2, frame + 32, 8);
+    ble_reassembler_init(&r);
+    feed_chunk(&r, 7, 0, 3, c0, 16, BLE_REASM_PROGRESS);
+    feed_chunk(&r, 7, 0, 3, c0, 16, BLE_REASM_IGNORED);
+    feed_chunk(&r, 7, 0, 3, c0, 16, BLE_REASM_IGNORED);
+    feed_chunk(&r, 7, 1, 3, c1, 16, BLE_REASM_PROGRESS);
+    feed_chunk(&r, 7, 1, 3, c1, 16, BLE_REASM_IGNORED);
+    feed_chunk(&r, 7, 2, 3, c2, 8, BLE_REASM_COMPLETE);
+    TEST_ASSERT(r.len == 40 && memcmp(r.buf, frame, 40) == 0);
+
+    /* Missing chunk never completes; a different msg_id restarts at its chunk. */
+    uint8_t frame_b[40];
+    fill_pattern(frame_b, sizeof(frame_b), 0x91);
+    uint8_t b0[16], b1[16], b2[8];
+    memcpy(b0, frame_b, 16);
+    memcpy(b1, frame_b + 16, 16);
+    memcpy(b2, frame_b + 32, 8);
+    ble_reassembler_init(&r);
+    feed_chunk(&r, 11, 0, 3, c0, 16, BLE_REASM_PROGRESS);
+    feed_chunk(&r, 11, 2, 3, c2, 8, BLE_REASM_PROGRESS); /* chunk 1 missing */
+    feed_chunk(&r, 12, 0, 3, b0, 16, BLE_REASM_PROGRESS); /* new msg id drops old */
+    feed_chunk(&r, 12, 1, 3, b1, 16, BLE_REASM_PROGRESS);
+    feed_chunk(&r, 12, 2, 3, b2, 8, BLE_REASM_COMPLETE);
+    TEST_ASSERT(r.len == 40 && memcmp(r.buf, frame_b, 40) == 0);
+
+    /* Same msg_id but a different chunk count also restarts cleanly. */
+    ble_reassembler_init(&r);
+    feed_chunk(&r, 5, 0, 3, c0, 16, BLE_REASM_PROGRESS);
+    feed_chunk(&r, 5, 0, 2, frame, 16, BLE_REASM_PROGRESS);
+    feed_chunk(&r, 5, 1, 2, frame + 16, 4, BLE_REASM_COMPLETE);
+    TEST_ASSERT(r.len == 20 && memcmp(r.buf, frame, 20) == 0);
+
+    /* Invalid chunks are ignored without disturbing an in-flight frame. */
+    ble_reassembler_init(&r);
+    feed_chunk(&r, 7, 0, 3, c0, 16, BLE_REASM_PROGRESS);
+    uint8_t bad[4] = { 0x00, 7, 1, 3 };
+    TEST_ASSERT(ble_reassembler_feed(&r, bad, sizeof(bad)) == BLE_REASM_IGNORED);
+    TEST_ASSERT(ble_reassembler_feed(&r, bad, 3) == BLE_REASM_IGNORED);
+    uint8_t bad_len[BLE_CHUNK_MAX_LEN + 1];
+    memset(bad_len, 0, sizeof(bad_len));
+    bad_len[0] = BLE_CHUNK_MARKER;
+    bad_len[1] = 7;
+    bad_len[2] = 1;
+    bad_len[3] = 3;
+    TEST_ASSERT(ble_reassembler_feed(&r, bad_len, 21) == BLE_REASM_IGNORED);
+    bad_len[3] = 33; /* exceeds 512-byte frame limit */
+    TEST_ASSERT(ble_reassembler_feed(&r, bad_len, 20) == BLE_REASM_IGNORED);
+    feed_chunk(&r, 7, 1, 3, c1, 16, BLE_REASM_PROGRESS);
+    feed_chunk(&r, 7, 2, 3, c2, 8, BLE_REASM_COMPLETE);
+    TEST_ASSERT(r.len == 40 && memcmp(r.buf, frame, 40) == 0);
+
+    /* A complete 512-byte frame (32 chunks) reassembles; 513 cannot be sent. */
+    fill_pattern(frame, 512, 0x55);
+    ble_reassembler_init(&r);
+    for (uint8_t i = 0; i < 32; i++) {
+        const size_t off = (size_t)i * 16;
+        ble_reasm_result_t exp = (i == 31) ? BLE_REASM_COMPLETE : BLE_REASM_PROGRESS;
+        uint8_t chunk[BLE_CHUNK_MAX_LEN];
+        size_t clen = ble_chunk_encode(200, i, 32, frame + off, 16, chunk, sizeof(chunk));
+        TEST_ASSERT(clen == 20);
+        TEST_ASSERT(ble_reassembler_feed(&r, chunk, clen) == exp);
+    }
+    TEST_ASSERT(r.len == 512 && memcmp(r.buf, frame, 512) == 0);
+
+    /* Separate reassembler instances keep independent state. */
+    ble_reassembler_init(&r);
+    ble_reassembler_init(&r2);
+    fill_pattern(frame, 100, 0x31);
+    uint8_t frame2[100];
+    fill_pattern(frame2, 100, 0xC3);
+    for (uint8_t i = 0; i < 6; i++) {
+        feed_chunk(&r, 1, i, 7, frame + i * 16, 16, BLE_REASM_PROGRESS);
+        feed_chunk(&r2, 2, i, 7, frame2 + i * 16, 16, BLE_REASM_PROGRESS);
+    }
+    feed_chunk(&r, 1, 6, 7, frame + 96, 4, BLE_REASM_COMPLETE);
+    TEST_ASSERT(r.len == 100 && memcmp(r.buf, frame, 100) == 0);
+    TEST_ASSERT(r2.active);
+    feed_chunk(&r2, 2, 6, 7, frame2 + 96, 4, BLE_REASM_COMPLETE);
+    TEST_ASSERT(r2.len == 100 && memcmp(r2.buf, frame2, 100) == 0);
+
+    ble_reassembler_reset(&r);
+    TEST_ASSERT(!r.active && r.len == 0);
+    ble_reassembler_reset(NULL);
+    ble_reassembler_init(NULL);
+    TEST_ASSERT(ble_reassembler_feed(NULL, bad, 4) == BLE_REASM_IGNORED);
+    TEST_ASSERT(ble_reassembler_feed(&r, NULL, 0) == BLE_REASM_IGNORED);
+
+    /* Separate outgoing message-id counters wrap 255 -> 1 and never emit 0. */
+    ble_msg_id_t ids_a, ids_b;
+    ble_msg_id_init(&ids_a);
+    ble_msg_id_init(&ids_b);
+    for (int i = 1; i <= 255; i++) {
+        TEST_ASSERT(ble_msg_id_next(&ids_a) == (uint8_t)i);
+    }
+    TEST_ASSERT(ble_msg_id_next(&ids_a) == 1);
+    TEST_ASSERT(ble_msg_id_next(&ids_a) == 2);
+    TEST_ASSERT(ble_msg_id_next(&ids_b) == 1);
+    ble_msg_id_init(NULL);
+    TEST_ASSERT(ble_msg_id_next(NULL) == 1);
+}
+
+static void test_pong_status(void)
+{
+    uint8_t buf[128];
+    ble_pong_payload_t p = {
+        .protocol_version = 1,
+        .fw_major = 1,
+        .fw_minor = 2,
+        .fw_patch = 3,
+        .capabilities = BLE_CAP_ALL,
+        .mode = 1,
+    };
+    size_t n = ble_build_pong(&p, buf, sizeof(buf));
+    TEST_ASSERT(n == 7);
+    TEST_ASSERT(buf[0] == 1 && buf[1] == 1 && buf[2] == 2 && buf[3] == 3);
+    TEST_ASSERT(buf[4] == 0x1F && buf[5] == 0x00 && buf[6] == 1);
+    TEST_ASSERT(ble_build_pong(&p, buf, 6) == 0);
+    TEST_ASSERT(ble_build_pong(NULL, buf, sizeof(buf)) == 0);
+    ble_pong_payload_t po;
+    TEST_ASSERT(ble_parse_pong(buf, 7, &po));
+    TEST_ASSERT(po.protocol_version == 1 && po.fw_major == 1 && po.fw_minor == 2 &&
+                po.fw_patch == 3 && po.capabilities == BLE_CAP_ALL && po.mode == 1);
+    TEST_ASSERT(!ble_parse_pong(buf, 6, &po));
+    TEST_ASSERT(!ble_parse_pong(buf, 8, &po));
+    TEST_ASSERT(!ble_parse_pong(NULL, 7, &po));
+    TEST_ASSERT(!ble_parse_pong(buf, 7, NULL));
+
+    ble_status_payload_t s;
+    memset(&s, 0, sizeof(s));
+    s.mode = 1;
+    s.flags = BLE_STATUS_FLAG_MODULE_CONNECTED | BLE_STATUS_FLAG_DEVICE_INFO_READY |
+              BLE_STATUS_FLAG_PARAMS_LOADED | BLE_STATUS_FLAG_ELRS_VALID |
+              BLE_STATUS_FLAG_ELRS_CONNECTED | BLE_STATUS_FLAG_ELRS_ARMED |
+              BLE_STATUS_FLAG_ELRS_MODEL_MISMATCH | BLE_STATUS_FLAG_BLE_OWNS_CONFIG;
+    s.param_count = 42;
+    s.device_id = BLE_STATUS_MODULE_ID;
+    s.param_revision = 0x11223344u;
+    s.uptime_ms = 0x55667788u;
+    s.fw_major = 3;
+    s.fw_minor = 5;
+    s.fw_patch = 9;
+    strcpy(s.module_name, "ELRS 2.4GHz TX");
+    strcpy(s.elrs_message, "ARMED LQ 100");
+    n = ble_build_status(&s, buf, sizeof(buf));
+    TEST_ASSERT(n == 17 + strlen(s.module_name) + strlen(s.elrs_message));
+    TEST_ASSERT(buf[0] == 1 && buf[1] == 0xFF && buf[2] == 42 && buf[3] == 0xEE);
+    TEST_ASSERT(buf[4] == 0x44 && buf[5] == 0x33 && buf[6] == 0x22 && buf[7] == 0x11);
+    TEST_ASSERT(buf[8] == 0x88 && buf[9] == 0x77 && buf[10] == 0x66 && buf[11] == 0x55);
+    TEST_ASSERT(buf[12] == 3 && buf[13] == 5 && buf[14] == 9);
+    TEST_ASSERT(buf[15] == 14);
+    TEST_ASSERT(memcmp(&buf[16], "ELRS 2.4GHz TX", 14) == 0);
+    TEST_ASSERT(buf[30] == 12);
+    TEST_ASSERT(memcmp(&buf[31], "ARMED LQ 100", 12) == 0);
+
+    ble_status_payload_t sp;
+    TEST_ASSERT(ble_parse_status(buf, n, &sp));
+    TEST_ASSERT(sp.mode == 1 && sp.flags == 0xFF && sp.param_count == 42 &&
+                sp.device_id == 0xEE && sp.param_revision == 0x11223344u &&
+                sp.uptime_ms == 0x55667788u && sp.fw_major == 3 && sp.fw_minor == 5 &&
+                sp.fw_patch == 9 && sp.module_name_len == 14 && sp.elrs_message_len == 12);
+    TEST_ASSERT(strcmp(sp.module_name, "ELRS 2.4GHz TX") == 0);
+    TEST_ASSERT(strcmp(sp.elrs_message, "ARMED LQ 100") == 0);
+
+    /* Max lengths: 31-byte name and 23-byte message. */
+    ble_status_payload_t smax;
+    memset(&smax, 0, sizeof(smax));
+    memset(smax.module_name, 'N', 31);
+    smax.module_name[31] = '\0';
+    memset(smax.elrs_message, 'M', 23);
+    smax.elrs_message[23] = '\0';
+    smax.device_id = 0xEE;
+    n = ble_build_status(&smax, buf, sizeof(buf));
+    TEST_ASSERT(n == 17 + 31 + 23);
+    TEST_ASSERT(ble_parse_status(buf, n, &sp));
+    TEST_ASSERT(sp.module_name_len == 31 && sp.elrs_message_len == 23);
+    TEST_ASSERT(strlen(sp.module_name) == 31 && strlen(sp.elrs_message) == 23);
+
+    /* Full arrays without a NUL are capped to the field limits (31/23). */
+    ble_status_payload_t slong;
+    memset(&slong, 0, sizeof(slong));
+    memset(slong.module_name, 'A', sizeof(slong.module_name));
+    memset(slong.elrs_message, 'B', sizeof(slong.elrs_message));
+    n = ble_build_status(&slong, buf, sizeof(buf));
+    TEST_ASSERT(n == 17 + 31 + 23);
+    TEST_ASSERT(ble_parse_status(buf, n, &sp));
+    TEST_ASSERT(sp.module_name_len == 31 && sp.elrs_message_len == 23);
+
+    /* Malformed status payloads. */
+    TEST_ASSERT(!ble_parse_status(buf, 16, &sp));
+    TEST_ASSERT(!ble_parse_status(buf, n - 1, &sp));
+    TEST_ASSERT(!ble_parse_status(buf, n + 1, &sp));
+    TEST_ASSERT(!ble_parse_status(NULL, n, &sp));
+    TEST_ASSERT(!ble_parse_status(buf, n, NULL));
+    uint8_t bad[128];
+    memcpy(bad, buf, n);
+    bad[15] = 32;
+    TEST_ASSERT(!ble_parse_status(bad, n, &sp));
+    memcpy(bad, buf, n);
+    bad[16 + 31] = 24;
+    TEST_ASSERT(!ble_parse_status(bad, n, &sp));
+    TEST_ASSERT(ble_build_status(&s, buf, 10) == 0);
+    TEST_ASSERT(ble_build_status(NULL, buf, sizeof(buf)) == 0);
+}
+
+static void test_small_payloads(void)
+{
+    uint8_t buf[16];
+    uint32_t pin = 0;
+    uint8_t st = 0xFF;
+    size_t n = ble_build_auth_request(123456u, buf, sizeof(buf));
+    TEST_ASSERT(n == 4);
+    TEST_ASSERT(buf[0] == 0x40 && buf[1] == 0xE2 && buf[2] == 0x01 && buf[3] == 0x00);
+    TEST_ASSERT(ble_parse_auth_request(buf, 4, &pin));
+    TEST_ASSERT(pin == 123456u);
+    TEST_ASSERT(!ble_parse_auth_request(buf, 3, &pin));
+    TEST_ASSERT(!ble_parse_auth_request(buf, 5, &pin));
+    TEST_ASSERT(!ble_parse_auth_request(NULL, 4, &pin));
+    TEST_ASSERT(!ble_parse_auth_request(buf, 4, NULL));
+    TEST_ASSERT(ble_build_auth_request(1, buf, 3) == 0);
+
+    for (uint8_t s = 0; s <= 2; s++) {
+        TEST_ASSERT(ble_build_auth_response(s, buf, sizeof(buf)) == 1);
+        TEST_ASSERT(buf[0] == s);
+        TEST_ASSERT(ble_parse_auth_response(buf, 1, &st));
+        TEST_ASSERT(st == s);
+    }
+    TEST_ASSERT(ble_build_auth_response(0, buf, 0) == 0);
+    TEST_ASSERT(!ble_parse_auth_response(buf, 0, &st));
+    TEST_ASSERT(!ble_parse_auth_response(buf, 2, &st));
+
+    for (uint8_t s = 0; s <= 4; s++) {
+        TEST_ASSERT(ble_build_config_enter_response(s, buf, sizeof(buf)) == 1);
+        TEST_ASSERT(ble_parse_config_enter_response(buf, 1, &st) && st == s);
+    }
+    for (uint8_t s = 0; s <= 3; s++) {
+        TEST_ASSERT(ble_build_config_exit_response(s, buf, sizeof(buf)) == 1);
+        TEST_ASSERT(ble_parse_config_exit_response(buf, 1, &st) && st == s);
+    }
+    TEST_ASSERT(!ble_parse_config_enter_response(buf, 2, &st));
+    TEST_ASSERT(!ble_parse_config_exit_response(buf, 0, &st));
+    TEST_ASSERT(ble_build_config_enter_response(0, NULL, 1) == 0);
+    TEST_ASSERT(ble_build_config_exit_response(0, buf, 0) == 0);
+
+    uint8_t dev = 0, field = 0;
+    n = ble_build_get_param_request(0xEE, 0x07, buf, sizeof(buf));
+    TEST_ASSERT(n == 2 && buf[0] == 0xEE && buf[1] == 0x07);
+    TEST_ASSERT(ble_parse_get_param_request(buf, 2, &dev, &field));
+    TEST_ASSERT(dev == 0xEE && field == 0x07);
+    TEST_ASSERT(!ble_parse_get_param_request(buf, 1, &dev, &field));
+    TEST_ASSERT(!ble_parse_get_param_request(buf, 3, &dev, &field));
+    TEST_ASSERT(ble_build_get_param_request(1, 2, buf, 1) == 0);
+
+    /* WRITE_PARAM request */
+    uint8_t val[BLE_PARAM_VALUE_MAX];
+    fill_pattern(val, sizeof(val), 0x61);
+    n = ble_build_write_param_request(0xEE, 0x05, val, 1, buf, sizeof(buf));
+    TEST_ASSERT(n == 5 && buf[0] == 0xEE && buf[1] == 0x05 && buf[2] == 1 &&
+                buf[3] == 0 && buf[4] == val[0]);
+    ble_write_param_request_t wr;
+    TEST_ASSERT(ble_parse_write_param_request(buf, n, &wr));
+    TEST_ASSERT(wr.device_id == 0xEE && wr.field_id == 0x05 && wr.value_len == 1 &&
+                memcmp(wr.value, val, 1) == 0);
+
+    uint8_t wbuf[4 + BLE_PARAM_VALUE_MAX];
+    n = ble_build_write_param_request(0xEE, 0x20, val, sizeof(val), wbuf, sizeof(wbuf));
+    TEST_ASSERT(n == 4 + 57);
+    TEST_ASSERT(n == 61);
+    TEST_ASSERT(ble_parse_write_param_request(wbuf, n, &wr));
+    TEST_ASSERT(wr.value_len == 57 && memcmp(wr.value, val, 57) == 0);
+    TEST_ASSERT(ble_build_write_param_request(0xEE, 1, val, 0, wbuf, sizeof(wbuf)) == 0);
+    TEST_ASSERT(ble_build_write_param_request(0xEE, 1, val, 58, wbuf, sizeof(wbuf)) == 0);
+    TEST_ASSERT(ble_build_write_param_request(0xEE, 1, NULL, 1, wbuf, sizeof(wbuf)) == 0);
+    TEST_ASSERT(ble_build_write_param_request(0xEE, 1, val, 4, wbuf, 7) == 0);
+
+    TEST_ASSERT(!ble_parse_write_param_request(wbuf, 3, &wr));
+    TEST_ASSERT(!ble_parse_write_param_request(wbuf, n - 1, &wr));
+    TEST_ASSERT(!ble_parse_write_param_request(wbuf, n + 1, &wr));
+    TEST_ASSERT(!ble_parse_write_param_request(NULL, n, &wr));
+    TEST_ASSERT(!ble_parse_write_param_request(wbuf, n, NULL));
+    uint8_t bad_w[8] = { 0xEE, 1, 0x00, 0x00, 0x01 };
+    TEST_ASSERT(!ble_parse_write_param_request(bad_w, 6, &wr)); /* VL=0 */
+    bad_w[2] = 0x3A; /* 58 */
+    TEST_ASSERT(!ble_parse_write_param_request(bad_w, 8, &wr));
+    bad_w[2] = 0x02;
+    TEST_ASSERT(!ble_parse_write_param_request(bad_w, 7, &wr)); /* VL mismatch */
+
+    for (uint8_t s = 0; s <= 7; s++) {
+        TEST_ASSERT(ble_build_write_response(s, buf, sizeof(buf)) == 1);
+        TEST_ASSERT(ble_parse_write_response(buf, 1, &st) && st == s);
+    }
+    TEST_ASSERT(!ble_parse_write_response(buf, 0, &st));
+    TEST_ASSERT(!ble_parse_write_response(buf, 2, &st));
+    TEST_ASSERT(ble_build_write_response(0, buf, 0) == 0);
+
+    for (uint8_t s = 0; s <= 3; s++) {
+        TEST_ASSERT(ble_build_reload_response(s, buf, sizeof(buf)) == 1);
+        TEST_ASSERT(ble_parse_reload_response(buf, 1, &st) && st == s);
+    }
+    TEST_ASSERT(!ble_parse_reload_response(buf, 0, &st));
+    TEST_ASSERT(!ble_parse_reload_response(buf, 3, &st));
+    TEST_ASSERT(ble_build_reload_response(0, NULL, 1) == 0);
+}
+
+static void test_param_descriptor(void)
+{
+    uint8_t buf[600];
+    uint8_t frame[600];
+    ble_param_descriptor_t d;
+    memset(&d, 0, sizeof(d));
+    d.status = 0;
+    d.device_id = 0xEE;
+    d.field_id = 7;
+    d.parent = 2;
+    d.type = (uint8_t)(BLE_PARAM_HIDDEN_FLAG | BLE_PARAM_TYPE_SELECT);
+    d.decimals = 2;
+    d.string_max_len = 17;
+    d.step = -5;
+    d.value = 3;
+    d.min = -10;
+    d.max = 100;
+    d.default_value = 1;
+    d.float_value = 1.25f;
+    d.float_min = -2.5f;
+    d.float_max = 3.75f;
+    d.float_default = 0.5f;
+    strcpy(d.name, "Packet Rate");
+    strcpy(d.unit, "Hz");
+    strcpy(d.text, "50Hz;100Hz;250Hz;500Hz");
+
+    const size_t n = ble_build_param_descriptor(&d, buf, sizeof(buf));
+    TEST_ASSERT(n == 49 + strlen(d.name) + strlen(d.unit) + strlen(d.text));
+    TEST_ASSERT(buf[0] == 0);
+    TEST_ASSERT(buf[1] == 0xEE && buf[2] == 7 && buf[3] == 2);
+    TEST_ASSERT(buf[4] == 0x89 && buf[5] == 2 && buf[6] == 17);
+    TEST_ASSERT(buf[7] == 0 && buf[8] == 0);
+    TEST_ASSERT((int32_t)((uint32_t)buf[9] | ((uint32_t)buf[10] << 8) |
+                          ((uint32_t)buf[11] << 16) | ((uint32_t)buf[12] << 24)) == -5);
+    TEST_ASSERT(buf[13] == 3 && buf[14] == 0 && buf[15] == 0 && buf[16] == 0);
+    TEST_ASSERT(buf[45] == strlen(d.name));
+    TEST_ASSERT(memcmp(&buf[46], d.name, strlen(d.name)) == 0);
+    const size_t lu_off = 46 + strlen(d.name);
+    TEST_ASSERT(buf[lu_off] == 2);
+    TEST_ASSERT(memcmp(&buf[lu_off + 1], "Hz", 2) == 0);
+    const size_t lt_off = 47 + strlen(d.name) + 2;
+    TEST_ASSERT(buf[lt_off] == (strlen(d.text) & 0xFFu));
+    TEST_ASSERT(buf[lt_off + 1] == (strlen(d.text) >> 8));
+    TEST_ASSERT(memcmp(&buf[lt_off + 2], d.text, strlen(d.text)) == 0);
+
+    ble_param_descriptor_t p;
+    TEST_ASSERT(ble_parse_param_response(buf, n, &p));
+    TEST_ASSERT(p.status == 0 && p.device_id == 0xEE && p.field_id == 7 && p.parent == 2);
+    TEST_ASSERT(p.type == 0x89 && p.decimals == 2 && p.string_max_len == 17);
+    TEST_ASSERT(p.step == -5 && p.value == 3 && p.min == -10 && p.max == 100 &&
+                p.default_value == 1);
+    TEST_ASSERT(p.float_value == 1.25f && p.float_min == -2.5f &&
+                p.float_max == 3.75f && p.float_default == 0.5f);
+    TEST_ASSERT(p.name_len == strlen(d.name) && strcmp(p.name, d.name) == 0);
+    TEST_ASSERT(p.unit_len == 2 && strcmp(p.unit, "Hz") == 0);
+    TEST_ASSERT(p.text_len == strlen(d.text) && strcmp(p.text, d.text) == 0);
+
+    /* Maximum descriptor: 31-byte name, 7-byte unit, 320-byte text (407 bytes). */
+    ble_param_descriptor_t dmax;
+    memset(&dmax, 0, sizeof(dmax));
+    dmax.device_id = 0xEE;
+    dmax.field_id = 63;
+    memset(dmax.name, 'N', 31);
+    dmax.name[31] = '\0';
+    memset(dmax.unit, 'U', 7);
+    dmax.unit[7] = '\0';
+    memset(dmax.text, 'T', 320);
+    dmax.text[320] = '\0';
+    const size_t nmax = ble_build_param_descriptor(&dmax, buf, sizeof(buf));
+    TEST_ASSERT(nmax == 49 + 31 + 7 + 320);
+    TEST_ASSERT(nmax == 407);
+    TEST_ASSERT(nmax <= BLE_PROTO_MAX_PAYLOAD);
+    TEST_ASSERT(ble_parse_param_response(buf, nmax, &p));
+    TEST_ASSERT(p.name_len == 31 && p.unit_len == 7 && p.text_len == 320);
+    TEST_ASSERT(strlen(p.name) == 31 && strlen(p.unit) == 7 && strlen(p.text) == 320);
+
+    /* Full frame -> chunk transport -> frame -> descriptor pipeline. */
+    const size_t fn = ble_frame_encode(BLE_OP_PARAM_RESP, 9, buf, nmax, frame, sizeof(frame));
+    TEST_ASSERT(fn == 7 + 407);
+    const uint8_t count = (uint8_t)ble_chunk_count_for_frame(fn);
+    TEST_ASSERT(count == 26);
+    ble_reassembler_t r;
+    ble_reassembler_init(&r);
+    uint8_t out_frame[BLE_PROTO_MAX_FRAME];
+    size_t out_len = 0;
+    bool complete = false;
+    for (uint8_t i = 0; i < count; i++) {
+        const size_t off = (size_t)i * 16;
+        size_t dl = fn - off;
+        if (dl > 16) {
+            dl = 16;
+        }
+        uint8_t chunk[BLE_CHUNK_MAX_LEN];
+        const size_t clen = ble_chunk_encode(77, i, count, frame + off, dl, chunk, sizeof(chunk));
+        TEST_ASSERT(clen == 4 + dl);
+        const ble_reasm_result_t res = ble_reassembler_feed(&r, chunk, clen);
+        if (res == BLE_REASM_COMPLETE) {
+            complete = true;
+            out_len = r.len;
+            memcpy(out_frame, r.buf, r.len);
+        }
+    }
+    TEST_ASSERT(complete && out_len == fn);
+    ble_frame_t fv;
+    TEST_ASSERT(ble_frame_decode(out_frame, out_len, &fv));
+    TEST_ASSERT(fv.opcode == BLE_OP_PARAM_RESP && fv.seq == 9);
+    TEST_ASSERT(ble_parse_param_response(fv.payload, fv.payload_len, &p));
+    TEST_ASSERT(p.text_len == 320 && p.field_id == 63);
+
+    /* Error status payload is a single byte. */
+    for (uint8_t s = 1; s <= 5; s++) {
+        TEST_ASSERT(ble_build_param_response_status(s, buf, sizeof(buf)) == 1);
+        TEST_ASSERT(buf[0] == s);
+        TEST_ASSERT(ble_parse_param_response(buf, 1, &p));
+        TEST_ASSERT(p.status == s && p.name_len == 0 && p.text_len == 0);
+    }
+    TEST_ASSERT(ble_build_param_response_status(0, buf, 0) == 0);
+    TEST_ASSERT(!ble_parse_param_response(buf, 0, &p));
+    buf[1] = 0;
+    TEST_ASSERT(!ble_parse_param_response(buf, 2, &p));
+
+    /* Builder buffer too small / NULL. */
+    const size_t dn = ble_build_param_descriptor(&d, buf, sizeof(buf));
+    TEST_ASSERT(dn > 0);
+    TEST_ASSERT(ble_build_param_descriptor(&d, buf, dn - 1) == 0);
+    TEST_ASSERT(ble_build_param_descriptor(NULL, buf, sizeof(buf)) == 0);
+    TEST_ASSERT(ble_build_param_descriptor(&d, NULL, sizeof(buf)) == 0);
+
+    /* Malformed descriptors: truncated, trailing byte, oversized length fields. */
+    TEST_ASSERT(!ble_parse_param_response(buf, dn - 1, &p));
+    buf[dn] = 0;
+    TEST_ASSERT(!ble_parse_param_response(buf, dn + 1, &p));
+    TEST_ASSERT(!ble_parse_param_response(NULL, dn, &p));
+    TEST_ASSERT(!ble_parse_param_response(buf, dn, NULL));
+    uint8_t copy[600];
+    memcpy(copy, buf, dn);
+    copy[45] = 32;
+    TEST_ASSERT(!ble_parse_param_response(copy, dn, &p));
+    memcpy(copy, buf, dn);
+    copy[46 + strlen(d.name)] = 8;
+    TEST_ASSERT(!ble_parse_param_response(copy, dn, &p));
+    memcpy(copy, buf, dn);
+    copy[47 + strlen(d.name) + 2] = (uint8_t)((321u) & 0xFFu);
+    copy[48 + strlen(d.name) + 2] = (uint8_t)(321u >> 8);
+    TEST_ASSERT(!ble_parse_param_response(copy, dn, &p));
+    /* A descriptor without status byte cannot be parsed. */
+    TEST_ASSERT(!ble_parse_param_response(buf + 1, dn - 1, &p));
+    /* Minimum descriptor (empty strings). */
+    ble_param_descriptor_t de;
+    memset(&de, 0, sizeof(de));
+    de.device_id = 0xEE;
+    const size_t ne = ble_build_param_descriptor(&de, buf, sizeof(buf));
+    TEST_ASSERT(ne == 49);
+    TEST_ASSERT(ble_parse_param_response(buf, ne, &p));
+    TEST_ASSERT(p.name[0] == '\0' && p.unit[0] == '\0' && p.text[0] == '\0');
+    TEST_ASSERT(p.name_len == 0 && p.unit_len == 0 && p.text_len == 0);
+    TEST_ASSERT(!ble_parse_param_response(buf, 48, &p));
+}
+
+static void test_telemetry(void)
+{
+    uint8_t payload[BLE_TELEMETRY_PAYLOAD_LEN];
+    ble_telemetry_payload_t t;
+    memset(&t, 0, sizeof(t));
+    t.flags = BLE_TLM_FLAG_LINK_VALID | BLE_TLM_FLAG_ELRS_VALID |
+              BLE_TLM_FLAG_BATTERY_VALID | BLE_TLM_FLAG_GPS_VALID |
+              BLE_TLM_FLAG_ATTITUDE_VALID | BLE_TLM_FLAG_FLIGHT_MODE_VALID |
+              BLE_TLM_FLAG_CHANNELS_VALID | BLE_TLM_FLAG_MODULE_CONNECTED;
+    t.mode = 1;
+    t.elrs_flags = BLE_ELRS_FLAG_CONNECTED | BLE_ELRS_FLAG_ARMED |
+                   BLE_ELRS_FLAG_MODEL_MISMATCH;
+    t.uptime_ms = 0x12345678u;
+    t.uplink_rssi1 = 61;
+    t.uplink_rssi2 = 59;
+    t.uplink_lq = 97;
+    t.uplink_snr = -7;
+    t.active_antenna = 1;
+    t.rf_mode = 7;
+    t.tx_power = 4;
+    t.downlink_rssi = 55;
+    t.downlink_lq = 99;
+    t.downlink_snr = -3;
+    t.pkts_good = 0x1234u;
+    t.pkts_bad = 9;
+    strcpy(t.elrs_message, "ARMED");
+    t.battery_voltage_dv = 168;
+    t.battery_current_da = -25;
+    t.battery_capacity_mah = 1234;
+    t.battery_remaining_pct = 87;
+    t.battery_cell_count = 4;
+    t.gps_latitude = 312304000;
+    t.gps_longitude = -1214735000;
+    t.gps_groundspeed = 456;
+    t.gps_heading = 27450;
+    t.gps_altitude = 1123;
+    t.gps_satellites = 12;
+    t.attitude_pitch = -520;
+    t.attitude_roll = 340;
+    t.attitude_yaw = 12345;
+    strcpy(t.flight_mode, "ANGLE");
+    for (uint16_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
+        t.channels[i] = (uint16_t)(172u + i * 100u);
+    }
+
+    TEST_ASSERT(ble_build_telemetry(&t, payload, sizeof(payload)) == 128);
+    TEST_ASSERT(payload[0] == 0xFF && payload[1] == 1 && payload[2] == 0x07 && payload[3] == 0);
+    TEST_ASSERT(payload[4] == 0x78 && payload[5] == 0x56 && payload[6] == 0x34 && payload[7] == 0x12);
+    TEST_ASSERT(payload[8] == 61 && payload[9] == 59 && payload[10] == 97 && payload[11] == (uint8_t)-7);
+    TEST_ASSERT(payload[12] == 1 && payload[13] == 7 && payload[14] == 4);
+    TEST_ASSERT(payload[15] == 55 && payload[16] == 99 && payload[17] == (uint8_t)-3);
+    TEST_ASSERT(payload[18] == 0x34 && payload[19] == 0x12 && payload[20] == 9 && payload[21] == 0);
+    TEST_ASSERT(memcmp(&payload[22], "ARMED", 5) == 0);
+    for (size_t i = 27; i < 46; i++) {
+        TEST_ASSERT(payload[i] == 0);
+    }
+    TEST_ASSERT(payload[46] == 0xA8 && payload[47] == 0x00);
+    TEST_ASSERT(payload[48] == (uint8_t)-25 && payload[49] == 0xFF);
+    TEST_ASSERT(payload[50] == (1234u & 0xFFu) && payload[51] == (1234u >> 8));
+    TEST_ASSERT(payload[54] == 87 && payload[55] == 4);
+    TEST_ASSERT(payload[56] == (uint8_t)(312304000u & 0xFFu));
+    TEST_ASSERT(payload[60] == (uint8_t)((uint32_t)-1214735000 & 0xFFu));
+    TEST_ASSERT(payload[64] == (uint8_t)(456 & 0xFFu) && payload[65] == (uint8_t)(456 >> 8));
+    TEST_ASSERT(payload[66] == (uint8_t)(27450 & 0xFFu) && payload[67] == (uint8_t)(27450 >> 8));
+    TEST_ASSERT(payload[68] == (uint8_t)(1123 & 0xFFu) && payload[69] == (uint8_t)(1123 >> 8));
+    TEST_ASSERT(payload[70] == 12 && payload[71] == 0);
+    TEST_ASSERT(payload[72] == (uint8_t)-520 && payload[73] == (uint8_t)(-520 >> 8));
+    TEST_ASSERT(payload[74] == (uint8_t)(340 & 0xFF) && payload[75] == (uint8_t)(340 >> 8));
+    TEST_ASSERT(payload[76] == (uint8_t)(12345 & 0xFF) && payload[77] == (uint8_t)(12345 >> 8));
+    TEST_ASSERT(memcmp(&payload[78], "ANGLE", 5) == 0);
+    for (size_t i = 83; i < 94; i++) {
+        TEST_ASSERT(payload[i] == 0);
+    }
+    for (size_t i = 0; i < 16; i++) {
+        const uint16_t ch = (uint16_t)(172u + i * 100u);
+        TEST_ASSERT(payload[94 + i * 2] == (uint8_t)(ch & 0xFFu));
+        TEST_ASSERT(payload[94 + i * 2 + 1] == (uint8_t)(ch >> 8));
+    }
+    TEST_ASSERT(payload[126] == 0 && payload[127] == 0);
+
+    ble_telemetry_payload_t p;
+    TEST_ASSERT(ble_parse_telemetry(payload, 128, &p));
+    TEST_ASSERT(p.flags == 0xFF && p.mode == 1 && p.elrs_flags == 0x07);
+    TEST_ASSERT(p.uptime_ms == 0x12345678u);
+    TEST_ASSERT(p.uplink_rssi1 == 61 && p.uplink_rssi2 == 59 && p.uplink_lq == 97 &&
+                p.uplink_snr == -7 && p.active_antenna == 1 && p.rf_mode == 7 &&
+                p.tx_power == 4 && p.downlink_rssi == 55 && p.downlink_lq == 99 &&
+                p.downlink_snr == -3 && p.pkts_good == 0x1234u && p.pkts_bad == 9);
+    TEST_ASSERT(strcmp(p.elrs_message, "ARMED") == 0);
+    TEST_ASSERT(p.battery_voltage_dv == 168 && p.battery_current_da == -25 &&
+                p.battery_capacity_mah == 1234 && p.battery_remaining_pct == 87 &&
+                p.battery_cell_count == 4);
+    TEST_ASSERT(p.gps_latitude == 312304000 && p.gps_longitude == -1214735000 &&
+                p.gps_groundspeed == 456 && p.gps_heading == 27450 &&
+                p.gps_altitude == 1123 && p.gps_satellites == 12);
+    TEST_ASSERT(p.attitude_pitch == -520 && p.attitude_roll == 340 && p.attitude_yaw == 12345);
+    TEST_ASSERT(strcmp(p.flight_mode, "ANGLE") == 0);
+    for (size_t i = 0; i < 16; i++) {
+        TEST_ASSERT(p.channels[i] == (uint16_t)(172u + i * 100u));
+    }
+
+    /* Maximum string field lengths (23 and 15 chars, plus NUL). */
+    ble_telemetry_payload_t ts;
+    memset(&ts, 0, sizeof(ts));
+    memset(ts.elrs_message, 'M', 23);
+    ts.elrs_message[23] = '\0';
+    memset(ts.flight_mode, 'F', 15);
+    ts.flight_mode[15] = '\0';
+    TEST_ASSERT(ble_build_telemetry(&ts, payload, sizeof(payload)) == 128);
+    TEST_ASSERT(memcmp(&payload[22], ts.elrs_message, 23) == 0 && payload[45] == 0);
+    TEST_ASSERT(memcmp(&payload[78], ts.flight_mode, 15) == 0 && payload[93] == 0);
+    TEST_ASSERT(ble_parse_telemetry(payload, 128, &p));
+    TEST_ASSERT(strlen(p.elrs_message) == 23 && strcmp(p.elrs_message, ts.elrs_message) == 0);
+    TEST_ASSERT(strlen(p.flight_mode) == 15 && strcmp(p.flight_mode, ts.flight_mode) == 0);
+
+    /* A full field without NUL is truncated to the NUL-terminated struct limit. */
+    uint8_t raw[128];
+    memset(raw, 0, sizeof(raw));
+    memset(&raw[22], 'X', 24);
+    memset(&raw[78], 'Y', 16);
+    TEST_ASSERT(ble_parse_telemetry(raw, 128, &p));
+    TEST_ASSERT(strlen(p.elrs_message) == 23 && p.elrs_message[23] == '\0');
+    TEST_ASSERT(strlen(p.flight_mode) == 15 && p.flight_mode[15] == '\0');
+
+    /* Input validation. */
+    TEST_ASSERT(ble_build_telemetry(&t, payload, 127) == 0);
+    TEST_ASSERT(ble_build_telemetry(NULL, payload, 128) == 0);
+    TEST_ASSERT(ble_build_telemetry(&t, NULL, 128) == 0);
+    TEST_ASSERT(!ble_parse_telemetry(raw, 127, &p));
+    TEST_ASSERT(!ble_parse_telemetry(raw, 129, &p));
+    TEST_ASSERT(!ble_parse_telemetry(NULL, 128, &p));
+    TEST_ASSERT(!ble_parse_telemetry(raw, 128, NULL));
+
+    /* Telemetry event frame through chunk transport (135-byte frame, 9 chunks). */
+    TEST_ASSERT(ble_build_telemetry(&t, payload, sizeof(payload)) == 128);
+    uint8_t frame[BLE_PROTO_MAX_FRAME];
+    const size_t fn = ble_frame_encode(BLE_OP_TELEMETRY_EVENT, 0, payload, 128,
+                                       frame, sizeof(frame));
+    TEST_ASSERT(fn == 135);
+    const uint8_t count = (uint8_t)ble_chunk_count_for_frame(fn);
+    TEST_ASSERT(count == 9);
+    ble_reassembler_t r;
+    ble_reassembler_init(&r);
+    uint8_t out[BLE_PROTO_MAX_FRAME];
+    size_t out_len = 0;
+    bool complete = false;
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t chunk[BLE_CHUNK_MAX_LEN];
+        const size_t clen = ble_chunk_encode(7, i, count, frame + i * 16,
+                                             (fn - i * 16 > 16) ? 16 : fn - i * 16,
+                                             chunk, sizeof(chunk));
+        TEST_ASSERT(ble_reassembler_feed(&r, chunk, clen) ==
+                    (i == count - 1 ? BLE_REASM_COMPLETE : BLE_REASM_PROGRESS));
+        if (i == count - 1) {
+            complete = true;
+            out_len = r.len;
+            memcpy(out, r.buf, r.len);
+        }
+    }
+    TEST_ASSERT(complete && out_len == 135);
+    ble_frame_t fv;
+    TEST_ASSERT(ble_frame_decode(out, out_len, &fv));
+    TEST_ASSERT(fv.opcode == BLE_OP_TELEMETRY_EVENT && fv.seq == 0 && fv.payload_len == 128);
+    TEST_ASSERT(ble_parse_telemetry(fv.payload, fv.payload_len, &p));
+    TEST_ASSERT(strcmp(p.flight_mode, "ANGLE") == 0 && p.battery_cell_count == 4);
+}
+
+void test_ble_protocol(void)
+{
+    test_crc();
+    test_frame();
+    test_chunk_headers();
+    test_reassembly();
+    test_pong_status();
+    test_small_payloads();
+    test_param_descriptor();
+    test_telemetry();
+}

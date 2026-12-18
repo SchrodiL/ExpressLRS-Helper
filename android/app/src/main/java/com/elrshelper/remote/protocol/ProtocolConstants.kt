@@ -1,0 +1,79 @@
+package com.elrshelper.remote.protocol
+
+/**
+ * Constants for the ELRS Helper BLE GATT protocol v1 (docs/ble-protocol.md).
+ * Pure Kotlin: safe to use from JVM unit tests and from the Android layer.
+ */
+object ProtocolConstants {
+    const val DEVICE_NAME = "ELRS-Helper"
+
+    // Full 128-bit UUIDs; do not rely on Android's 16-bit base-UUID shortcut.
+    const val SERVICE_UUID = "e1a50001-6c2f-4b7a-9d3e-1a2b3c4d5e6f"
+    const val CHAR_TELEMETRY_UUID = "e1a50002-6c2f-4b7a-9d3e-1a2b3c4d5e6f"
+    const val CHAR_COMMAND_UUID = "e1a50003-6c2f-4b7a-9d3e-1a2b3c4d5e6f"
+    const val CHAR_RESPONSE_UUID = "e1a50004-6c2f-4b7a-9d3e-1a2b3c4d5e6f"
+    const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+
+    const val DEFAULT_PIN = 123456L
+    const val DEFAULT_DEVICE_ID = 0xEE
+
+    const val FRAME_VERSION = 1
+    const val FRAME_HEADER_SIZE = 5
+    const val FRAME_CRC_SIZE = 2
+    const val MAX_PAYLOAD_SIZE = 502
+    const val MAX_FRAME_SIZE = 512
+
+    const val CHUNK_MARKER = 0xA5
+    const val CHUNK_HEADER_SIZE = 4
+    const val CHUNK_MAX_DATA = 16
+    const val CHUNK_MIN_TOTAL = 4
+    const val CHUNK_MAX_TOTAL = 20
+    const val MAX_CHUNKS = MAX_FRAME_SIZE / CHUNK_MAX_DATA // 32
+    const val MAX_MSG_ID = 255
+
+    const val DEFAULT_REQUEST_TIMEOUT_MS = 3000L
+
+    const val TELEMETRY_PAYLOAD_SIZE = 128
+    const val MAX_STRING_WIRE_BYTES = 57
+    const val COMMAND_CONFIRM_BYTE = 0x04
+
+    const val DEFAULT_MTU = 23
+    const val REQUESTED_MTU = 247
+}
+
+/** Logical frame opcodes. Responses are request opcode | 0x80. */
+object Opcodes {
+    const val PING = 0x01
+    const val GET_STATUS = 0x02
+    const val AUTH = 0x03
+
+    const val ENTER_CONFIG = 0x10
+    const val EXIT_CONFIG = 0x11
+
+    const val GET_PARAM = 0x20
+    const val WRITE_PARAM = 0x21
+    const val RELOAD_PARAMS = 0x22
+
+    const val TELEMETRY = 0xE0
+
+    const val PONG = PING or 0x80
+    const val STATUS = GET_STATUS or 0x80
+    const val AUTH_RESP = AUTH or 0x80
+    const val CONFIG_ENTER_RESP = ENTER_CONFIG or 0x80
+    const val CONFIG_EXIT_RESP = EXIT_CONFIG or 0x80
+    const val PARAM_RESP = GET_PARAM or 0x80
+    const val WRITE_RESP = WRITE_PARAM or 0x80
+    const val RELOAD_RESP = RELOAD_PARAMS or 0x80
+
+    fun isResponse(opcode: Int): Boolean = (opcode and 0x80) != 0
+    fun responseFor(requestOpcode: Int): Int = requestOpcode or 0x80
+}
+
+/** Capability bitmap bits in PONG. */
+object Capabilities {
+    const val TELEMETRY = 0x01
+    const val PARAM_READ = 0x02
+    const val PARAM_WRITE = 0x04
+    const val CONFIG_MODE = 0x08
+    const val RELOAD_PARAMS = 0x10
+}

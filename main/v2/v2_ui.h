@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // Start the UI task (ST7789 240x135, five-way key).
@@ -31,6 +32,13 @@ uint8_t v2_ui_slide_active(void);
 
 /* 1 while the UI is in forwarding/monitor mode, 0 in settings mode. */
 uint8_t v2_ui_monitor_mode(void);
+
+/*
+ * Called from the BLE task when BLE enters/exits its own config mode. Safe to
+ * call from another task: it only records a pending toast that the UI task
+ * shows on its next loop ("BLE CONFIG ON" / "BLE CONFIG OFF").
+ */
+void v2_ui_ble_config_notify(bool active);
 
 /*
  * Re-resolve the dashboard's name-matched parameters (Rate, Power, Telem, Temp,

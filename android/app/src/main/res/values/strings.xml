@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ELRS Helper</string>
+    <string name="footer_note">仅前台运行 · 无网络 · 无 TTS · 语音告警为本地固定音频</string>
+</resources>

@@ -356,8 +356,13 @@ void crsf_driver_get_telemetry_snapshot(crsf_telemetry_t *out)
     }
 }
 /* Forwarding-mode bridge link: the simulator has no RMT/UART bridge to put in
- * settings mode, so the switch is a no-op here. */
+ * settings mode, so the switch is a no-op here. BLE config is never active in
+ * the simulator, so the UI's BLE ownership guard stays off. */
 void v2_bridge_set_settings_mode(bool enable) { (void)enable; }
+bool v2_bridge_ble_config_enter(void) { return false; }
+void v2_bridge_ble_config_exit(void) {}
+bool v2_bridge_ble_config_active(void) { return false; }
+bool v2_bridge_settings_active(void) { return false; }
 uint8_t crsf_driver_get_model_id(void) { return s_model_id; }
 void crsf_driver_send_model_id(uint8_t m) { s_model_id = m; }
 void crsf_driver_set_listen_only(bool e) { (void)e; }

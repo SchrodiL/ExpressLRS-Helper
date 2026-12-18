@@ -1,0 +1,786 @@
+#include "ble_protocol.h"
+
+#include <string.h>
+
+/* ------------------------------------------------------------------------- */
+/* Little-endian and string helpers                                          */
+/* ------------------------------------------------------------------------- */
+
+static uint16_t rd_u16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void wr_u16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void wr_u32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t float_to_u32(float f)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+static float u32_to_float(uint32_t bits)
+{
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static size_t bounded_strlen(const char *s, size_t max_len)
+{
+    if (!s) {
+        return 0;
+    }
+    size_t n = 0;
+    while (n < max_len && s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static void copy_fixed_string(char *dst, size_t dst_size,
+                              const uint8_t *src, size_t field_len)
+{
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    size_t max_chars = dst_size - 1;
+    if (max_chars > field_len) {
+        max_chars = field_len;
+    }
+    size_t n = 0;
+    if (src) {
+        while (n < max_chars && src[n] != 0) {
+            n++;
+        }
+        if (n > 0) {
+            memcpy(dst, src, n);
+        }
+    }
+    dst[n] = '\0';
+}
+
+static void copy_padded_bytes(uint8_t *dst, size_t field_len,
+                              const char *src, size_t max_chars)
+{
+    memset(dst, 0, field_len);
+    if (!src) {
+        return;
+    }
+    size_t n = bounded_strlen(src, max_chars);
+    if (n > field_len) {
+        n = field_len;
+    }
+    if (n > 0) {
+        memcpy(dst, src, n);
+    }
+}
+
+static size_t build_u8(uint8_t value, uint8_t *out, size_t cap)
+{
+    if (!out || cap < 1) {
+        return 0;
+    }
+    out[0] = value;
+    return 1;
+}
+
+static bool parse_u8(const uint8_t *payload, size_t len, uint8_t *out)
+{
+    if (!payload || !out || len != 1) {
+        return false;
+    }
+    *out = payload[0];
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* CRC-16/CCITT-FALSE                                                        */
+/* ------------------------------------------------------------------------- */
+
+uint16_t ble_crc16_ccitt_false(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFFu;
+    if (!data) {
+        return crc;
+    }
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int bit = 0; bit < 8; bit++) {
+            if (crc & 0x8000u) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021u);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Frame encoding / decoding                                                 */
+/* ------------------------------------------------------------------------- */
+
+size_t ble_frame_encode(uint8_t opcode, uint8_t seq, const uint8_t *payload,
+                        size_t payload_len, uint8_t *out, size_t out_cap)
+{
+    if (!out || (payload_len > 0 && !payload)) {
+        return 0;
+    }
+    if (payload_len > BLE_PROTO_MAX_PAYLOAD) {
+        return 0;
+    }
+    const size_t total = BLE_PROTO_FRAME_OVERHEAD + payload_len;
+    if (total > BLE_PROTO_MAX_FRAME || out_cap < total) {
+        return 0;
+    }
+    out[0] = BLE_PROTO_VERSION;
+    out[1] = opcode;
+    out[2] = seq;
+    wr_u16(&out[3], (uint16_t)payload_len);
+    if (payload_len > 0) {
+        memcpy(&out[5], payload, payload_len);
+    }
+    const uint16_t crc = ble_crc16_ccitt_false(out, BLE_PROTO_HEADER_LEN + payload_len);
+    wr_u16(&out[BLE_PROTO_HEADER_LEN + payload_len], crc);
+    return total;
+}
+
+bool ble_frame_decode(const uint8_t *buf, size_t len, ble_frame_t *out)
+{
+    if (!buf || !out || len < BLE_PROTO_FRAME_OVERHEAD || len > BLE_PROTO_MAX_FRAME) {
+        return false;
+    }
+    if (buf[0] != BLE_PROTO_VERSION) {
+        return false;
+    }
+    const uint16_t payload_len = rd_u16(&buf[3]);
+    if (payload_len > BLE_PROTO_MAX_PAYLOAD) {
+        return false;
+    }
+    if ((size_t)payload_len + BLE_PROTO_FRAME_OVERHEAD != len) {
+        return false;
+    }
+    const uint16_t crc_calc =
+        ble_crc16_ccitt_false(buf, BLE_PROTO_HEADER_LEN + (size_t)payload_len);
+    const uint16_t crc_wire = rd_u16(&buf[BLE_PROTO_HEADER_LEN + payload_len]);
+    if (crc_calc != crc_wire) {
+        return false;
+    }
+    out->version = buf[0];
+    out->opcode = buf[1];
+    out->seq = buf[2];
+    out->payload_len = payload_len;
+    out->payload = &buf[BLE_PROTO_HEADER_LEN];
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Chunk transport                                                           */
+/* ------------------------------------------------------------------------- */
+
+size_t ble_chunk_count_for_frame(size_t frame_len)
+{
+    if (frame_len == 0 || frame_len > BLE_PROTO_MAX_FRAME) {
+        return 0;
+    }
+    return (frame_len + BLE_CHUNK_DATA_MAX - 1) / BLE_CHUNK_DATA_MAX;
+}
+
+size_t ble_chunk_encode(uint8_t msg_id, uint8_t index, uint8_t count,
+                        const uint8_t *data, size_t data_len,
+                        uint8_t *out, size_t out_cap)
+{
+    if (!out || msg_id == 0 || count == 0 || count > BLE_CHUNK_MAX_COUNT ||
+        index >= count || data_len > BLE_CHUNK_DATA_MAX ||
+        (data_len > 0 && !data)) {
+        return 0;
+    }
+    const size_t total = BLE_CHUNK_HEADER_LEN + data_len;
+    if (out_cap < total) {
+        return 0;
+    }
+    out[0] = BLE_CHUNK_MARKER;
+    out[1] = msg_id;
+    out[2] = index;
+    out[3] = count;
+    if (data_len > 0) {
+        memcpy(&out[BLE_CHUNK_HEADER_LEN], data, data_len);
+    }
+    return total;
+}
+
+bool ble_chunk_decode(const uint8_t *chunk, size_t len, ble_chunk_t *out)
+{
+    if (!chunk || !out || len < BLE_CHUNK_HEADER_LEN || len > BLE_CHUNK_MAX_LEN) {
+        return false;
+    }
+    if (chunk[0] != BLE_CHUNK_MARKER) {
+        return false;
+    }
+    const uint8_t msg_id = chunk[1];
+    const uint8_t index = chunk[2];
+    const uint8_t count = chunk[3];
+    if (msg_id == 0 || count == 0 || index >= count) {
+        return false;
+    }
+    out->msg_id = msg_id;
+    out->index = index;
+    out->count = count;
+    out->data_len = (uint8_t)(len - BLE_CHUNK_HEADER_LEN);
+    out->data = &chunk[BLE_CHUNK_HEADER_LEN];
+    return true;
+}
+
+void ble_reassembler_init(ble_reassembler_t *r)
+{
+    if (!r) {
+        return;
+    }
+    memset(r, 0, sizeof(*r));
+}
+
+void ble_reassembler_reset(ble_reassembler_t *r)
+{
+    if (!r) {
+        return;
+    }
+    r->active = false;
+    r->msg_id = 0;
+    r->count = 0;
+    r->received_mask = 0;
+    r->len = 0;
+}
+
+ble_reasm_result_t ble_reassembler_feed(ble_reassembler_t *r,
+                                        const uint8_t *chunk, size_t chunk_len)
+{
+    ble_chunk_t c;
+    if (!r || !chunk || !ble_chunk_decode(chunk, chunk_len, &c)) {
+        return BLE_REASM_IGNORED;
+    }
+    if (c.count > BLE_CHUNK_MAX_COUNT) {
+        return BLE_REASM_IGNORED;
+    }
+    const size_t offset = (size_t)c.index * BLE_CHUNK_DATA_MAX;
+    if (offset + c.data_len > BLE_PROTO_MAX_FRAME) {
+        return BLE_REASM_IGNORED;
+    }
+
+    if (!r->active || r->msg_id != c.msg_id || r->count != c.count) {
+        /* New frame (or a mismatched header): drop any old partial frame and
+         * restart reassembly at this chunk, as required by the protocol. */
+        r->active = true;
+        r->msg_id = c.msg_id;
+        r->count = c.count;
+        r->received_mask = 0;
+        r->len = 0;
+    }
+
+    const uint32_t bit = (uint32_t)1u << c.index;
+    if (r->received_mask & bit) {
+        return BLE_REASM_IGNORED; /* duplicate chunk index */
+    }
+
+    if (c.data_len > 0) {
+        memcpy(&r->buf[offset], c.data, c.data_len);
+    }
+    r->chunk_len[c.index] = c.data_len;
+    r->received_mask |= bit;
+
+    const uint32_t needed =
+        (c.count == 32) ? 0xFFFFFFFFu : ((uint32_t)1u << c.count) - 1u;
+    if ((r->received_mask & needed) == needed) {
+        size_t total = 0;
+        for (uint8_t i = 0; i < c.count; i++) {
+            total += r->chunk_len[i];
+        }
+        if (total > BLE_PROTO_MAX_FRAME) {
+            r->active = false;
+            r->len = 0;
+            return BLE_REASM_IGNORED;
+        }
+        r->len = (uint16_t)total;
+        r->active = false;
+        return BLE_REASM_COMPLETE;
+    }
+    return BLE_REASM_PROGRESS;
+}
+
+void ble_msg_id_init(ble_msg_id_t *id)
+{
+    if (id) {
+        id->next_msg_id = 1;
+    }
+}
+
+uint8_t ble_msg_id_next(ble_msg_id_t *id)
+{
+    if (!id) {
+        return 1;
+    }
+    uint8_t value = id->next_msg_id;
+    if (value == 0) {
+        value = 1;
+    }
+    id->next_msg_id = (value == 255) ? 1 : (uint8_t)(value + 1);
+    return value;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Payload builders / parsers                                                */
+/* ------------------------------------------------------------------------- */
+
+size_t ble_build_pong(const ble_pong_payload_t *p, uint8_t *out, size_t cap)
+{
+    if (!p || !out || cap < 7) {
+        return 0;
+    }
+    out[0] = p->protocol_version;
+    out[1] = p->fw_major;
+    out[2] = p->fw_minor;
+    out[3] = p->fw_patch;
+    wr_u16(&out[4], p->capabilities);
+    out[6] = p->mode;
+    return 7;
+}
+
+bool ble_parse_pong(const uint8_t *payload, size_t len, ble_pong_payload_t *out)
+{
+    if (!payload || !out || len != 7) {
+        return false;
+    }
+    out->protocol_version = payload[0];
+    out->fw_major = payload[1];
+    out->fw_minor = payload[2];
+    out->fw_patch = payload[3];
+    out->capabilities = rd_u16(&payload[4]);
+    out->mode = payload[6];
+    return true;
+}
+
+size_t ble_build_status(const ble_status_payload_t *s, uint8_t *out, size_t cap)
+{
+    if (!s || !out) {
+        return 0;
+    }
+    const size_t ln = bounded_strlen(s->module_name, BLE_STATUS_NAME_MAX);
+    const size_t lm = bounded_strlen(s->elrs_message, BLE_STATUS_MESSAGE_MAX);
+    const size_t total = 17 + ln + lm;
+    if (cap < total) {
+        return 0;
+    }
+    out[0] = s->mode;
+    out[1] = s->flags;
+    out[2] = s->param_count;
+    out[3] = s->device_id;
+    wr_u32(&out[4], s->param_revision);
+    wr_u32(&out[8], s->uptime_ms);
+    out[12] = s->fw_major;
+    out[13] = s->fw_minor;
+    out[14] = s->fw_patch;
+    out[15] = (uint8_t)ln;
+    if (ln > 0) {
+        memcpy(&out[16], s->module_name, ln);
+    }
+    out[16 + ln] = (uint8_t)lm;
+    if (lm > 0) {
+        memcpy(&out[17 + ln], s->elrs_message, lm);
+    }
+    return total;
+}
+
+bool ble_parse_status(const uint8_t *payload, size_t len, ble_status_payload_t *out)
+{
+    if (!payload || !out || len < 17) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const uint8_t l1 = payload[15];
+    if (l1 > BLE_STATUS_NAME_MAX) {
+        return false;
+    }
+    const size_t l2_off = 16u + l1;
+    if (l2_off >= len) {
+        return false;
+    }
+    const uint8_t l2 = payload[l2_off];
+    if (l2 > BLE_STATUS_MESSAGE_MAX) {
+        return false;
+    }
+    if (l2_off + 1u + l2 != len) {
+        return false;
+    }
+    out->mode = payload[0];
+    out->flags = payload[1];
+    out->param_count = payload[2];
+    out->device_id = payload[3];
+    out->param_revision = rd_u32(&payload[4]);
+    out->uptime_ms = rd_u32(&payload[8]);
+    out->fw_major = payload[12];
+    out->fw_minor = payload[13];
+    out->fw_patch = payload[14];
+    out->module_name_len = l1;
+    copy_fixed_string(out->module_name, sizeof(out->module_name), &payload[16], l1);
+    out->elrs_message_len = l2;
+    copy_fixed_string(out->elrs_message, sizeof(out->elrs_message), &payload[l2_off + 1], l2);
+    return true;
+}
+
+size_t ble_build_auth_request(uint32_t pin, uint8_t *out, size_t cap)
+{
+    if (!out || cap < 4) {
+        return 0;
+    }
+    wr_u32(out, pin);
+    return 4;
+}
+
+bool ble_parse_auth_request(const uint8_t *payload, size_t len, uint32_t *pin_out)
+{
+    if (!payload || !pin_out || len != 4) {
+        return false;
+    }
+    *pin_out = rd_u32(payload);
+    return true;
+}
+
+size_t ble_build_auth_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_auth_response(const uint8_t *payload, size_t len, uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_config_enter_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_config_enter_response(const uint8_t *payload, size_t len, uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_config_exit_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_config_exit_response(const uint8_t *payload, size_t len, uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_get_param_request(uint8_t device_id, uint8_t field_id,
+                                   uint8_t *out, size_t cap)
+{
+    if (!out || cap < 2) {
+        return 0;
+    }
+    out[0] = device_id;
+    out[1] = field_id;
+    return 2;
+}
+
+bool ble_parse_get_param_request(const uint8_t *payload, size_t len,
+                                 uint8_t *device_id_out, uint8_t *field_id_out)
+{
+    if (!payload || !device_id_out || !field_id_out || len != 2) {
+        return false;
+    }
+    *device_id_out = payload[0];
+    *field_id_out = payload[1];
+    return true;
+}
+
+size_t ble_build_param_descriptor(const ble_param_descriptor_t *d,
+                                  uint8_t *out, size_t cap)
+{
+    if (!d || !out) {
+        return 0;
+    }
+    const size_t ln = bounded_strlen(d->name, BLE_PARAM_NAME_MAX);
+    const size_t lu = bounded_strlen(d->unit, BLE_PARAM_UNIT_MAX);
+    const size_t lt = bounded_strlen(d->text, BLE_PARAM_TEXT_MAX);
+    const size_t total = 49 + ln + lu + lt;
+    if (cap < total) {
+        return 0;
+    }
+
+    out[0] = BLE_PARAM_OK;
+    out[1] = d->device_id;
+    out[2] = d->field_id;
+    out[3] = d->parent;
+    out[4] = d->type;
+    out[5] = d->decimals;
+    out[6] = d->string_max_len;
+    out[7] = 0;
+    out[8] = 0;
+    wr_u32(&out[9], (uint32_t)d->step);
+    wr_u32(&out[13], d->value);
+    wr_u32(&out[17], (uint32_t)d->min);
+    wr_u32(&out[21], (uint32_t)d->max);
+    wr_u32(&out[25], (uint32_t)d->default_value);
+    wr_u32(&out[29], float_to_u32(d->float_value));
+    wr_u32(&out[33], float_to_u32(d->float_min));
+    wr_u32(&out[37], float_to_u32(d->float_max));
+    wr_u32(&out[41], float_to_u32(d->float_default));
+    out[45] = (uint8_t)ln;
+    if (ln > 0) {
+        memcpy(&out[46], d->name, ln);
+    }
+    out[46 + ln] = (uint8_t)lu;
+    if (lu > 0) {
+        memcpy(&out[47 + ln], d->unit, lu);
+    }
+    wr_u16(&out[47 + ln + lu], (uint16_t)lt);
+    if (lt > 0) {
+        memcpy(&out[49 + ln + lu], d->text, lt);
+    }
+    return total;
+}
+
+size_t ble_build_param_response_status(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_param_response(const uint8_t *payload, size_t len,
+                              ble_param_descriptor_t *out)
+{
+    if (!payload || !out || len < 1) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->status = payload[0];
+    if (out->status != BLE_PARAM_OK) {
+        return len == 1;
+    }
+    if (len < 49) {
+        return false;
+    }
+    const uint8_t ln = payload[45];
+    if (ln > BLE_PARAM_NAME_MAX) {
+        return false;
+    }
+    if (46u + ln >= len) {
+        return false;
+    }
+    const uint8_t lu = payload[46 + ln];
+    if (lu > BLE_PARAM_UNIT_MAX) {
+        return false;
+    }
+    const size_t lt_off = 47u + ln + lu;
+    if (lt_off + 2u > len) {
+        return false;
+    }
+    const uint16_t lt = rd_u16(&payload[lt_off]);
+    if (lt > BLE_PARAM_TEXT_MAX) {
+        return false;
+    }
+    if (lt_off + 2u + lt != len) {
+        return false;
+    }
+
+    out->device_id = payload[1];
+    out->field_id = payload[2];
+    out->parent = payload[3];
+    out->type = payload[4];
+    out->decimals = payload[5];
+    out->string_max_len = payload[6];
+    out->step = (int32_t)rd_u32(&payload[9]);
+    out->value = rd_u32(&payload[13]);
+    out->min = (int32_t)rd_u32(&payload[17]);
+    out->max = (int32_t)rd_u32(&payload[21]);
+    out->default_value = (int32_t)rd_u32(&payload[25]);
+    out->float_value = u32_to_float(rd_u32(&payload[29]));
+    out->float_min = u32_to_float(rd_u32(&payload[33]));
+    out->float_max = u32_to_float(rd_u32(&payload[37]));
+    out->float_default = u32_to_float(rd_u32(&payload[41]));
+    out->name_len = ln;
+    copy_fixed_string(out->name, sizeof(out->name), &payload[46], ln);
+    out->unit_len = lu;
+    copy_fixed_string(out->unit, sizeof(out->unit), &payload[47 + ln], lu);
+    out->text_len = lt;
+    copy_fixed_string(out->text, sizeof(out->text), &payload[lt_off + 2], lt);
+    return true;
+}
+
+size_t ble_build_write_param_request(uint8_t device_id, uint8_t field_id,
+                                     const uint8_t *value, size_t value_len,
+                                     uint8_t *out, size_t cap)
+{
+    if (!value || !out || value_len < 1 || value_len > BLE_PARAM_VALUE_MAX) {
+        return 0;
+    }
+    const size_t total = 4 + value_len;
+    if (cap < total) {
+        return 0;
+    }
+    out[0] = device_id;
+    out[1] = field_id;
+    wr_u16(&out[2], (uint16_t)value_len);
+    memcpy(&out[4], value, value_len);
+    return total;
+}
+
+bool ble_parse_write_param_request(const uint8_t *payload, size_t len,
+                                   ble_write_param_request_t *out)
+{
+    if (!payload || !out || len < 4) {
+        return false;
+    }
+    const uint16_t vl = rd_u16(&payload[2]);
+    if (vl < 1 || vl > BLE_PARAM_VALUE_MAX) {
+        return false;
+    }
+    if ((size_t)vl + 4u != len) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->device_id = payload[0];
+    out->field_id = payload[1];
+    out->value_len = vl;
+    memcpy(out->value, &payload[4], vl);
+    return true;
+}
+
+size_t ble_build_write_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_write_response(const uint8_t *payload, size_t len, uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_reload_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_reload_response(const uint8_t *payload, size_t len, uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_telemetry(const ble_telemetry_payload_t *t, uint8_t *out, size_t cap)
+{
+    if (!t || !out || cap < BLE_TELEMETRY_PAYLOAD_LEN) {
+        return 0;
+    }
+    memset(out, 0, BLE_TELEMETRY_PAYLOAD_LEN);
+    out[0] = t->flags;
+    out[1] = t->mode;
+    out[2] = t->elrs_flags;
+    /* out[3] reserved */
+    wr_u32(&out[4], t->uptime_ms);
+    out[8] = t->uplink_rssi1;
+    out[9] = t->uplink_rssi2;
+    out[10] = t->uplink_lq;
+    out[11] = (uint8_t)t->uplink_snr;
+    out[12] = t->active_antenna;
+    out[13] = t->rf_mode;
+    out[14] = t->tx_power;
+    out[15] = t->downlink_rssi;
+    out[16] = t->downlink_lq;
+    out[17] = (uint8_t)t->downlink_snr;
+    wr_u16(&out[18], t->pkts_good);
+    out[20] = t->pkts_bad;
+    /* out[21] reserved */
+    copy_padded_bytes(&out[22], BLE_TELEMETRY_ELRS_MSG_LEN, t->elrs_message,
+                      BLE_TELEMETRY_ELRS_MSG_LEN - 1);
+    wr_u16(&out[46], (uint16_t)t->battery_voltage_dv);
+    wr_u16(&out[48], (uint16_t)t->battery_current_da);
+    wr_u32(&out[50], t->battery_capacity_mah);
+    out[54] = t->battery_remaining_pct;
+    out[55] = t->battery_cell_count;
+    wr_u32(&out[56], (uint32_t)t->gps_latitude);
+    wr_u32(&out[60], (uint32_t)t->gps_longitude);
+    wr_u16(&out[64], t->gps_groundspeed);
+    wr_u16(&out[66], t->gps_heading);
+    wr_u16(&out[68], t->gps_altitude);
+    out[70] = t->gps_satellites;
+    /* out[71] reserved */
+    wr_u16(&out[72], (uint16_t)t->attitude_pitch);
+    wr_u16(&out[74], (uint16_t)t->attitude_roll);
+    wr_u16(&out[76], (uint16_t)t->attitude_yaw);
+    copy_padded_bytes(&out[78], BLE_TELEMETRY_FLIGHT_MODE_LEN, t->flight_mode,
+                      BLE_TELEMETRY_FLIGHT_MODE_LEN - 1);
+    for (size_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
+        wr_u16(&out[94 + i * 2], t->channels[i]);
+    }
+    /* out[126..127] reserved */
+    return BLE_TELEMETRY_PAYLOAD_LEN;
+}
+
+bool ble_parse_telemetry(const uint8_t *payload, size_t len,
+                         ble_telemetry_payload_t *out)
+{
+    if (!payload || !out || len != BLE_TELEMETRY_PAYLOAD_LEN) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->flags = payload[0];
+    out->mode = payload[1];
+    out->elrs_flags = payload[2];
+    out->uptime_ms = rd_u32(&payload[4]);
+    out->uplink_rssi1 = payload[8];
+    out->uplink_rssi2 = payload[9];
+    out->uplink_lq = payload[10];
+    out->uplink_snr = (int8_t)payload[11];
+    out->active_antenna = payload[12];
+    out->rf_mode = payload[13];
+    out->tx_power = payload[14];
+    out->downlink_rssi = payload[15];
+    out->downlink_lq = payload[16];
+    out->downlink_snr = (int8_t)payload[17];
+    out->pkts_good = rd_u16(&payload[18]);
+    out->pkts_bad = payload[20];
+    copy_fixed_string(out->elrs_message, sizeof(out->elrs_message),
+                      &payload[22], BLE_TELEMETRY_ELRS_MSG_LEN);
+    out->battery_voltage_dv = (int16_t)rd_u16(&payload[46]);
+    out->battery_current_da = (int16_t)rd_u16(&payload[48]);
+    out->battery_capacity_mah = rd_u32(&payload[50]);
+    out->battery_remaining_pct = payload[54];
+    out->battery_cell_count = payload[55];
+    out->gps_latitude = (int32_t)rd_u32(&payload[56]);
+    out->gps_longitude = (int32_t)rd_u32(&payload[60]);
+    out->gps_groundspeed = rd_u16(&payload[64]);
+    out->gps_heading = rd_u16(&payload[66]);
+    out->gps_altitude = rd_u16(&payload[68]);
+    out->gps_satellites = payload[70];
+    out->attitude_pitch = (int16_t)rd_u16(&payload[72]);
+    out->attitude_roll = (int16_t)rd_u16(&payload[74]);
+    out->attitude_yaw = (int16_t)rd_u16(&payload[76]);
+    copy_fixed_string(out->flight_mode, sizeof(out->flight_mode),
+                      &payload[78], BLE_TELEMETRY_FLIGHT_MODE_LEN);
+    for (size_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
+        out->channels[i] = rd_u16(&payload[94 + i * 2]);
+    }
+    return true;
+}
