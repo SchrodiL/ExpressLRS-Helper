@@ -37,6 +37,12 @@ node --test (Join-Path $root "tools\sim\test\sim.test.mjs") `
             (Join-Path $root "tools\sim\test\elrs-submenus.test.mjs")
 if ($LASTEXITCODE -ne 0) { throw "the wasm simulator misbehaves" }
 
+Write-Host "`n=== RV32 CPU interpreter firmware tests ==="
+node (Join-Path $root "tools\rv32sim\test.mjs")
+if ($LASTEXITCODE -ne 0) { throw "the RV32 interpreter tests failed" }
+node (Join-Path $root "tools\rv32sim\test-interactive.mjs")
+if ($LASTEXITCODE -ne 0) { throw "the interactive RV32 simulator tests failed" }
+
 # The editor ships as an installable app, so "works with no network" is a
 # release requirement, not a nicety.
 Write-Host "`n=== installable shell static checks ==="

@@ -31,6 +31,10 @@ build/
 *.bin
 *.elf
 *.map
+# Checked-in bare-metal pieces used by the editor and RV32 tests
+!tools/rv32sim/prebuilt/*.elf
+!tools/simulator/vendor/*.elf
+!tools/rv32sim/tests/reference-panel-200ms.bin
 flasher_args.json # Generated in build directory
 sdkconfig.old
 sdkconfig

@@ -92,11 +92,11 @@ const model = createThemeModel();
 const raster = createRaster(PANEL_W, PANEL_H);
 
 /*
- * The device simulator runs the real firmware UI compiled to wasm. It owns the
+ * The device simulator runs the real firmware UI as a bare-metal RV32IMC ELF on
  * main preview; the Mission Control thumbnails keep using the JS raster because
- * seven extra wasm instances would cost more than the thumbnails are worth.
+ * seven extra CPU instances would cost more than the thumbnails are worth.
  *
- * If the wasm cannot load, the preview falls back to the old static renderer
+ * If the RV32 ELF cannot load, the preview falls back to the old static renderer
  * rather than going blank: a preview that disagrees with the device is worse
  * than no preview, but a broken editor is worse than both, and the fallback is
  * visible in the status line.
@@ -137,9 +137,9 @@ function simSceneOnScreen() {
 async function initSimulator() {
   try {
     // Resolve against the page, not this module: app.js lives in js/, so a bare
-    // 'vendor/ui.wasm' would resolve to js/vendor/ui.wasm and 404.
-    const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
-    simulator = await Simulator.load(wasmUrl);
+    // 'vendor/ui.rv32.elf' would resolve to js/vendor/ui.rv32.elf and 404.
+    const simUrl = new URL('vendor/ui.rv32.elf', document.baseURI).href;
+    simulator = await Simulator.load(simUrl);
     simulatorState = 'ready';
     simStatus(t('simulatorReady'), 'ready');
     // Booting is deferred to the first render so it happens once, with the
@@ -975,7 +975,7 @@ for (const input of colorInputs) {
 }
 
 /*
- * Replace the wasm instance with a fresh one carrying the current theme, after
+ * Replace the emulated CPU instance with a fresh one carrying the current theme, after
  * a short debounce so dragging the dim slider does not reload on every event.
  * The firmware reads the theme once at boot and cannot be reset in place
  * (v2_ui_start's memset runs once, and the background failure latch is
@@ -996,8 +996,8 @@ function scheduleSimulatorReboot(delayMs = 70) {
       // The old instance is about to be thrown away; a knob still shown as
       // tilted would belong to a key the new firmware never saw.
       releaseJoystickKey();
-      const wasmUrl = new URL('vendor/ui.wasm', document.baseURI).href;
-      const fresh = await Simulator.load(wasmUrl);
+      const simUrl = new URL('vendor/ui.rv32.elf', document.baseURI).href;
+      const fresh = await Simulator.load(simUrl);
       if (seq !== simRebootSeq) return;   // a newer edit superseded this one
       simulator = fresh;
       simulatorBooted = false;

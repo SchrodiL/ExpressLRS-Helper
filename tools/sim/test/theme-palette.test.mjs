@@ -76,7 +76,7 @@ test('a custom accent reaches the panel and replaces the stock one', async () =>
     globalThis.fetch = async () => ({
         ok: true, status: 200,
         arrayBuffer: async () => {
-            const b = readFileSync(WASM);
+            const b = readFileSync(new URL('../../simulator/vendor/ui.rv32.elf', import.meta.url));
             return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
         },
     });
@@ -93,7 +93,7 @@ test('a custom accent reaches the panel and replaces the stock one', async () =>
     });
     const blob = packContainer([{ type: 0, format: 0, name: 'theme', data: theme }]);
 
-    const sim = await Simulator.load('ui.wasm');
+    const sim = await Simulator.load('ui.rv32.elf');
     sim.boot(blob);
     sim.step(2000);
     const px = sim.readPanel();

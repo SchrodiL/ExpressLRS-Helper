@@ -146,13 +146,20 @@ try {
     })()`);
     pass(`seeded caches: ${JSON.stringify(seeded.keys)}`);
 
-    // Force our worker to activate again so the cleanup runs.
+    // The worker may already have activated before the seed ran (install can
+    // finish during the page load), and activation cleanup only runs once.
+    // Unregister and reload so a fresh activate cycle sees the seeded caches.
+    await evaluate(sessionId, `(async () => {
+      for (const reg of await navigator.serviceWorker.getRegistrations()) await reg.unregister();
+    })()`);
+    await navigate(sessionId, `${origin}/index.html`);
+
     const result = await evaluate(sessionId, `(async () => {
       const reg = await navigator.serviceWorker.ready;
       const worker = reg.active;
       const until = Date.now() + 20000;
       while (worker && worker.state !== 'activated' && Date.now() < until) await new Promise(r => setTimeout(r, 100));
-      return worker.state;
+      return worker ? worker.state : 'none';
     })()`);
     if (result !== 'activated') fail(`worker is ${result}`);
 

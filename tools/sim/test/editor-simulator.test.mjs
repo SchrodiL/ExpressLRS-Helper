@@ -10,12 +10,11 @@ import { Simulator, KEY_ADC } from '../../simulator/js/simulator.js';
 import { packContainer } from '../../simulator/js/format.js';
 import { packTheme } from '../../simulator/js/theme-format.js';
 
-const WASM_PATH = new URL('../../simulator/vendor/ui.wasm', import.meta.url);
+const RV32_ELF_PATH = new URL('../../simulator/vendor/ui.rv32.elf', import.meta.url);
 
 // Simulator.load() fetches; Node has no document, so serve from disk instead.
 globalThis.fetch = async (url) => {
-    const path = String(url).includes('ui.wasm') ? WASM_PATH : new URL(String(url), WASM_PATH);
-    const bytes = readFileSync(path);
+    const bytes = readFileSync(RV32_ELF_PATH);
     return {
         ok: true,
         status: 200,
@@ -43,7 +42,7 @@ function themeContainer(overrides = {}) {
 }
 
 test('the simulator boots and paints a non-empty panel', async () => {
-    const sim = await Simulator.load('ui.wasm');
+    const sim = await Simulator.load('ui.rv32.elf');
     sim.boot(themeContainer());
     sim.step(2000);
 
@@ -54,7 +53,7 @@ test('the simulator boots and paints a non-empty panel', async () => {
 });
 
 test('a key press reaches the firmware', async () => {
-    const sim = await Simulator.load('ui.wasm');
+    const sim = await Simulator.load('ui.rv32.elf');
     sim.boot(themeContainer());
     sim.step(1500);
     const before = sim.readPanel();
@@ -69,14 +68,14 @@ test('a key press reaches the firmware', async () => {
 });
 
 test('unknown keys are rejected instead of silently ignored', async () => {
-    const sim = await Simulator.load('ui.wasm');
+    const sim = await Simulator.load('ui.rv32.elf');
     sim.boot(themeContainer());
     assert.throws(() => sim.press('sideways'), /unknown key/);
     assert.equal(typeof KEY_ADC.center, 'number');
 });
 
 test('a container the firmware rejects is reported, not swallowed', async () => {
-    const sim = await Simulator.load('ui.wasm');
+    const sim = await Simulator.load('ui.rv32.elf');
     sim.boot();
     // A container with a bad CRC: the firmware must refuse it, and loadContainer
     // must surface that instead of leaving a preview that disagrees with the device.
@@ -87,7 +86,7 @@ test('a container the firmware rejects is reported, not swallowed', async () => 
 
 test('the theme colour actually reaches the panel', async () => {
     // A distinctive accent that cannot be a default: pure red.
-    const sim = await Simulator.load('ui.wasm');
+    const sim = await Simulator.load('ui.rv32.elf');
     sim.boot(themeContainer({
         colors: { bg: 0x0000, panel: 0x0841, accent: 0xf800,
                   alert: 0x07e0, text: 0xffff, textDim: 0x8410 },
@@ -98,10 +97,10 @@ test('the theme colour actually reaches the panel', async () => {
     assert.ok(accent > 100, `expected the theme accent on the panel, found ${accent} px`);
 });
 
-test('repeated stepping does not leak the stack', async () => {
-    const sim = await Simulator.load('ui.wasm');
+test('repeated stepping keeps the guest CPU stack stable', async () => {
+    const sim = await Simulator.load('ui.rv32.elf');
     sim.boot(themeContainer());
-    const base = sim.ex.__stack_pointer.value;
+    const base = sim.sim.regs[2];
     for (let t = 16; t <= 2000; t += 16) sim.step(t);
-    assert.equal(sim.ex.__stack_pointer.value, base);
+    assert.equal(sim.sim.regs[2], base);
 });

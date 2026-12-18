@@ -33,8 +33,8 @@
         A shell around the panel, so the preview reads as the device rather than
         as a web page image: dark bezel, the 240x135 glass, and the five-way
         control the firmware actually responds to. The main preview is the real
-        firmware UI compiled to wasm (tools/sim/build.ps1), animated by the
-        firmware's own clock through js/simulator.js.
+        firmware UI compiled to a bare-metal RV32IMC ELF and executed by the
+        in-page RV32 CPU interpreter (js/rv32-simulator.js).
       -->
       <div class="device">
         <div class="device-bezel">
