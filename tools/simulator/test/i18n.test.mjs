@@ -68,3 +68,14 @@ test('English guidance uses short imperative sentences', () => {
   assert.ok(!/scene/i.test(t('appearance')));
   assert.ok(!/scene/i.test(t('pagesHint')));
 });
+
+test('preset names exist in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    setLang(lang);
+    for (const key of ['presets', 'presetElrs', 'presetClassic', 'presetTopGun',
+      'presetNightOps', 'presetAmber', 'presetMono']) {
+      assert.notEqual(t(key), key, `${lang}:${key}`);
+    }
+  }
+  setLang('en');
+});

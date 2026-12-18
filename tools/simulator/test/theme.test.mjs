@@ -15,8 +15,10 @@ import {
   DEFAULT_PAGE_ORDER,
   NO_BG,
   MAX_QUICK_ROWS,
+  THEME_PRESETS,
   createThemeModel,
   fitImageData,
+  presetForModel,
   sceneIndexOf,
 } from '../js/theme.js';
 
@@ -405,4 +407,43 @@ test('palette colours can be changed and are packed into the theme', () => {
   // Switching the layout style resets to that layout's palette.
   model.setUiStyle(1);
   assert.notEqual(model.colors.accent, 0xf800);
+});
+
+test('preset themes apply style, palette and motion together', () => {
+  assert.ok(THEME_PRESETS.length >= 6);
+  for (const preset of THEME_PRESETS) {
+    assert.ok(preset.uiStyle === 0 || preset.uiStyle === 1, preset.id);
+    assert.ok(preset.animSpeed >= 25 && preset.animSpeed <= 250, preset.id);
+    assert.ok(Number.isInteger(preset.animCurve) && preset.animCurve >= 0 && preset.animCurve <= 4, preset.id);
+    for (const key of ['bg', 'panel', 'accent', 'alert', 'text', 'textDim']) {
+      assert.ok(Number.isInteger(preset.colors[key]), `${preset.id}.${key}`);
+      assert.ok(preset.colors[key] >= 0 && preset.colors[key] <= 0xffff, `${preset.id}.${key}`);
+    }
+  }
+
+  const model = createThemeModel();
+  assert.equal(presetForModel(model), 'elrs');
+
+  assert.equal(model.applyPreset('classic'), 'classic');
+  assert.equal(model.uiStyle, 0);
+  assert.equal(model.animSpeed, 100);
+  assert.equal(model.animCurve, 0);
+  assert.equal(presetForModel(model), 'classic');
+
+  assert.equal(model.applyPreset('topgun'), 'topgun');
+  assert.equal(model.uiStyle, 1);
+  assert.equal(model.animSpeed, 120);
+  assert.equal(model.animCurve, 3);
+  assert.equal(model.colors.accent, 0xfd80);
+  assert.equal(presetForModel(model), 'topgun');
+  const parsed = parseTheme(model.themeBytes());
+  assert.equal(parsed.uiStyle, 1);
+  assert.equal(parsed.animSpeed, 120);
+  assert.equal(parsed.animCurve, 3);
+  assert.equal(parsed.colors.accent, 0xfd80);
+
+  // Manual edits stop matching a preset; unknown ids are rejected.
+  model.setColor('accent', 0xf800);
+  assert.equal(presetForModel(model), null);
+  assert.throws(() => model.applyPreset('nope'), /preset/i);
 });

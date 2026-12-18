@@ -17,7 +17,9 @@ import {
   MAX_QUICK_ROWS,
   QUICK_PAGE_COUNT,
   QUICK_ROW_COUNTS,
+  THEME_PRESETS,
   createThemeModel,
+  presetForModel,
   sceneIndexOf,
 } from './theme.js';
 import { getLang, setLang, t } from './i18n.js';
@@ -43,6 +45,7 @@ let restoreFailed = false;
 const elements = {
   canvas: byId('preview'),
   pageGrid: byId('pageGrid'),
+  presetGrid: byId('presetGrid'),
   playStatus: byId('playStatus'),
   dropZone: byId('dropZone'),
   pickBtn: byId('pickBtn'),
@@ -325,7 +328,8 @@ function renderStaticPreview() {
     raster.blitRGBA(resolved.asset.fitted, { fit: 'stretch', dim });
     painted = true;
   }
-  drawScene(activeSceneId, raster, painted ? { paintedBackground: true } : {});
+  const sceneState = { palette: model.colors, uiStyle: model.uiStyle };
+  drawScene(activeSceneId, raster, painted ? { ...sceneState, paintedBackground: true } : sceneState);
   ctx.putImageData(raster.flush(), 0, 0);
 }
 
@@ -349,8 +353,45 @@ function drawThumbnail(canvas, sceneId) {
     thumb.blitRGBA(resolved.asset.fitted, { fit: 'stretch', dim });
     painted = true;
   }
-  drawScene(sceneId, thumb, painted ? { paintedBackground: true } : {});
+  const sceneState = { palette: model.colors, uiStyle: model.uiStyle };
+  drawScene(sceneId, thumb, painted ? { ...sceneState, paintedBackground: true } : sceneState);
   canvas.getContext('2d').putImageData(thumb.flush(), 0, 0);
+}
+
+function renderPresetPicker() {
+  const grid = elements.presetGrid;
+  if (!grid) return;
+  grid.replaceChildren();
+  const activePreset = presetForModel(model);
+  for (const preset of THEME_PRESETS) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'preset-card';
+    button.dataset.preset = preset.id;
+    button.classList.toggle('active', preset.id === activePreset);
+    button.setAttribute('aria-pressed', String(preset.id === activePreset));
+    const label = t(preset.nameKey);
+    button.title = label;
+
+    const swatch = document.createElement('span');
+    swatch.className = 'preset-swatch';
+    swatch.setAttribute('aria-hidden', 'true');
+    const bg = rgb565ToHex(preset.colors.bg);
+    const panel = rgb565ToHex(preset.colors.panel);
+    const accent = rgb565ToHex(preset.colors.accent);
+    swatch.style.background =
+      `linear-gradient(135deg, ${bg} 0 40%, ${panel} 40% 70%, ${accent} 70%)`;
+
+    const name = document.createElement('span');
+    name.className = 'preset-name';
+    name.textContent = label;
+    button.append(swatch, name);
+    button.addEventListener('click', () => {
+      model.applyPreset(preset.id);
+      refreshAll();
+    });
+    grid.append(button);
+  }
 }
 
 function missionPages() {
@@ -563,6 +604,7 @@ function applyStaticLabels() {
 
 function refreshAll() {
   applyStaticLabels();
+  renderPresetPicker();
   renderMission();
   renderAssetList();
   renderRightPanel();
@@ -970,6 +1012,8 @@ for (const input of colorInputs) {
       return;
     }
     saveProject();
+    renderPresetPicker();
+    renderMission();
     scheduleSimulatorReboot(120);
   });
 }

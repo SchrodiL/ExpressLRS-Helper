@@ -71,6 +71,14 @@ const DICTIONARIES = {
     colorText: 'Text',
     colorTextDim: 'Dim text',
 
+    presets: 'Presets',
+    presetElrs: 'ELRS Light',
+    presetClassic: 'Classic Dark',
+    presetTopGun: 'Top Gun',
+    presetNightOps: 'Night Ops',
+    presetAmber: 'Amber CRT',
+    presetMono: 'Mono Paper',
+
     pages: 'Pages',
     pagesHint: 'Select a page to show it in the preview. To change the quick page order, drag a quick page to a new position.',
     homeBadge: 'Home',
@@ -186,6 +194,14 @@ const DICTIONARIES = {
     colorAlert: '警告',
     colorText: '文字',
     colorTextDim: '弱化文字',
+
+    presets: '预设主题',
+    presetElrs: 'ELRS 浅色',
+    presetClassic: '经典深色',
+    presetTopGun: '壮志凌云',
+    presetNightOps: '夜间行动',
+    presetAmber: '琥珀 CRT',
+    presetMono: '黑白纸张',
 
     pages: '页面',
     pagesHint: '选择页面可在预览中显示。要调整快捷页面顺序，请将快捷页拖到新位置。',

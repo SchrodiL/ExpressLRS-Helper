@@ -475,6 +475,48 @@ try {
         && controls.curve === 3 && controls.accent === 0x07e0,
         JSON.stringify(controls));
 
+    /* ------------------------------------------- preset themes and pages */
+    const presets = await evaluate(`(() => {
+        const hashCanvas = (c) => {
+            const d = c.getContext('2d').getImageData(0, 0, 240, 135).data;
+            let h = 2166136261;
+            for (let i = 0; i < d.length; i += 4) {
+                h ^= d[i] | (d[i + 1] << 8) | (d[i + 2] << 16);
+                h = Math.imul(h, 16777619);
+            }
+            return h >>> 0;
+        };
+        const canvases = () => [...document.querySelectorAll('.mission-card canvas')];
+        const classicBtn = document.querySelector('#presetGrid .preset-card[data-preset="classic"]');
+        const topGunBtn = document.querySelector('#presetGrid .preset-card[data-preset="topgun"]');
+        if (!classicBtn || !topGunBtn) return { ok: false, reason: 'missing preset buttons' };
+        const before = canvases().map(hashCanvas).join(',');
+        classicBtn.click();
+        const afterClassic = canvases().map(hashCanvas).join(',');
+        const docClassic = JSON.parse(localStorage.getItem('elrs-helper-theme-v1') || '{}');
+        topGunBtn.click();
+        const afterTopGun = canvases().map(hashCanvas).join(',');
+        const docTopGun = JSON.parse(localStorage.getItem('elrs-helper-theme-v1') || '{}');
+        return {
+            ok: true,
+            classicChanged: before !== afterClassic,
+            topGunChanged: afterClassic !== afterTopGun,
+            classicStyle: docClassic.uiStyle,
+            topGunStyle: docTopGun.uiStyle,
+            topGunSpeed: docTopGun.animSpeed,
+            topGunCurve: docTopGun.animCurve,
+            topGunAccent: docTopGun.colors?.accent,
+            active: document.querySelector('#presetGrid .preset-card.active')?.dataset.preset,
+        };
+    })()`);
+    await sleep(500);
+    check('preset themes update left page thumbnails and saved theme',
+        presets.ok && presets.classicChanged && presets.topGunChanged
+        && presets.classicStyle === 0 && presets.topGunStyle === 1
+        && presets.topGunSpeed === 120 && presets.topGunCurve === 3
+        && presets.topGunAccent === 0xfd80 && presets.active === 'topgun',
+        JSON.stringify(presets));
+
     /* ------------------------------------------------------------ errors */
     const errors = cdp.events
         .filter((event) => event.method === 'Runtime.exceptionThrown'

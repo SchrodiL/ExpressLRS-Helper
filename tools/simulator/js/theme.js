@@ -98,6 +98,101 @@ export function paletteForStyle(uiStyle) {
   return uiStyle === UI_STYLE.elrs ? ELRS_COLORS : DEFAULT_COLORS;
 }
 
+/*
+ * Built-in theme presets: a style, its complete palette and a motion profile.
+ * Selecting one resets style, colours and motion together so the live preview
+ * and the left-hand page thumbnails always agree with the chosen theme.
+ */
+export const THEME_PRESETS = Object.freeze([
+  Object.freeze({
+    id: 'elrs',
+    nameKey: 'presetElrs',
+    uiStyle: UI_STYLE.elrs,
+    colors: ELRS_COLORS,
+    animSpeed: 100,
+    animCurve: 0,
+  }),
+  Object.freeze({
+    id: 'classic',
+    nameKey: 'presetClassic',
+    uiStyle: UI_STYLE.classic,
+    colors: DEFAULT_COLORS,
+    animSpeed: 100,
+    animCurve: 0,
+  }),
+  Object.freeze({
+    id: 'topgun',
+    nameKey: 'presetTopGun',
+    uiStyle: UI_STYLE.elrs,
+    colors: Object.freeze({
+      bg: rgb565(0, 0, 0),
+      panel: rgb565(18, 18, 20),
+      accent: rgb565(255, 176, 0),
+      alert: rgb565(255, 60, 60),
+      text: rgb565(245, 245, 245),
+      textDim: rgb565(150, 150, 150),
+    }),
+    animSpeed: 120,
+    animCurve: 3,
+  }),
+  Object.freeze({
+    id: 'nightops',
+    nameKey: 'presetNightOps',
+    uiStyle: UI_STYLE.elrs,
+    colors: Object.freeze({
+      bg: rgb565(4, 10, 14),
+      panel: rgb565(10, 28, 36),
+      accent: rgb565(80, 220, 160),
+      alert: rgb565(255, 80, 80),
+      text: rgb565(220, 245, 240),
+      textDim: rgb565(110, 145, 155),
+    }),
+    animSpeed: 125,
+    animCurve: 3,
+  }),
+  Object.freeze({
+    id: 'amber',
+    nameKey: 'presetAmber',
+    uiStyle: UI_STYLE.classic,
+    colors: Object.freeze({
+      bg: rgb565(12, 8, 2),
+      panel: rgb565(40, 26, 6),
+      accent: rgb565(255, 190, 60),
+      alert: rgb565(255, 80, 40),
+      text: rgb565(255, 228, 170),
+      textDim: rgb565(170, 130, 70),
+    }),
+    animSpeed: 100,
+    animCurve: 0,
+  }),
+  Object.freeze({
+    id: 'mono',
+    nameKey: 'presetMono',
+    uiStyle: UI_STYLE.elrs,
+    colors: Object.freeze({
+      bg: rgb565(255, 255, 255),
+      panel: rgb565(18, 18, 18),
+      accent: rgb565(190, 30, 30),
+      alert: rgb565(220, 110, 0),
+      text: rgb565(10, 10, 10),
+      textDim: rgb565(95, 95, 95),
+    }),
+    animSpeed: 100,
+    animCurve: 0,
+  }),
+]);
+
+/** Which preset matches the current style, palette and motion, or null. */
+export function presetForModel(model) {
+  for (const preset of THEME_PRESETS) {
+    if (preset.uiStyle !== model.uiStyle) continue;
+    if (preset.animSpeed !== model.animSpeed || preset.animCurve !== model.animCurve) continue;
+    const keys = Object.keys(preset.colors);
+    if (keys.every((key) => preset.colors[key] === model.colors[key])) return preset.id;
+  }
+  return null;
+}
+
 /** Resolve a scene id to its firmware scene_t index. */
 export function sceneIndexOf(sceneId) {
   const index = SCENE_INDEX[sceneId];
@@ -292,6 +387,16 @@ export function createThemeModel(overrides = {}) {
     }
     model.colors[key] = value;
     return value;
+  }
+
+  function applyPreset(id) {
+    const preset = THEME_PRESETS.find((item) => item.id === id);
+    if (!preset) throw new RangeError(`unknown theme preset ${id}`);
+    model.uiStyle = preset.uiStyle;
+    model.colors = { ...preset.colors };
+    model.animSpeed = preset.animSpeed;
+    model.animCurve = preset.animCurve;
+    return preset.id;
   }
 
   function themeConfig() {
@@ -627,6 +732,7 @@ export function createThemeModel(overrides = {}) {
     setAnimSpeed,
     setAnimCurve,
     setColor,
+    applyPreset,
     imageForBackground,
   });
   return model;

@@ -118,3 +118,37 @@ test('drawScene rejects unknown scene ids', () => {
   const r = createRaster(240, 135);
   assert.throws(() => drawScene('nope', r, {}), /unknown scene/);
 });
+
+test('page thumbnails follow the theme style and palette', () => {
+  const palette = {
+    bg: 0x0000, panel: 0x001f, accent: 0x07e0,
+    alert: 0xf800, text: 0xffff, textDim: 0x8410,
+  };
+  const hash = (px) => {
+    let h = 2166136261;
+    for (const v of px) { h ^= v; h = Math.imul(h, 16777619); }
+    return h >>> 0;
+  };
+  const draw = (id, state) => {
+    const r = createRaster(240, 135);
+    drawScene(id, r, state);
+    return { r, h: hash(r.pixels) };
+  };
+
+  const classic = draw('device', { palette, uiStyle: 0 });
+  const elrs = draw('device', { palette, uiStyle: 1 });
+  assert.notEqual(classic.h, elrs.h, 'ELRS device thumbnail must differ from classic');
+  // The custom palette colours must actually be painted.
+  assert.ok(classic.r.pixels.includes(0x07e0), 'custom accent missing from classic device thumbnail');
+  assert.ok(elrs.r.pixels.includes(0x001f), 'custom panel missing from ELRS device header');
+  // Classic quick pages differ between styles too.
+  const qClassic = draw('quick2', { palette, uiStyle: 0 });
+  const qElrs = draw('quick2', { palette, uiStyle: 1 });
+  assert.notEqual(qClassic.h, qElrs.h, 'ELRS quick thumbnail must differ from classic');
+  // Changing the palette changes the rendered thumbnail even in the same style.
+  const elrsOther = draw('device', {
+    palette: { ...palette, bg: 0xf800, accent: 0xffe0 },
+    uiStyle: 1,
+  });
+  assert.notEqual(elrsOther.h, elrs.h, 'thumbnail did not follow the palette');
+});
