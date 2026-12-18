@@ -15,6 +15,12 @@ esp_err_t v2_radio_link_init(void);
 // the RMT RX job finished since the last call (and re-arms reception).
 bool v2_radio_link_poll_rx(uint8_t out[64], size_t *out_len, int64_t *done_us);
 
+// Pre-build the RMT TX symbols for one CRSF frame without driving the line.
+// Call before waiting for a half-duplex reply window, then send the prepared
+// frame with v2_radio_link_send_prepared() when the window opens.
+bool v2_radio_link_prepare_tx(const uint8_t *frame, size_t len);
+bool v2_radio_link_send_prepared(void);
+
 // Transmit one CRSF frame as 8N0.5. Stops RMT RX while driving the line and
 // releases the pad (input + pull-up) before returning.
 bool v2_radio_link_send(const uint8_t *frame, size_t len);

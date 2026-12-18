@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_rom_gpio.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "soc/gpio_pins.h"
 #include "soc/gpio_sig_map.h"
 
@@ -22,6 +23,7 @@ _Static_assert(CRSF_UART_NUM == UART_NUM_1,
 
 static uint32_t g_current_baudrate = CRSF_BAUDRATE;
 static bool g_inverted = (CRSF_TXRX_INVERTED != 0);
+static QueueHandle_t g_event_queue = NULL;
 
 // ExpressLRS duplex_set_TX():
 //   floating pulls -> preload idle level -> output direction ->
@@ -78,10 +80,18 @@ esp_err_t halfduplex_uart_init(void)
 		.source_clk = UART_SCLK_DEFAULT,
 	};
 
-	ESP_RETURN_ON_ERROR(uart_driver_install(CRSF_UART_NUM, 2048, 0, 0, NULL, 0), TAG,
-						"uart_driver_install failed");
+	ESP_RETURN_ON_ERROR(uart_driver_install(CRSF_UART_NUM, 2048, 0, 16,
+							 &g_event_queue, 0),
+					TAG,
+					"uart_driver_install failed");
 	ESP_RETURN_ON_ERROR(uart_param_config(CRSF_UART_NUM, &cfg), TAG,
 						"uart_param_config failed");
+	// The module replies are short (< 120-byte FIFO threshold), so the driver
+	// normally posts UART_DATA from the RX timeout. Shorten the timeout from
+	// the default 10 symbol periods (~29 us) to 2 (~6 us) so the bridge task
+	// wakes soon after the last module byte.
+	ESP_RETURN_ON_ERROR(uart_set_rx_timeout(CRSF_UART_NUM, 2), TAG,
+						"uart_set_rx_timeout failed");
 	ESP_RETURN_ON_ERROR(uart_set_pin(CRSF_UART_NUM,
 							 CRSF_GPIO_TXRX,
 							 CRSF_GPIO_TXRX,
@@ -142,4 +152,13 @@ int halfduplex_uart_read_bytes(uint8_t *buf, size_t max_len)
 void halfduplex_uart_flush_input(void)
 {
 	uart_flush_input(CRSF_UART_NUM);
+}
+
+bool halfduplex_uart_wait_event(void)
+{
+	if (!g_event_queue) {
+		return false;
+	}
+	uart_event_t evt;
+	return xQueueReceive(g_event_queue, &evt, portMAX_DELAY) == pdTRUE;
 }

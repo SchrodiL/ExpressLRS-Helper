@@ -38,7 +38,7 @@
 #define V2_KEY_ADC_UNIT      ADC_UNIT_1
 // Raw ADC above this is treated as "no key" (idle ~4095). Between the
 // centres everything is mapped to the nearest one, no dead zones.
-// New key ladder (2.7k/7.5k/15k/30k/68k on F1..F5): measured on the real
+// New key ladder (2.7k/7.5k/18k/30k/68k on F1..F5): measured on the real
 // bridge board, DOWN reads ~3820 and idle is 4095, so the idle threshold is
 // 3950.
 #define V2_KEY_IDLE_ABOVE   3950
