@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Theme editor</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#04080d">
+  <meta name="description" content="Set the background, layout, and page order for ELRS Helper V2.">
+  <link rel="icon" href="icons/icon-192.png" sizes="192x192">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1 data-i18n="appTitle">Theme editor</h1>
+      <p class="subtitle" data-i18n="subtitle">Set the background, layout, and page order for ELRS Helper V2.</p>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="panel left">
+      <section class="block grow">
+        <h2 data-i18n="pages">Pages</h2>
+        <p class="muted" data-i18n="pagesHint">Select a page to show it in the preview. To change the quick page order, drag a quick page to a new position.</p>
+        <div id="pageGrid" class="page-order"></div>
+      </section>
+    </aside>
+
+    <section class="panel center">
+      <!--
+        A shell around the panel, so the preview reads as the device rather than
+        as a web page image: dark bezel, the 240x135 glass, and the five-way
+        control the firmware actually responds to. The main preview is the real
+        firmware UI compiled to a bare-metal RV32IMC ELF and executed by the
+        in-page RV32 CPU interpreter (js/rv32-simulator.js).
+      -->
+      <div class="device">
+        <div class="device-bezel">
+          <canvas id="preview" width="240" height="135" data-i18n-aria="preview" aria-label="Preview"></canvas>
+        </div>
+        <div class="device-controls">
+          <!--
+            The five-way joystick the firmware responds to. The five buttons
+            keep it keyboard- and screen-reader-accessible (each is a real
+            focusable control); pointer drags on the round base are mapped to
+            the same five contacts by js/joystick.js. The knob follows the
+            pointer so a hold is visible, not just a jump.
+          -->
+          <div class="joystick" id="joystick" role="group" data-i18n-aria="joystick" aria-label="Five-way joystick">
+            <span class="joystick-base" aria-hidden="true"></span>
+            <button type="button" class="dpad dpad-up" data-key="up" data-i18n-aria="keyUp" aria-label="Up">▲</button>
+            <button type="button" class="dpad dpad-left" data-key="left" data-i18n-aria="keyLeft" aria-label="Left">◀</button>
+            <button type="button" class="dpad dpad-center" data-key="center" data-i18n-aria="keyCenter" aria-label="Select">●</button>
+            <button type="button" class="dpad dpad-right" data-key="right" data-i18n-aria="keyRight" aria-label="Right">▶</button>
+            <button type="button" class="dpad dpad-down" data-key="down" data-i18n-aria="keyDown" aria-label="Down">▼</button>
+            <span class="joystick-knob" aria-hidden="true"></span>
+          </div>
+          <p class="device-hint muted" data-i18n="joystickHint">Drag the joystick to tilt it. Press the center to select. Hold a direction to repeat.</p>
+        </div>
+        <p id="playStatus" class="device-status muted" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <aside class="panel right">
+      <section class="block">
+        <h2 data-i18n="presets">Presets</h2>
+        <div id="presetGrid" class="preset-grid" role="group" data-i18n-aria="presets" aria-label="Presets"></div>
+      </section>
+
+      <section class="block">
+        <h2 data-i18n="appearance">Page background</h2>
+        <label class="field">
+          <span data-i18n="uiStyle">Style</span>
+          <select id="styleSelect">
+            <option value="1" data-i18n="styleElrs">ELRS</option>
+            <option value="0" data-i18n="styleClassic">Classic</option>
+          </select>
+        </label>
+        <label class="field">
+          <span data-i18n="assign">Background</span>
+          <select id="bgSelect"></select>
+        </label>
+        <label class="field">
+          <span data-i18n="fit">Fit</span>
+          <select id="fitSelect"></select>
+        </label>
+        <label class="field">
+          <span data-i18n="dim">Dim</span>
+          <span class="range-row">
+            <input id="dimRange" type="range" min="0" max="255" step="1" value="0">
+            <output id="dimValue">0</output>
+          </span>
+        </label>
+        <p id="sceneHint" class="muted"></p>
+      </section>
+
+      <section class="block">
+        <h2 data-i18n="palette">Palette</h2>
+        <div class="palette-grid">
+          <label class="field color-field">
+            <span data-i18n="colorBg">Background</span>
+            <input type="color" id="colorBg" data-color="bg" value="#000000">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorPanel">Secondary</span>
+            <input type="color" id="colorPanel" data-color="panel" value="#000000">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorAccent">Primary</span>
+            <input type="color" id="colorAccent" data-color="accent" value="#ff6028">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorAlert">Alert</span>
+            <input type="color" id="colorAlert" data-color="alert" value="#f82430">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorText">Text</span>
+            <input type="color" id="colorText" data-color="text" value="#eeeef2">
+          </label>
+          <label class="field color-field">
+            <span data-i18n="colorTextDim">Dim text</span>
+            <input type="color" id="colorDim" data-color="textDim" value="#80808c">
+          </label>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2 data-i18n="motion">Motion</h2>
+        <label class="field">
+          <span data-i18n="animSpeed">Speed</span>
+          <span class="range-row">
+            <input id="speedRange" type="range" min="25" max="250" step="5" value="100">
+            <output id="speedValue">100%</output>
+          </span>
+        </label>
+        <label class="field">
+          <span data-i18n="animCurve">Curve</span>
+          <select id="curveSelect">
+            <option value="0" data-i18n="curveStandard">Standard</option>
+            <option value="1" data-i18n="curveLinear">Linear</option>
+            <option value="2" data-i18n="curveIn">Ease in</option>
+            <option value="3" data-i18n="curveOut">Ease out</option>
+            <option value="4" data-i18n="curveInOut">Ease in-out</option>
+          </select>
+        </label>
+      </section>
+
+      <section class="block">
+        <h2 data-i18n="assets">Assets</h2>
+        <div id="dropZone" class="drop-zone">
+          <p data-i18n="dropHint">Drop PNG, JPEG, GIF, TTF, or OTF files here.</p>
+          <button id="pickBtn" type="button" class="link" data-i18n="chooseFile">Choose a file</button>
+          <input id="fileInput" type="file" accept="image/png,image/jpeg,image/gif,.ttf,.otf,font/ttf,font/otf" multiple hidden>
+        </div>
+        <p id="assetCount" class="muted"></p>
+        <ul id="assetList" class="asset-list"></ul>
+        <p id="emptyAssets" class="muted" data-i18n="noAssets">No files imported.</p>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="bottom">
+    <div class="budget">
+      <div class="budget-head">
+        <span data-i18n="budget">Storage</span>
+        <span id="budgetText"></span>
+      </div>
+      <div class="budget-track" role="progressbar" aria-valuemin="0" aria-valuemax="655360" aria-valuenow="0">
+        <div id="budgetFill" class="budget-fill"></div>
+      </div>
+      <p id="budgetWarn" class="warn" data-i18n="overBudget" hidden>The project is too large for the device. Remove files or make them smaller before you flash.</p>
+    </div>
+
+    <div class="actions">
+      <button id="exportBtn" type="button" class="secondary" data-i18n="export">Export</button>
+      <button id="flashBtn" type="button" class="primary" data-i18n="flash">Flash</button>
+    </div>
+
+    <div class="lang" role="group" data-i18n-aria="language" aria-label="Language">
+      <button id="installBtn" type="button" class="secondary" data-i18n="install" hidden>Install</button>
+      <button type="button" class="lang-btn" data-lang="zh">中文</button>
+      <button type="button" class="lang-btn" data-lang="en">EN</button>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <div id="bootFallback" class="boot-fallback" hidden>
+    <h2>无法加载编辑器 / Could not load the editor</h2>
+    <p>浏览器禁止在 <code>file://</code> 地址加载 ES 模块。请用本地网页服务器打开此文件夹：</p>
+    <p class="fallback-en">Browsers block ES modules on <code>file://</code> URLs. Serve this folder with a local web server:</p>
+    <pre>cd tools/simulator
+python -m http.server 8000</pre>
+    <p>在浏览器中打开 <code>http://localhost:8000/</code>。安装为应用后即可离线使用，无需服务器。</p>
+    <p class="fallback-en">Open <code>http://localhost:8000/</code> in the browser. Install the app to use it offline without a server.</p>
+  </div>
+
+  <script>
+    // Classic fallback: module loading is blocked on file://, so report the
+    // cause instead of leaving a blank page.
+    window.setTimeout(function () {
+      if (!window.__themeEditorReady) {
+        var node = document.getElementById('bootFallback');
+        if (node) node.hidden = false;
+      }
+    }, 1500);
+  </script>
+  <script src="vendor/opentype.min.js"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

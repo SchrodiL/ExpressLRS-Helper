@@ -5,15 +5,20 @@
 
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
 
+#include "ble_app.h"
 #include "crsf_driver.h"
 #include "halfduplex_uart.h"
 #include "user_config.h"
 
+#include "v2_assets.h"
 #include "v2_bridge.h"
 #include "v2_config.h"
+#include "v2_font.h"
 #include "v2_key.h"
+#include "v2_theme.h"
 #include "v2_ui.h"
 
 static const char *TAG = "main_v2";
@@ -37,8 +42,37 @@ void v2_app_main(void)
 	         CRSF_GPIO_TXRX, (unsigned long)crsf_driver_get_current_baudrate(),
 	         V2_RADIO_GPIO, V2_RADIO_BAUDRATE);
 
+	// The assets partition is optional: a blank or invalid blob only means the
+	// UI falls back to its built-in look, so never abort the boot here.
+	if (!v2_assets_init()) {
+		ESP_LOGW(TAG, "assets partition missing or invalid; using built-in look");
+	}
+
+	// After the assets: the theme lives in that partition, and a missing or
+	// invalid entry only means the built-in defaults stay installed.
+	v2_theme_init();
+	// Apply the theme font before the first draw. 0xFF means "built-in".
+	if (v2_theme_font_index() != 0xFF) {
+		if (!v2_font_set_active(v2_theme_font_index())) {
+			ESP_LOGW(TAG, "theme font %u rejected; using built-in",
+			         (unsigned)v2_theme_font_index());
+		}
+	}
+
 	v2_ui_start();
 	ESP_ERROR_CHECK(v2_bridge_start());
+
+	const uint32_t heap_before_ble = esp_get_free_heap_size();
+	ESP_LOGI(TAG, "free heap before BLE: %lu bytes",
+	         (unsigned long)heap_before_ble);
+	const esp_err_t ble_err = ble_app_start();
+	if (ble_err != ESP_OK) {
+		ESP_LOGE(TAG, "BLE start failed: %s", esp_err_to_name(ble_err));
+	}
+	const uint32_t heap_after_ble = esp_get_free_heap_size();
+	ESP_LOGI(TAG, "free heap after BLE: %lu bytes (delta %ld)",
+	         (unsigned long)heap_after_ble,
+	         (long)heap_after_ble - (long)heap_before_ble);
 
 	// A freshly flashed OTA image boots in PENDING_VERIFY when rollback is
 	// enabled; confirm it once the display and the tasks came up.

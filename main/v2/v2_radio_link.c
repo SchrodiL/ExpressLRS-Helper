@@ -8,7 +8,12 @@
 #include "driver/rmt_rx.h"
 #include "driver/rmt_tx.h"
 #include "esp_attr.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 5, 0)
+// gpio_output_disable() moved into the public driver/gpio.h in IDF 5.5.
+#include "esp_private/gpio.h"
+#endif
 #include "esp_rom_gpio.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -295,7 +300,9 @@ esp_err_t v2_radio_link_init(void)
         .flags = {
             .invert_out = false,
             .with_dma = false,
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
             .init_level = true,
+#endif
         },
     };
     esp_err_t err = rmt_new_tx_channel(&tx_cfg, &s_tx_chan);

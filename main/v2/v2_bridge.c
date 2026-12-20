@@ -92,7 +92,13 @@ static int64_t s_next_status_us = 0;
 static int64_t s_helper_reply_until_us = 0;
 static int64_t s_module_reply_us = 0;
 
-static volatile bool s_settings_req = false;
+/* Mode ownership is shared between the UI task, the BLE task and the bridge
+ * task. Every check-and-set goes through s_mode_lock so only one owner can be
+ * admitted, and the bridge reads the combined request under the same lock. */
+static portMUX_TYPE s_mode_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_settings_req = false;
+static bool s_ble_config_req = false;
+static bool s_ota_req = false;
 static bool s_settings_active = false;
 static TickType_t s_last_step_tick = 0;
 
@@ -542,9 +548,20 @@ static void bridge_task(void *arg)
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
 
         // Mode transition: RC forwarding <-> helper-owned CRSF settings.
-        const bool settings_req = s_settings_req;
-        if (settings_req != s_settings_active) {
+        // The physical UI and BLE have separate requests; only one owner is
+        // admitted by the critical-section arbiter below. Read the combined
+        // request and publish s_settings_active atomically so BLE config entry
+        // observes the bridge state without a check-then-act window.
+        bool settings_req;
+        bool mode_changed;
+        portENTER_CRITICAL(&s_mode_lock);
+        settings_req = s_settings_req || s_ble_config_req;
+        mode_changed = settings_req != s_settings_active;
+        if (mode_changed) {
             s_settings_active = settings_req;
+        }
+        portEXIT_CRITICAL(&s_mode_lock);
+        if (mode_changed) {
             txq_clear();
             parseq_clear();
             s_acc_len = 0;
@@ -622,9 +639,91 @@ static void bridge_task(void *arg)
     }
 }
 
-void v2_bridge_set_settings_mode(bool enable)
+bool v2_bridge_set_settings_mode(bool enable)
 {
-    s_settings_req = enable;
+    bool accepted = true;
+    portENTER_CRITICAL(&s_mode_lock);
+    if (enable) {
+        // BLE config or OTA owns the mode; refuse the local-UI request.
+        if (s_ble_config_req || s_ota_req) {
+            accepted = false;
+        } else {
+            s_settings_req = true;
+        }
+    } else {
+        s_settings_req = false;
+    }
+    portEXIT_CRITICAL(&s_mode_lock);
+    return accepted;
+}
+
+bool v2_bridge_ble_config_enter(void)
+{
+    bool accepted = false;
+    portENTER_CRITICAL(&s_mode_lock);
+    if (s_ble_config_req) {
+        accepted = true;
+    } else if (!s_settings_req && !s_settings_active && !s_ota_req) {
+        s_ble_config_req = true;
+        accepted = true;
+    }
+    portEXIT_CRITICAL(&s_mode_lock);
+    return accepted;
+}
+
+void v2_bridge_ble_config_exit(void)
+{
+    portENTER_CRITICAL(&s_mode_lock);
+    s_ble_config_req = false;
+    portEXIT_CRITICAL(&s_mode_lock);
+}
+
+bool v2_bridge_ota_enter(void)
+{
+    bool accepted = false;
+    portENTER_CRITICAL(&s_mode_lock);
+    if (s_ota_req) {
+        accepted = true;
+    } else if (!s_ble_config_req && !s_settings_req && !s_settings_active) {
+        s_ota_req = true;
+        accepted = true;
+    }
+    portEXIT_CRITICAL(&s_mode_lock);
+    return accepted;
+}
+
+void v2_bridge_ota_exit(void)
+{
+    portENTER_CRITICAL(&s_mode_lock);
+    s_ota_req = false;
+    portEXIT_CRITICAL(&s_mode_lock);
+}
+
+bool v2_bridge_ota_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&s_mode_lock);
+    active = s_ota_req;
+    portEXIT_CRITICAL(&s_mode_lock);
+    return active;
+}
+
+bool v2_bridge_ble_config_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&s_mode_lock);
+    active = s_ble_config_req;
+    portEXIT_CRITICAL(&s_mode_lock);
+    return active;
+}
+
+bool v2_bridge_settings_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&s_mode_lock);
+    active = s_settings_active;
+    portEXIT_CRITICAL(&s_mode_lock);
+    return active;
 }
 
 esp_err_t v2_bridge_start(void)

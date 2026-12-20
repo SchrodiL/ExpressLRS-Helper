@@ -13,6 +13,7 @@
 #include "esp_log.h"
 
 #include "v2_config.h"
+#include "v2_font.h"
 
 static const char *TAG = "lcd";
 
@@ -172,6 +173,60 @@ v2_color_t v2_display_block_color(int x, int y, int w, int h)
 	return best;
 }
 
+v2_color_t v2_display_block_fg(int x, int y, int w, int h, v2_color_t bg)
+{
+	int x0 = x < 0 ? 0 : x;
+	int y0 = y < 0 ? 0 : y;
+	int x1 = x + w;
+	int y1 = y + h;
+	if (x1 > LCD_H_RES) {
+		x1 = LCD_H_RES;
+	}
+	if (y1 > LCD_V_RES) {
+		y1 = LCD_V_RES;
+	}
+	/*
+	 * Most frequent colour that is not the page background. The former helper
+	 * picked the brightest pixel, which assumed a dark page; on a light theme
+	 * the background is the brightest colour and every particle vanished.
+	 */
+	v2_color_t cols[16];
+	int counts[16];
+	int n = 0;
+	for (int yy = y0; yy < y1; yy++) {
+		const uint16_t *row = &s_fb[yy * LCD_H_RES];
+		for (int xx = x0; xx < x1; xx++) {
+			const v2_color_t c = row[xx];
+			if (c == bg) {
+				continue;
+			}
+			int k = 0;
+			while (k < n && cols[k] != c) {
+				k++;
+			}
+			if (k == n) {
+				if (n < 16) {
+					cols[n] = c;
+					counts[n] = 1;
+					n++;
+				}
+			} else {
+				counts[k]++;
+			}
+		}
+	}
+	if (n == 0) {
+		return bg;
+	}
+	int best = 0;
+	for (int k = 1; k < n; k++) {
+		if (counts[k] > counts[best]) {
+			best = k;
+		}
+	}
+	return cols[best];
+}
+
 void v2_display_fill(int x, int y, int w, int h, v2_color_t color)
 {
 	if (w <= 0 || h <= 0) {
@@ -230,7 +285,9 @@ void v2_display_dashed_hline(int x, int y, int w, int dash, int gap, v2_color_t 
 // every glyph pixel two pixels wide (height stays 7 px).
 static int text_advance(int scale)
 {
-	return scale == 1 ? 2 * CHAR_ADVANCE : CHAR_ADVANCE * scale;
+	// Built-in monospace estimate. Per-character advances come from
+	// v2_font_advance(); with no atlas active both produce the same numbers.
+	return v2_font_advance('0', scale);
 }
 
 static int text_pixel_w(int scale)
@@ -241,6 +298,10 @@ static int text_pixel_w(int scale)
 void v2_display_text(int x, int y, const char *text, int scale, v2_color_t color)
 {
 	if (!text || scale <= 0) {
+		return;
+	}
+	if (v2_font_active()) {
+		v2_font_draw(x, y, text, scale, color);
 		return;
 	}
 	const int pw = text_pixel_w(scale);
@@ -267,6 +328,9 @@ int v2_display_text_width(const char *text, int scale)
 {
 	if (!text) {
 		return 0;
+	}
+	if (v2_font_active()) {
+		return v2_font_text_width(text, scale);
 	}
 	const int n = (int)strlen(text);
 	if (n <= 0) {
@@ -576,3 +640,12 @@ esp_err_t v2_display_init(void)
 	         LCD_PIN_DC, LCD_PIN_RST, LCD_PIN_BL);
 	return ESP_OK;
 }
+
+#if defined(V2_GOLDEN_TEST)
+/* Host-only readback for the golden-image parity test. Never compiled into the
+ * device image: tools/tests/golden passes -DV2_GOLDEN_TEST. */
+const v2_color_t *v2_display_golden_fb(void)
+{
+	return s_fb;
+}
+#endif

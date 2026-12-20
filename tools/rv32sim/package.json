@@ -1,0 +1,13 @@
+{
+  "name": "elrs-rv32sim",
+  "private": true,
+  "type": "module",
+  "description": "Dependency-free RV32IMC CPU interpreter + bare-metal firmware prototype",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test.mjs",
+    "test:interactive": "node test-interactive.mjs",
+    "bench": "node bench.mjs",
+    "demo": "node make-demo.mjs"
+  }
+}

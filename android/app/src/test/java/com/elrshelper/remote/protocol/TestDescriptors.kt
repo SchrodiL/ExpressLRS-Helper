@@ -1,0 +1,45 @@
+package com.elrshelper.remote.protocol
+
+/** Builds a synthetic descriptor for codec unit tests. */
+fun descriptor(
+    type: ParamType,
+    fieldId: Int = 1,
+    deviceId: Int = 0xEE,
+    parentId: Int = 0,
+    hidden: Boolean = false,
+    decimals: Int = 0,
+    stringMaxLen: Int = 0,
+    step: Int = 0,
+    value: Long = 0,
+    min: Int = 0,
+    max: Int = 0,
+    default: Int = 0,
+    floatValue: Float = 0f,
+    floatMin: Float = 0f,
+    floatMax: Float = 0f,
+    floatDefault: Float = 0f,
+    name: String = "Test",
+    unit: String = "",
+    text: String = ""
+): ParamDescriptor = ParamDescriptor(
+    deviceId = deviceId,
+    fieldId = fieldId,
+    parentId = parentId,
+    typeCode = type.code,
+    type = type,
+    hidden = hidden,
+    decimals = decimals,
+    stringMaxLen = stringMaxLen,
+    step = step,
+    value = value,
+    min = min,
+    max = max,
+    defaultValue = default,
+    floatValue = floatValue,
+    floatMin = floatMin,
+    floatMax = floatMax,
+    floatDefault = floatDefault,
+    name = name,
+    unit = unit,
+    text = text
+)

@@ -1,0 +1,55 @@
+# One drawing script executed by BOTH renderers:
+#   tools/tests/golden/firmware_render.c  (the real main/v2/v2_display.c)
+#   tools/simulator/js/raster.js          (the editor preview)
+#
+# Text ops put the quoted string FIRST, then the numbers:
+#   text        "STRING" x y scale color
+#   textright   "STRING" x_right y scale color
+#   textcenter  "STRING" y scale color
+# Colours are RGB565 hex. Blank lines and lines starting with # are ignored.
+#
+# This file is the single source of truth for golden-image parity. Both sides
+# parse it; neither side hardcodes its own copy of the sequence.
+
+clear 0x0000
+
+# ---- fills, including edge and out-of-bounds cases
+fill 10 20 30 4 0xF800
+fill -5 -5 10 10 0x07E0
+fill 235 130 20 20 0x001F
+fill 100 60 0 10 0xFFFF
+fill 100 60 10 0 0xFFFF
+
+# ---- lines and edges
+hline 0 134 240 0x8410
+vline 239 0 135 0x8410
+rect 4 4 232 127 0x4208
+dash 0 130 240 3 2 0xFB6E
+
+# ---- single pixels, in and out of bounds
+pixel 0 0 0xFFFF
+pixel 239 0 0xFFFF
+pixel 0 134 0xFFFF
+pixel 239 134 0xFFFF
+pixel 240 0 0xFFFF
+pixel 0 135 0xFFFF
+pixel -1 -1 0xFFFF
+
+# ---- text at every scale the UI uses
+text "ACQUIRING" 2 24 2 0xFFFF
+text "-65dBm" 2 40 3 0xEF7D
+text "NO SIGNAL" 2 60 2 0x8410
+text "100%" 2 80 4 0xFB6E
+text "1.87M" 2 100 6 0xFFFF
+text "abcdefghij" 2 120 1 0xFFFF
+
+# ---- right aligned and centred, including wide strings
+textright "1000.0mW" 234 20 3 0xFFFF
+textright "1.87M" 239 50 3 0xFFFF
+textright "123456789012" 234 90 2 0xEF7D
+textcenter "SETTINGS" 110 3 0xFB6E
+textcenter "OK TO SAVE" 125 1 0x8410
+
+# ---- overflow and clipping
+textright "TOO WIDE FOR THIS FIELD" 10 70 3 0xFFFF
+text "CLIPPED LEFT" -20 70 2 0xFFFF

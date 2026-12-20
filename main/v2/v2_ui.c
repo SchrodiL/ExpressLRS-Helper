@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "nvs.h"
@@ -23,10 +24,75 @@
 #include "ota_wifi.h"
 
 #include "qrcodegen.h"
+#include "v2_anim.h"
+#include "v2_assets.h"
 #include "v2_bridge.h"
 #include "v2_config.h"
 #include "v2_display.h"
+#include "v2_image.h"
 #include "v2_key.h"
+#include "v2_theme.h"
+
+/*
+ * The theme owns the palette, but this file historically painted with the
+ * constants from v2_display.h. Re-point the palette macros at the theme
+ * accessors so every existing call site keeps its name and gains theme
+ * support. v2_display.h still defines the stock values, which v2_theme.c
+ * installs as its defaults, so an absent theme renders exactly as before.
+ *
+ * G1/G2/G4 have no theme slot: they are the hairline separators and secondary
+ * text, derived from the text-dim colour so they follow the palette instead of
+ * fighting it. GREEN is a one-off "success" colour and is not in the palette.
+ *
+ * Everything here is a function call in a value position. That is safe because
+ * no colour macro appears in a static initialiser, a case label, sizeof, or the
+ * address-of operator anywhere in this file (checked exhaustively).
+ */
+#undef V2_BG
+#undef V2_PANEL
+#undef V2_WHITE
+#undef V2_ORANGE
+#undef V2_RED
+#undef V2_G3
+#undef V2_G1
+#undef V2_G2
+#undef V2_G4
+#define V2_BG      v2_theme_color_bg()
+#define V2_PANEL   v2_theme_color_panel()
+#define V2_WHITE   v2_theme_color_text()
+#define V2_ORANGE  v2_theme_color_accent()
+#define V2_RED     v2_theme_color_alert()
+#define V2_G3      v2_theme_color_text_dim()
+
+/*
+ * Dimmed derivations of the theme's dim text colour, in 5/6/5 channels. The
+ * ratios are the stock values against the stock G3, rounded to eighths so the
+ * default palette reproduces (26,26,32) / (60,60,70) / (76,76,88) closely; the
+ * golden framebuffer test is what pins that.
+ */
+/*
+ * Dimmed derivations of the theme's dim text colour, in 5/6/5 channels.
+ *
+ * The ratios are per channel, not one number: the stock G1/G2/G4 were picked
+ * by hand against the stock G3 (128,128,140), so their blue channel scales
+ * differently from red and green. With a single ratio the default palette came
+ * out 1 LSB low in blue (6339 instead of 6340), which is exactly the kind of
+ * "default look is unchanged" claim the tests exist to catch.
+ *
+ * These coefficients reproduce the historical G1/G2/G4 exactly when text_dim is
+ * the stock value, and still scale sensibly for a custom palette.
+ */
+static v2_color_t theme_dim(int nr, int ng, int nb)
+{
+    const v2_color_t c = v2_theme_color_text_dim();
+    const unsigned r = (unsigned)((c >> 11) & 0x1Fu) * (unsigned)nr / 256u;
+    const unsigned g = (unsigned)((c >> 5) & 0x3Fu) * (unsigned)ng / 256u;
+    const unsigned b = (unsigned)(c & 0x1Fu) * (unsigned)nb / 256u;
+    return (v2_color_t)((r << 11) | (g << 5) | b);
+}
+#define V2_G1      theme_dim(48, 48, 64)
+#define V2_G2      theme_dim(121, 121, 121)
+#define V2_G4      theme_dim(152, 152, 168)
 
 static const char *TAG = "ui";
 
@@ -43,6 +109,18 @@ static const char *TAG = "ui";
 // the reference geometry scaled by ~1.5 and rounded to the 5x7 font grid.
 #define HDR_H   20
 
+/*
+ * Scenes, indexed the way the theme indexes them: a theme entry names a scene
+ * by its position in this enum, so V2_THEME_SCENE_COUNT must match. The
+ * cross-check below fails the build when a scene is added here without
+ * widening the theme.
+ *
+ * SC_DASH, SC_LINK, SC_SCOPE and SC_HOPS are still drawn but unreachable:
+ * handle_key from SC_DEVICE maps LEFT/RIGHT to the quick carousel, CENTER to
+ * SC_MODEL, DOWN to SC_BINDING and UP to SC_PROFILE, so no path leads to
+ * them. The theme's page order therefore drives the quick carousel pages
+ * (quick_page_step), not these four.
+ */
 typedef enum {
     SC_DEVICE = 0,
     SC_MODEL,
@@ -76,6 +154,10 @@ typedef enum {
     MODE_CONFIRM_EXIT_SETUP,
     MODE_CONFIRM_OTA,
 } mode_confirm_kind_t;
+
+/* The theme scene table has room for every scene id the firmware can show. */
+_Static_assert(SC_ABOUT + 1 <= V2_THEME_SCENE_COUNT,
+               "theme scene table must cover the scene_t enum");
 
 typedef struct {
     bool monitor;
@@ -234,15 +316,154 @@ typedef struct {
 
 static ui_state_t s;
 
-static void draw_scene(void);
+/* -1 none, 0 "BLE CONFIG OFF", 1 "BLE CONFIG ON"; written by the BLE task. */
+static volatile int8_t s_ble_notify_pending = -1;
+
+// One decoded 240x135 frame of palette indices, allocated from the heap the
+// first time a scene maps a background. A static array would overflow
+// dram0_0_seg by ~4.5 KB; the runtime heap has ~100 KB from _heap_start, so
+// the plan's 32.4 KB budget fits here without touching the static image.
+static uint8_t *s_bg_indices;
+static int16_t s_bg_entry = -1;   // scene_bg value currently decoded, -1 = none
+static int16_t s_bg_bad = -1;     // scene_bg value that already failed, -1 = none
+static bool s_bg_active;
+
+// The theme's scene_bg value is one byte and names an asset in one of two
+// namespaces. v2_assets_find() counts entries per type, so without a namespace
+// bit the same ordinal would name both the Nth image and the Nth animation and
+// the editor could not express "image 3 here, animation 0 there":
+//
+//   0xFF          no background (the built-in default)
+//   0x00 .. 0x7F  the Nth static image entry
+//   0x80 | n      the Nth animation entry, n in 0x00 .. 0x7F
+//
+// s_bg_entry and s_bg_bad above are keyed on that full, unmasked value, so an
+// image and an animation that share an ordinal never share a cache slot or a
+// failure latch.
+
+// Animation state, shared with the static path above: the same index buffer,
+// the same decode latch and the same s_bg_entry marker. s_bg_frame is the frame
+// of the clip currently in the buffer, so a clip costs one decode per frame
+// change and nothing while the index holds still. s_bg_t0 is the clip's start,
+// re-armed whenever the scene changes so a new clip begins at frame 0.
+// s_bg_animating records that the last paint_background() blitted a live frame;
+// the UI loop's strip-only fast paths honour it so a clip never freezes.
+static int32_t s_bg_frame = -1;   // animation frame currently decoded, -1 = none
+static uint32_t s_bg_t0;          // now_ms() when the current clip started
+static int16_t s_bg_scene = -1;   // scene s_bg_t0 belongs to, -1 = none
+static bool s_bg_animating;       // an animation frame was painted last time
+
 static void draw_stredit(void);
+/* ELRS header bar: used by the diagnostic pages defined above the ELRS block. */
+static void elrs_header(const char *title, const char *right, bool live);
+
+/*
+ * Forward declarations for the ELRS-style pages. They are defined before
+ * draw_device but use helpers declared further down, so the prototypes come
+ * first.
+ */
+static const char *quick_label(int row);
+static void quick_row_value(int row, char *out, size_t n);
+static void draw_scene(void);
 static bool tlm_fresh(bool valid, TickType_t tick);
+static const char *crsf_power_text(uint8_t power);
 
 // ---------------------------------------------------------------- helpers
 
 static uint32_t now_ms(void)
 {
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+/*
+ * Motion profile from the theme (v3 payload). Every animation duration runs
+ * through motion_dur(), and every progress curve through motion_curve():
+ * speed is a percentage (100 = original timing) and curve 0 keeps each
+ * animation's own easing while 1..4 apply one global shape to them all.
+ */
+static uint32_t motion_dur(uint32_t ms)
+{
+    const uint32_t speed = v2_theme_anim_speed();
+    if (ms == 0 || speed == 0 || speed == V2_THEME_ANIM_SPEED_DEFAULT) {
+        return ms;
+    }
+    const uint32_t d = (ms * 100u + speed / 2u) / speed;
+    return d == 0 ? 1 : d;
+}
+
+static int motion_curve(int p)
+{
+    if (p <= 0) {
+        return 0;
+    }
+    if (p >= 256) {
+        return 256;
+    }
+    switch (v2_theme_anim_curve()) {
+    case V2_THEME_ANIM_CURVE_LINEAR:
+        return p;
+    case V2_THEME_ANIM_CURVE_IN:
+        return (p * p) >> 8;
+    case V2_THEME_ANIM_CURVE_OUT: {
+        const int q = 256 - p;
+        return 256 - ((q * q) >> 8);
+    }
+    case V2_THEME_ANIM_CURVE_IN_OUT:
+        if (p < 128) {
+            return (p * p) >> 7;
+        } else {
+            const int q = 256 - p;
+            return 256 - ((q * q) >> 7);
+        }
+    default:
+        return p;   /* STANDARD: keep the animation's own easing */
+    }
+}
+
+static int motion_ease(uint32_t el, uint32_t dur)
+{
+    if (dur == 0 || el >= dur) {
+        return 256;
+    }
+    return motion_curve((int)((el * 256u) / dur));
+}
+
+/* Eased dissolve stage 0..steps-1. STANDARD keeps the original linear math. */
+static int motion_stage(uint32_t el, uint32_t dur, int steps)
+{
+    if (steps <= 0 || dur == 0) {
+        return 0;
+    }
+    if (el >= dur) {
+        return steps - 1;
+    }
+    int stage;
+    if (v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD) {
+        stage = (int)((el * (uint32_t)steps) / dur);
+    } else {
+        stage = (motion_ease(el, dur) * steps) >> 8;
+    }
+    if (stage >= steps) {
+        stage = steps - 1;
+    }
+    return stage;
+}
+
+/* Remaining slide offset (span px down to 0) for row/chip transitions. */
+static int motion_slide_left(int span, uint32_t el, uint32_t dur)
+{
+    if (dur == 0 || el >= dur) {
+        return 0;
+    }
+    if (v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD) {
+        return span - (int)(((uint32_t)span * el) / dur);
+    }
+    return (int)(((uint32_t)span * (256u - (uint32_t)motion_ease(el, dur))) >> 8);
+}
+
+static int motion_hatch_phase(uint32_t now)
+{
+    return (int)(now / motion_dur(V2_UI_HATCH_STEP_MS));
 }
 
 static bool time_due(uint32_t now, uint32_t deadline)
@@ -493,7 +714,7 @@ static void particle_capture(void)
                                                    : LCD_V_RES - y;
         for (int tx = 0; tx < DISS_COLS; tx++) {
             s_effect.part_idx[ty][tx] = part_pal_index(
-                v2_display_block_color(tx * PART_CELL, y, PART_CELL, h));
+                v2_display_block_fg(tx * PART_CELL, y, PART_CELL, h, V2_BG));
         }
     }
 }
@@ -552,6 +773,7 @@ static void particle_render(bool assemble, int t)
             } else if (p > 256) {
                 p = 256;
             }
+            p = motion_curve(p);
             const int ease = (p * (512 - p)) >> 8;   // 0..256, ease-out
             const int x0 = tx * PART_CELL;
             int x;
@@ -588,8 +810,10 @@ static void particle_render(bool assemble, int t)
 static bool particle_frame(uint32_t now)
 {
     const uint32_t el = now - s.particle_start_ms;
+    const uint32_t dissolve_ms = motion_dur(V2_UI_PARTICLE_DISSOLVE_MS);
+    const uint32_t assemble_ms = motion_dur(V2_UI_PARTICLE_ASSEMBLE_MS);
     if (!s.particle_assemble) {
-        if ((int32_t)(el - V2_UI_PARTICLE_DISSOLVE_MS) >= 0) {
+        if ((int32_t)(el - dissolve_ms) >= 0) {
             // outgoing page is gone: render the incoming page, capture its
             // tiles and start the reassembly pass on the same frame
             s.particle_assemble = true;
@@ -602,20 +826,20 @@ static bool particle_frame(uint32_t now)
             s.last_full_ms = now;
             return true;
         }
-        const int t = (int)((el * PART_T_SPAN) / V2_UI_PARTICLE_DISSOLVE_MS);
+        const int t = (int)((el * PART_T_SPAN) / dissolve_ms);
         particle_render(false, t);
         v2_display_flush();
         s.last_full_ms = now;
         return true;
     }
-    if ((int32_t)(el - V2_UI_PARTICLE_ASSEMBLE_MS) >= 0) {
+    if ((int32_t)(el - assemble_ms) >= 0) {
         s.particle_active = false;
         draw_scene();
         v2_display_flush();
         s.last_full_ms = now;
         return false;
     }
-    const int t = (int)((el * PART_T_SPAN) / V2_UI_PARTICLE_ASSEMBLE_MS);
+    const int t = (int)((el * PART_T_SPAN) / assemble_ms);
     particle_render(true, t);
     v2_display_flush();
     s.last_full_ms = now;
@@ -961,9 +1185,90 @@ static void draw_corner_brackets(void)
     v2_display_vline(LCD_H_RES - m - 1, LCD_V_RES - m - arm, arm, V2_G2);
 }
 
+/*
+ * Perceived brightness, used only to pick a readable foreground for the ELRS
+ * header. The theme's six slots do not include an "on panel" colour: the light
+ * ELRS palette puts dark ink in `text` (for the page) and dark blue in `panel`
+ * (for the header), so painting header text with `text` gives a 1.6:1 contrast
+ * that is unreadable. Choosing between the two candidate foregrounds by
+ * contrast works for both the classic dark palette and a light one.
+ */
+static int elrs_luma(v2_color_t c)
+{
+    const int r = (int)((c >> 11) & 0x1Fu) * 255 / 31;
+    const int g = (int)((c >> 5) & 0x3Fu) * 255 / 63;
+    const int b = (int)(c & 0x1Fu) * 255 / 31;
+    return (r * 3 + g * 6 + b) / 10;
+}
+
+static v2_color_t elrs_on_panel(void)
+{
+    const v2_color_t p = v2_theme_color_panel();
+    const v2_color_t a = v2_theme_color_text();
+    const v2_color_t b = v2_theme_color_bg();
+    int da = elrs_luma(a) - elrs_luma(p);
+    int db = elrs_luma(b) - elrs_luma(p);
+    if (da < 0) da = -da;
+    if (db < 0) db = -db;
+    return da >= db ? a : b;
+}
+
+/* Blend two RGB565 colours by weight/256 of `a`. Used for the selection band, so
+ * it works as a light tint on a light page and a dark tint on a dark one. */
+static v2_color_t elrs_blend(v2_color_t a, v2_color_t b, int weight)
+{
+    const unsigned w = (weight < 0) ? 0u : (weight > 256 ? 256u : (unsigned)weight);
+    const unsigned ar = (a >> 11) & 0x1Fu, ag = (a >> 5) & 0x3Fu, ab = a & 0x1Fu;
+    const unsigned br = (b >> 11) & 0x1Fu, bg = (b >> 5) & 0x3Fu, bb = b & 0x1Fu;
+    const unsigned r = (ar * w + br * (256u - w)) >> 8;
+    const unsigned g = (ag * w + bg * (256u - w)) >> 8;
+    const unsigned bl = (ab * w + bb * (256u - w)) >> 8;
+    return (v2_color_t)((r << 11) | (g << 5) | bl);
+}
+
+/*
+ * 0..span triangle wave over `period` ms. Integer-only, so a device and the
+ * simulator advance the ELRS ambient animations in exact agreement. This is the
+ * shape behind every breathing tint and the gliding header highlight.
+ */
+static int elrs_tri(uint32_t now, uint32_t period, int span)
+{
+    if (period == 0) {
+        return 0;
+    }
+    period = motion_dur(period);
+    const uint32_t half = period / 2;
+    if (half == 0) {
+        return 0;
+    }
+    uint32_t ph = now % period;
+    if (ph >= half) {
+        ph = period - ph;
+    }
+    if (v2_theme_anim_curve() == V2_THEME_ANIM_CURVE_STANDARD) {
+        return (int)((ph * (uint32_t)span) / half);
+    }
+    const int p = (int)((ph * 256u) / half);
+    return (motion_curve(p) * span) >> 8;
+}
+
 static void draw_toast(void)
 {
     if (s.toast[0] == '\0' || time_due(now_ms(), s.toast_until)) {
+        return;
+    }
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        /*
+         * The ELRS layout owns the bottom of the screen with tiles or a hero
+         * block, and the classic toast bar covered 15 of 26 tile rows and the
+         * whole <PAGE> hint. A transient message takes over the header bar
+         * instead, which nothing else depends on for that second. Text colour
+         * is chosen for contrast against the panel: accent-on-panel is fine in
+         * the classic palette but weak on the ELRS dark-blue header.
+         */
+        v2_display_fill(0, 0, LCD_H_RES, 19, V2_PANEL);
+        v2_display_hline(0, 19, LCD_H_RES, V2_ORANGE);
+        v2_display_text_center(6, s.toast, 1, elrs_on_panel());
         return;
     }
     v2_display_fill(0, LCD_V_RES - 18, LCD_H_RES, 18, V2_PANEL);
@@ -971,6 +1276,170 @@ static void draw_toast(void)
     v2_display_text_center(LCD_V_RES - 13, s.toast, 1, V2_ORANGE);
 }
 
+// ---------------------------------------------------------------- background
+
+// Thin wrappers over the theme, kept so the call sites below and the failure
+// latch they feed stay as they are. 0xFF still means "this scene has no
+// background", 0 still means "no dim".
+static uint8_t scene_bg_placeholder(const scene_t scene)
+{
+    return v2_theme_scene_bg((uint8_t)scene);
+}
+
+static uint8_t scene_dim_placeholder(const scene_t scene)
+{
+    return v2_theme_scene_dim((uint8_t)scene);
+}
+
+/*
+ * Decode and paint the current frame of an animation entry into the shared
+ * background buffer. The decode is skipped while the computed frame index is
+ * still the one in the buffer, and a failed decode latches s_bg_bad so a
+ * corrupt clip costs one attempt instead of one per redraw.
+ *
+ * key is the full unmasked scene_bg value, not the ordinal handed to
+ * v2_assets_find(), so an image and an animation sharing an ordinal stay in
+ * separate cache slots.
+ */
+static void paint_animation(const v2_asset_entry_t *e, uint8_t key)
+{
+    if (s_bg_indices == NULL) {
+        s_bg_indices = heap_caps_malloc(LCD_H_RES * LCD_V_RES,
+                                        MALLOC_CAP_8BIT);
+        if (s_bg_indices == NULL) {
+            return;
+        }
+        s_bg_entry = -1;
+        s_bg_frame = -1;
+    }
+
+    const uint16_t frame =
+        v2_anim_frame_for(e->fps_x10, now_ms() - s_bg_t0, e->frame_count);
+
+    if (s_bg_entry != (int16_t)key || s_bg_frame != (int32_t)frame) {
+        if (!v2_anim_decode(e, frame, s_bg_indices, LCD_H_RES * LCD_V_RES)) {
+            s_bg_entry = -1;
+            s_bg_frame = -1;
+            s_bg_bad = (int16_t)key;
+            return;
+        }
+        s_bg_entry = (int16_t)key;
+        s_bg_frame = (int32_t)frame;
+    }
+
+    const uint16_t *palette = v2_image_palette(e);
+    if (palette == NULL) {
+        s_bg_entry = -1;
+        s_bg_frame = -1;
+        s_bg_bad = (int16_t)key;
+        return;
+    }
+
+    v2_image_blit_dim(s_bg_indices, e->width, e->height, palette, 0, 0,
+                      scene_dim_placeholder(s.scene));
+    s_bg_active = true;
+    s_bg_animating = true;
+}
+
+/*
+ * Paint the scene backdrop before the page draws its own content. The decoded
+ * frame lives on the heap: a 32.4 KB array in .bss overflows dram0_0_seg by
+ * about 4.5 KB, while the runtime heap has ~100 KB from _heap_start. Lazy
+ * allocation means a device with no background mapped never pays for it. A
+ * missing or undecodable image leaves s_bg_active false so the page clears
+ * itself as before; a failed entry is latched in s_bg_bad, so a corrupt asset
+ * costs one decode attempt rather than one per frame.
+ *
+ * The theme's scene_bg value picks the namespace: 0xFF is no background,
+ * 0x00..0x7F names the Nth static image and 0x80 | n names the Nth animation.
+ * The two lookups are mutually exclusive and the cache key is the full
+ * unmasked value, so an image and an animation with the same ordinal never
+ * collide in s_bg_entry or in the s_bg_bad latch.
+ *
+ * An animation reuses that one buffer and that one latch, so a device never
+ * holds two decoded frames. No timer is added: the frame index is a pure
+ * function of the clock the redraw already reads.
+ */
+static void paint_background(void)
+{
+    v2_display_clear(V2_BG);
+    s_bg_active = false;
+    s_bg_animating = false;
+
+    // A new scene restarts its clip at frame 0. s.scene is assigned from many
+    // call sites (scene_slide, go_home, the monitor pager, the menu handlers),
+    // so the change is caught here instead of at each of them.
+    if (s_bg_scene != (int16_t)s.scene) {
+        s_bg_scene = (int16_t)s.scene;
+        s_bg_t0 = now_ms();
+    }
+
+    const uint8_t value = scene_bg_placeholder(s.scene);
+    if (value == 0xFF || !v2_assets_ready()) {
+        return;
+    }
+
+    if (s_bg_bad == (int16_t)value) {
+        return;                 // already known bad; don't retry every frame
+    }
+    if (s_bg_entry != (int16_t)value) {
+        s_bg_bad = -1;          // new value: allow a fresh attempt
+    }
+
+    // Animation namespace: 0x80 | ordinal. A value that names an animation
+    // never falls back to an image - the two ordinals mean different assets.
+    if ((value & 0x80u) != 0u) {
+        const v2_asset_entry_t *anim =
+            v2_assets_find(V2_ASSET_ANIM, (uint16_t)(value & 0x7Fu));
+        if (anim != NULL && v2_anim_usable(anim)) {
+            paint_animation(anim, value);
+        }
+        return;
+    }
+
+    // Image namespace: 0x00 .. 0x7F.
+    const v2_asset_entry_t *e = v2_assets_find(V2_ASSET_IMAGE, value);
+    if (e == NULL) {
+        return;
+    }
+
+    if (s_bg_indices == NULL) {
+        s_bg_indices = heap_caps_malloc(LCD_H_RES * LCD_V_RES,
+                                        MALLOC_CAP_8BIT);
+        if (s_bg_indices == NULL) {
+            return;
+        }
+        s_bg_entry = -1;
+    }
+
+    if (s_bg_entry != (int16_t)value) {
+        if (!v2_image_decode(e, s_bg_indices, LCD_H_RES * LCD_V_RES)) {
+            s_bg_entry = -1;
+            s_bg_bad = (int16_t)value;
+            return;
+        }
+        s_bg_entry = (int16_t)value;
+    }
+
+    const uint16_t *palette = v2_image_palette(e);
+    if (palette == NULL) {
+        s_bg_entry = -1;
+        s_bg_bad = (int16_t)value;
+        return;
+    }
+
+    v2_image_blit_dim(s_bg_indices, e->width, e->height, palette, 0, 0,
+                      scene_dim_placeholder(s.scene));
+    s_bg_active = true;
+}
+
+// Page draw functions clear the framebuffer unless the background already did.
+static void clear_page(void)
+{
+    if (!s_bg_active) {
+        v2_display_clear(V2_BG);
+    }
+}
 // ---------------------------------------------------------------- device page
 
 static int16_t find_param_by_name(const char *needle)
@@ -1311,6 +1780,604 @@ static void format_baud(char *buf, size_t len, uint32_t baud)
     }
 }
 
+/*
+ * ============================ ELRS style =================================
+ *
+ * An optional look modelled on the official ExpressLRS radio tool: a header
+ * bar, a light page, dark labels on the left and values in accent-coloured
+ * chips on the right, with warnings in the alert colour.
+ *
+ * It is a separate draw path, not a variant of the classic one: the layout
+ * differs enough that sharing primitives would make both harder to read. Every
+ * reachable scene has an ELRS form: device, quick and model were the first
+ * three, the submenus (bind, keypad, profiles, WiFi, BLE, OTA, menu, value
+ * editor, string editor) follow the same header/row/hint idiom, and the
+ * diagnostic pages keep their bodies but take the ELRS header bar.
+ * v2_theme_ui_style() selects between the layouts.
+ *
+ * Measured constraint that shapes every constant here: the built-in font
+ * advances 12 px per character at scale 1 (builtin_advance returns 2 * 6), so a
+ * 240 px row holds ~19 characters. The official layout is 480 px wide with a
+ * proportional font and does not fit; labels are kept short and the value
+ * column is capped.
+ */
+#define ELRS_HDR_H 19
+#define ELRS_ROW_H 15
+#define ELRS_ROW_TOP 22
+#define ELRS_LABEL_X 6
+#define ELRS_VALUE_RIGHT 232
+
+/* A hairline separator, dim enough to read as a rule rather than a border. */
+static void elrs_rule(int y)
+{
+    v2_display_hline(6, y, LCD_H_RES - 12, V2_G1);
+}
+
+#define ELRS_SWEEP_W 40
+#define ELRS_SWEEP_MS 2400
+
+/*
+ * The header's activity highlight: a short bar that glides left to right and
+ * back along the bottom edge of the header. It runs on every ELRS page whether
+ * or not a module is linked, so the screen never looks frozen. The title sits
+ * in rows 3..16 and the right label in 7..13, leaving rows 17..18 free.
+ */
+static void elrs_header_sweep(uint32_t now)
+{
+    const int travel = LCD_H_RES - ELRS_SWEEP_W;
+    const int x = elrs_tri(now, ELRS_SWEEP_MS, travel);
+    const v2_color_t core = elrs_blend(elrs_on_panel(), V2_ORANGE, 110);
+    const v2_color_t tail = elrs_blend(V2_ORANGE, V2_PANEL, 140);
+    v2_display_fill(x, ELRS_HDR_H - 2, 10, 2, tail);
+    v2_display_fill(x + 10, ELRS_HDR_H - 2, ELRS_SWEEP_W - 20, 2, core);
+    v2_display_fill(x + ELRS_SWEEP_W - 10, ELRS_HDR_H - 2, 10, 2, tail);
+}
+
+static void elrs_header(const char *title, const char *right, bool live)
+{
+    const uint32_t now = now_ms();
+    v2_display_fill(0, 0, LCD_H_RES, ELRS_HDR_H, V2_PANEL);
+    const v2_color_t ink = elrs_on_panel();
+    int x = ELRS_LABEL_X;
+    if (live) {
+        /* a small "connected" pip, as the tool shows next to the device name;
+         * it breathes between dim and full green so a live link looks alive */
+        const int breath = elrs_tri(now, 1200, 256);
+        v2_display_fill(x, 6, 7, 7,
+                        elrs_blend(V2_GREEN, V2_PANEL, 120 + (breath * 136) / 256));
+        x += 11;
+    }
+    v2_display_text(x, 3, title, 2, ink);
+    if (right && right[0]) {
+        v2_display_text_right(234, 7, right, 1, ink);
+    }
+    elrs_header_sweep(now);
+}
+
+/*
+ * Four ascending signal bars with a brightness crest that climbs through them:
+ * each bar brightens and fades in turn, so the wave reads as live traffic
+ * rather than a blinking dot. The classic page has the antenna arc sweep, which
+ * the ELRS layout has no room for.
+ */
+static void elrs_signal_bars(int x, int y_base, uint32_t now)
+{
+    const v2_color_t lit = elrs_on_panel();
+    const v2_color_t panel = v2_theme_color_panel();
+    for (int i = 0; i < 4; i++) {
+        const int h = 4 + i * 3;
+        int ph = (int)((now / 80u + (uint32_t)i * 3u) % 24u);
+        if (ph > 12) {
+            ph = 24 - ph;
+        }
+        /* dim enough to read as "unlit" at 0, full ink at the crest */
+        const int w = 88 + (ph * 168) / 12;
+        v2_display_fill(x + i * 6, y_base - h, 4, h, elrs_blend(lit, panel, w));
+    }
+}
+
+/*
+ * One list row. The selected row gets the tool's treatment: a tinted band and
+ * an outlined chip around the value. While a value is being edited the chip is
+ * filled instead of outlined, so the screen says "you are editing" (the classic
+ * page uses an inverted chip plus a flowing hatch for the same thing).
+ *
+ * A value wider than the column is cut with a trailing ".." rather than
+ * silently, because a value that ends in "N" and one cut from "NORMAL" look
+ * alike otherwise.
+ */
+static void elrs_row(int y, const char *label, const char *value, bool selected,
+                     bool editing, int vdx)
+{
+    if (selected) {
+        /* Band starts at y, not y-1: y-1 is the separator rule of the row above,
+         * and painting over it made selected rows lose their top divider. The
+         * tint breathes slowly; the chip outline stays solid so the selection
+         * never becomes ambiguous. */
+        const int breath = elrs_tri(now_ms(), 2800, 28);
+        v2_display_fill(2, y, LCD_H_RES - 4, ELRS_ROW_H - 1,
+                        elrs_blend(V2_ORANGE, V2_BG, 28 + breath));
+    }
+    /*
+     * Label ink is the theme text colour for both selected and unselected rows.
+     * The dim colour reads at only ~3.3:1 on the light ELRS page, and the
+     * official tool uses full-contrast labels anyway.
+     */
+    v2_display_text(ELRS_LABEL_X, y + 2, label, 1, V2_WHITE);
+
+    /*
+     * The value column starts where the label ends, so a long label cannot be
+     * overlapped by its value. 6 px of gap keeps them visually separate.
+     */
+    const int label_w = v2_display_text_width(label, 1);
+    const int min_x = ELRS_LABEL_X + label_w + 6;
+
+    char text[24];
+    snprintf(text, sizeof(text), "%s", value);
+    const int room = ELRS_VALUE_RIGHT - min_x;
+    int max_chars = room / 12;
+    if (max_chars < 1) {
+        max_chars = 1;
+    }
+    if ((int)strlen(text) > max_chars) {
+        text[max_chars] = '\0';
+        if (max_chars >= 3) {
+            text[max_chars - 1] = '.';
+            text[max_chars - 2] = '.';
+        }
+    }
+
+    const int vw = v2_display_text_width(text, 1);
+    int vx = ELRS_VALUE_RIGHT - vw + vdx;
+    if (vx < min_x) vx = min_x;
+    if (vx + vw > 236) vx = 236 - vw;
+    if (selected) {
+        int rx = vx - 4;
+        int rw = vw + 8;
+        if (rx < 2) {
+            rw += rx - 2;
+            rx = 2;
+        }
+        if (rx + rw > 236) {
+            rw = 236 - rx;
+        }
+        v2_display_fill(rx, y, rw, ELRS_ROW_H - 3,
+                        editing ? elrs_blend(V2_ORANGE, V2_BG,
+                                             148 + elrs_tri(now_ms(), 900, 108))
+                                : V2_ORANGE);
+        if (editing) {
+            /* inverted chip that breathes: the ELRS counterpart of the classic
+             * page's flowing hatch stripes */
+            v2_display_text(vx, y + 2, text, 1, V2_BG);
+        } else {
+            v2_display_fill(rx + 2, y + 2, rw - 4, ELRS_ROW_H - 7, V2_BG);
+            v2_display_text(vx, y + 2, text, 1, V2_ORANGE);
+        }
+    } else {
+        v2_display_text(vx, y + 2, text, 1, V2_ORANGE);
+    }
+}
+
+/* Three outlined tiles along the bottom, captions centred by measurement. */
+static void elrs_tiles(const char *a, const char *b, const char *c)
+{
+    const int y = 106;
+    const int h = 26;
+    const int w = 74;
+    static const int xs[3] = { 4, 83, 162 };
+    const char *labels[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        v2_display_fill(xs[i], y, w, h, V2_BG);
+        v2_display_rect(xs[i], y, w, h, V2_ORANGE);
+        /*
+         * Measure, then centre, and shrink to scale 1 only if it fits. A tile is
+         * 74 px and a character is 12 px, so 6 characters (70 px) is the limit;
+         * text_clip would silently truncate to "TX..." instead.
+         */
+        int tw = v2_display_text_width(labels[i], 1);
+        if (tw > w - 4) {
+            /* Too wide for this tile: shorten rather than overflow the border. */
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%.6s", labels[i]);
+            tw = v2_display_text_width(buf, 1);
+            int tx = xs[i] + (w - tw) / 2;
+            if (tx < xs[i] + 2) tx = xs[i] + 2;
+            v2_display_text(tx, y + 9, buf, 1, V2_ORANGE);
+        } else {
+            int tx = xs[i] + (w - tw) / 2;
+            v2_display_text(tx, y + 9, labels[i], 1, V2_ORANGE);
+        }
+    }
+}
+
+/* Bottom hint line on the ELRS pages: dim captions flush left and right, on the
+ * row the quick page already uses for <PAGE>. Submenu pages name the real keys
+ * here (OK RUN / < BACK), so the action on screen matches what the stick does. */
+static void elrs_hint(const char *left, const char *right)
+{
+    if (left && left[0]) {
+        v2_display_text(6, 124, left, 1, V2_G4);
+    }
+    if (right && right[0]) {
+        v2_display_text_right(234, 124, right, 1, V2_G4);
+    }
+}
+
+#define ELRS_ROW_Y(n) (ELRS_ROW_TOP + (n) * ELRS_ROW_H)
+
+/*
+ * An ELRS action tile: the treatment a selected row's value chip gets (accent
+ * outline over a breathing band, accent text), a plain hairline box when not
+ * selected, and a pulsing accent fill while `active` (the action is running:
+ * binding, applying). Used on the few pages whose choices are buttons rather
+ * than list rows.
+ */
+static void elrs_button(int x, int y, int w, int h, const char *label, int scale,
+                        bool selected, bool active)
+{
+    const uint32_t now = now_ms();
+    const int tw = v2_display_text_width(label, scale);
+    const int tx = x + (w - tw) / 2;
+    const int ty = y + (h - 7 * scale) / 2;
+    if (active) {
+        v2_display_fill(x, y, w, h,
+                        elrs_blend(V2_ORANGE, V2_BG,
+                                   148 + elrs_tri(now, 900, 108)));
+        v2_display_text(tx, ty, label, scale, V2_BG);
+    } else if (selected) {
+        v2_display_fill(x, y, w, h,
+                        elrs_blend(V2_ORANGE, V2_BG,
+                                   28 + elrs_tri(now, 2800, 28)));
+        v2_display_rect(x, y, w, h, V2_ORANGE);
+        v2_display_text(tx, ty, label, scale, V2_ORANGE);
+    } else {
+        v2_display_rect(x, y, w, h, V2_G1);
+        v2_display_text(tx, ty, label, scale, V2_WHITE);
+    }
+}
+
+/* Short, fixed captions for the six quick pages, in the tool's idiom. */
+static const char *elrs_quick_tag(int page)
+{
+    switch (page) {
+    case 0: return "RF LINK";
+    case 1: return "RF POWER";
+    case 2: return "RF MODE";
+    case 3: return "VTX";
+    case 4: return "WIFI/BLE";
+    case 5: return "BACKPACK";
+    default: return "RF";
+    }
+}
+
+/* One-word ELRS link state shared by the monitor pages. */
+static const char *elrs_monitor_state(bool *active)
+{
+    const bool fresh = s.elrs.valid &&
+        (TickType_t)(xTaskGetTickCount() - s.elrs.last_tick) <
+            pdMS_TO_TICKS(3000);
+    if (!fresh) {
+        *active = false;
+        return "UNCONNECTED";
+    }
+    if (s.elrs.armed) {
+        *active = true;
+        return "ARMED";
+    }
+    if (s.elrs.model_mismatch) {
+        *active = true;
+        return "MISMATCH";
+    }
+    if (s.elrs.connected) {
+        *active = true;
+        return "CONNECTED";
+    }
+    *active = false;
+    return "UNCONNECTED";
+}
+
+static const char *elrs_monitor_state_short(bool *active)
+{
+    const char *st = elrs_monitor_state(active);
+    if (strcmp(st, "ARMED") == 0) {
+        return "ARMED";
+    }
+    if (strcmp(st, "MISMATCH") == 0) {
+        return "MISM";
+    }
+    if (strcmp(st, "CONNECTED") == 0) {
+        return "LINK";
+    }
+    return "OFF";
+}
+
+/*
+ * Forwarding-mode home page in the ELRS idiom: the bridge's live numbers as
+ * rows (RSSI, LQ, TX power, battery) with the model id and link state in the
+ * tile strip.
+ */
+static void draw_monitor_device_elrs(void)
+{
+    clear_page();
+    const bool ok = s.status.connected;
+    const bool live = ok && link_fresh();
+    const char *name = (ok && s.status.device_name[0]) ? s.status.device_name
+                                                       : "NO MODULE";
+    char head[24];
+    snprintf(head, sizeof(head), "%.10s", name);
+    elrs_header(head, ok ? s.rf_band : "NO LINK", ok);
+
+    char value[24];
+    const unsigned rssi = (unsigned)(s.link.active_antenna == 0
+                                         ? s.link.uplink_rssi1
+                                         : s.link.uplink_rssi2);
+    if (live && rssi > 0) {
+        snprintf(value, sizeof(value), "-%u", rssi);
+    } else {
+        strcpy(value, "---");
+    }
+    elrs_row(ELRS_ROW_Y(0), "RSSI", value, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(0) + ELRS_ROW_H - 1);
+
+    if (live) {
+        snprintf(value, sizeof(value), "%u", (unsigned)s.link.uplink_lq);
+    } else {
+        strcpy(value, "---");
+    }
+    elrs_row(ELRS_ROW_Y(1), "LQ", value, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(1) + ELRS_ROW_H - 1);
+
+    if (live && s.link.tx_power <= 8) {
+        snprintf(value, sizeof(value), "%s", crsf_power_text(s.link.tx_power));
+    } else {
+        strcpy(value, "--");
+    }
+    elrs_row(ELRS_ROW_Y(2), "Power", value, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(2) + ELRS_ROW_H - 1);
+
+    const bool batt_ok = ok &&
+                         tlm_fresh(s.tlm.battery.valid, s.tlm.battery.last_tick);
+    if (batt_ok) {
+        const int16_t dv = s.tlm.battery.voltage_dv;
+        const int av = dv < 0 ? -(int)dv : (int)dv;
+        snprintf(value, sizeof(value), "%s%d.%dV", dv < 0 ? "-" : "", av / 10,
+                 av % 10);
+    } else {
+        strcpy(value, "--");
+    }
+    elrs_row(ELRS_ROW_Y(3), "Battery", value, false, false, 0);
+
+    char model[8];
+    if (ok) {
+        snprintf(model, sizeof(model), "%02u",
+                 (unsigned)(crsf_driver_get_model_id() % 64));
+    } else {
+        strcpy(model, "--");
+    }
+    bool active = false;
+    elrs_tiles("MODEL", model, elrs_monitor_state_short(&active));
+}
+
+/*
+ * Device page: the tool's "configuration" screen. Device name and link state
+ * in the header, the settings that matter at a glance as rows, model id in the
+ * tile strip so it stays reachable.
+ *
+ * No antenna icon here: the classic page draws one, and it would overlap the
+ * Antenna row this layout puts in the same place.
+ */
+static void draw_device_elrs(void)
+{
+    if (s.monitor) {
+        draw_monitor_device_elrs();
+        return;
+    }
+    clear_page();
+    const bool ok = s.status.connected;
+    /* Name-matched rows come from the parameter cache. After a disconnect the
+     * firmware resets that cache but the ids stay set, and param_get() still
+     * returns a zeroed slot, which printed "0" instead of "--". */
+    const bool have_params = ok && crsf_params_is_loaded(MODULE_ID);
+
+    char right[24];
+    if (ok) {
+        snprintf(right, sizeof(right), "%s", s.rf_band);
+    } else {
+        strcpy(right, "NO LINK");
+    }
+    const char *name = (ok && s.status.device_name[0]) ? s.status.device_name : "NO MODULE";
+    /* The header is 19 px tall and holds scale 2 text; a long name is clipped
+     * by the same rule the classic page uses. */
+    char head[24];
+    snprintf(head, sizeof(head), "%.10s", name);
+    elrs_header(head, right, ok);
+    if (ok) {
+        elrs_signal_bars(152, 16, now_ms());
+    }
+
+    char rate[24] = "--";
+    char power[24] = "--";
+    char tlm[24] = "--";
+    char ant[24] = "--";
+    crsf_param_field_t f;
+    if (have_params && s.id_rate >= 0 &&
+        crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.id_rate, &f))
+        param_value_text(&f, rate, sizeof(rate));
+    if (have_params && s.id_power >= 0 &&
+        crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.id_power, &f))
+        param_value_text(&f, power, sizeof(power));
+    if (have_params && s.id_tlm >= 0 &&
+        crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)s.id_tlm, &f))
+        param_value_text(&f, tlm, sizeof(tlm));
+    if (s.rf_ant < 5) {
+        static const char *const ants[] = { "Single", "AntDiv", "TrueDiv", "Gemini", "GemX" };
+        strcpy(ant, ants[s.rf_ant]);
+    }
+
+    elrs_row(ELRS_ROW_TOP, "Rate", rate, true, false, 0);
+    elrs_rule(ELRS_ROW_TOP + ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + ELRS_ROW_H, "Power", power, false, false, 0);
+    elrs_rule(ELRS_ROW_TOP + 2 * ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + 2 * ELRS_ROW_H, "Telem", tlm, false, false, 0);
+    elrs_rule(ELRS_ROW_TOP + 3 * ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + 3 * ELRS_ROW_H, "Antenna", ant, false, false, 0);
+
+    /* Model id as a tile, so it is visible without opening the model page. */
+    char model[8];
+    if (ok) {
+        snprintf(model, sizeof(model), "%02u", (unsigned)(crsf_driver_get_model_id() % 64));
+    } else {
+        strcpy(model, "--");
+    }
+    /* "TX Pwr" not "TX Power": a tile is 74 px, which is 6 characters, and
+     * "%.6s" cut "TX Power" to the mid-word fragment "TX Pow". */
+    elrs_tiles("TX Pwr", "VTX", model);
+    draw_toast();
+}
+
+/*
+ * Quick page: the tool's per-category settings page. The three rows are the
+ * same ones the classic carousel shows, plus the selected value repeated large
+ * underneath, which is how the tool presents the control being changed.
+ */
+static void draw_quick_elrs(void)
+{
+    clear_page();
+    const int rows = s.quick_rows;
+    if (rows <= 0) {
+        s.hatch_w = 0;
+        elrs_header(elrs_quick_tag(s.quick_page), "", false);
+        draw_toast();
+        return;
+    }
+
+    char right[16];
+    if (s.quick_edit) {
+        strcpy(right, "EDIT");
+    } else {
+        snprintf(right, sizeof(right), "%d/%d", s.quick_page + 1, 6);
+    }
+    elrs_header(elrs_quick_tag(s.quick_page), right, false);
+
+    const int sel = s.quick_sel >= 0 && s.quick_sel < rows ? s.quick_sel : 0;
+
+    /* Up to three rows fit above the hero block; the selected row is always
+     * kept in the visible window, because a 135 px panel cannot scroll. */
+    const int visible = rows < 3 ? rows : 3;
+    int first = sel - 1;
+    if (first < 0) first = 0;
+    if (first + visible > rows) first = rows - visible;
+
+    /* UP/DOWN row slide and LEFT/RIGHT chip slide: the same timing the classic
+     * carousel uses, so a row change or a value change reads as movement rather
+     * than a jump. */
+    int rdy = 0;
+    const uint32_t val_dur = motion_dur(V2_UI_VAL_MS);
+    const int row_el = (int)(now_ms() - s.quick_sel_ms);
+    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < (int32_t)val_dur &&
+        s.quick_sel_from != s.quick_sel) {
+        const int span = 40;
+        rdy = s.quick_row_dir * motion_slide_left(span, (uint32_t)row_el, val_dur);
+    }
+    int vdx = 0;
+    const int val_el = (int)(now_ms() - s.quick_val_ms);
+    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < (int32_t)val_dur) {
+        const int span = 26;
+        vdx = s.quick_val_dir * motion_slide_left(span, (uint32_t)val_el, val_dur);
+    }
+
+    for (int i = 0; i < visible; i++) {
+        const int row = first + i;
+        char val[24];
+        /*
+         * No temporary s.quick_sel mutation here: quick_row_value() already
+         * compares its row argument against s.quick_sel to decide which row
+         * shows the pending edit value. Setting s.quick_sel = row made every
+         * row take the edit branch while editing.
+         */
+        quick_row_value(row, val, sizeof(val));
+        const int y = ELRS_ROW_TOP + i * ELRS_ROW_H + rdy;
+        const bool is_sel = (row == sel);
+        elrs_row(y, quick_label(row), val, is_sel, is_sel && s.quick_edit,
+                 is_sel ? vdx : 0);
+        if (i + 1 < visible) {
+            elrs_rule(y + ELRS_ROW_H - 1);
+        }
+    }
+
+    /*
+     * Hero block: the selected control, repeated large. It starts at y=70 so the
+     * box ends above the <PAGE> hint (y=124), and the value is clipped at the
+     * box edge: a 23-character option name otherwise ran to x=283.
+     */
+    char big[24];
+    quick_row_value(sel, big, sizeof(big));
+
+    int scale = 4;
+    while (scale > 1 && v2_display_text_width(big, scale) > LCD_H_RES - 28) {
+        scale--;
+    }
+    const int text_h = 7 * scale;
+    const int hy = 70;
+    const int box_h = text_h + 18;
+    v2_display_fill(6, hy, LCD_H_RES - 12, box_h, V2_BG);
+    /* while editing, the hero frame pulses: the static border was too quiet
+     * a cue next to the classic page's flowing hatch stripes */
+    v2_display_rect(6, hy, LCD_H_RES - 12, box_h,
+                    s.quick_edit
+                        ? elrs_blend(V2_ORANGE, V2_BG,
+                                     148 + elrs_tri(now_ms(), 900, 108))
+                        : V2_G1);
+    v2_display_text(10, hy + 4, quick_label(sel), 1, V2_G3);
+    v2_display_text_clip(10 + vdx, hy + 14, LCD_H_RES - 8, big, scale, V2_ORANGE);
+
+    if (s.quick_edit) {
+        /* LEFT/RIGHT adjust the value here, not the page: say so */
+        elrs_hint("HOLD < BACK", "OK SAVE");
+    } else {
+        v2_display_text_right(234, 124, "<PAGE>", 1, V2_G4);
+    }
+    draw_toast();
+}
+
+/*
+ * Model page: two rows (id and match) in the same idiom, with the id shown
+ * large because that is the value being changed most often.
+ */
+static void draw_model_elrs(void)
+{
+    clear_page();
+    elrs_header("Model", s.model_edit ? "EDIT" : "", s.status.connected);
+
+    char id[8];
+    snprintf(id, sizeof(id), "%02u", (unsigned)s.model_sel);
+    const bool id_sel = s.model_row == 0;
+
+    elrs_row(ELRS_ROW_TOP, "ID", id, id_sel, s.model_edit && id_sel, 0);
+    elrs_rule(ELRS_ROW_TOP + ELRS_ROW_H - 1);
+    elrs_row(ELRS_ROW_TOP + ELRS_ROW_H, "Match", s.mm_opt ? "ON" : "OFF",
+             !id_sel, s.model_edit && !id_sel, 0);
+
+    /*
+     * The id repeated large, placed between the rows (ending y=51) and the
+     * tile strip (starting y=106): box y=58..99, label at 61, id (scale 4,
+     * 28 px tall) at 70..97. At scale 5 the digits reached y=116 and the tiles
+     * painted over their bottom third.
+     */
+    v2_display_fill(6, 58, LCD_H_RES - 12, 42, V2_BG);
+    v2_display_rect(6, 58, LCD_H_RES - 12, 42,
+                    id_sel ? (s.model_edit
+                                  ? elrs_blend(V2_ORANGE, V2_BG,
+                                               148 + elrs_tri(now_ms(), 900, 108))
+                                  : V2_ORANGE)
+                           : V2_G1);
+    v2_display_text(12, 61, "MODEL ID", 1, V2_G3);
+    v2_display_text(12, 70, id, 4, id_sel ? V2_ORANGE : V2_WHITE);
+
+    elrs_tiles(id_sel ? "ID" : "Match", "Send", "Back");
+    draw_toast();
+}
+
 // Split a device name into at most max_lines rows of max_chars characters.
 static int wrap_name(const char *name, int max_chars, char out[][24], int max_lines)
 {
@@ -1376,7 +2443,11 @@ static const char *crsf_power_text(uint8_t power)
 
 static void draw_device(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_device_elrs();
+        return;
+    }
+    clear_page();
     const bool module_ok = s.status.connected;
 
     // No header bar: the name block owns the top of the screen.
@@ -1455,7 +2526,7 @@ static void draw_device(void)
         v2_display_text(100, label_y, "ANT", 1, V2_G3);
         if (module_ok) {
             draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
-                              (int)((now_ms() / V2_UI_ANT_STEP_MS) % 3));
+                              (int)((now_ms() / motion_dur(V2_UI_ANT_STEP_MS)) % 3));
         } else {
             v2_display_fill(100, 86, 32, 2, V2_WHITE);   // "--" placeholder
         }
@@ -1678,9 +2749,365 @@ static void fmt_rssi(uint8_t v, bool fresh, char *out, size_t len)
     }
 }
 
+/* ---- telemetry pages in the ELRS idiom ---------------------------------- */
+
+static void draw_tlm_link_elrs(void)
+{
+    clear_page();
+    const bool fresh = link_fresh();
+    elrs_header("Link stats", "1/6", fresh);
+
+    /* uplink / downlink LQ as two accent-framed hero numbers */
+    char num[16];
+    for (int i = 0; i < 2; i++) {
+        const int x = 4 + i * 118;
+        const int w = 112;
+        const int lq = fresh ? (i == 0 ? (int)s.link.uplink_lq
+                                       : (int)s.link.downlink_lq)
+                             : -1;
+        v2_display_fill(x, 22, w, 44, V2_BG);
+        v2_display_rect(x, 22, w, 44, lq >= 0 ? V2_ORANGE : V2_G1);
+        v2_display_text(x + 5, 25, i == 0 ? "UPLINK" : "DOWNLINK", 1, V2_G3);
+        if (lq >= 0) {
+            snprintf(num, sizeof(num), "%d", lq);
+        } else {
+            strcpy(num, "---");
+        }
+        v2_display_text(x + 5, 35, num, 4, lq >= 0 ? V2_ORANGE : V2_G3);
+        v2_display_text_right(x + w - 6, 44, "LQ", 1, V2_G3);
+        draw_segbar(x + 5, 59, w - 10, 4, lq, 10, V2_ORANGE);
+    }
+
+    char a1[8], a2[8], dr[8], usn[8], dsn[8];
+    fmt_rssi(s.link.uplink_rssi1, fresh, a1, sizeof(a1));
+    fmt_rssi(s.link.uplink_rssi2, fresh, a2, sizeof(a2));
+    fmt_rssi(s.link.downlink_rssi, fresh, dr, sizeof(dr));
+    if (fresh) {
+        snprintf(usn, sizeof(usn), "%+d", (int)s.link.uplink_snr);
+        snprintf(dsn, sizeof(dsn), "%+d", (int)s.link.downlink_snr);
+    } else {
+        strcpy(usn, "---");
+        strcpy(dsn, "---");
+    }
+    char pair[32];
+    snprintf(pair, sizeof(pair), "%s / %s", a1, a2);
+    elrs_row(72, "A1/A2", pair, false, false, 0);
+    elrs_rule(72 + ELRS_ROW_H - 1);
+    snprintf(pair, sizeof(pair), "%s %s/%s", dr, usn, dsn);
+    elrs_row(87, "RSSI", pair, false, false, 0);
+    elrs_rule(87 + ELRS_ROW_H - 1);
+    if (fresh) {
+        snprintf(pair, sizeof(pair), "%u / %s", (unsigned)s.link.rf_mode,
+                 crsf_power_text(s.link.tx_power));
+    } else {
+        strcpy(pair, "---");
+    }
+    elrs_row(102, "Mode", pair, false, false, 0);
+    elrs_hint("LR PAGE", "UP ABOUT");
+    draw_toast();
+}
+
+static void draw_tlm_battery_elrs(void)
+{
+    clear_page();
+    const crsf_battery_t *b = &s.tlm.battery;
+    const bool fresh = tlm_fresh(b->valid, b->last_tick);
+    elrs_header("Battery", "2/6", fresh);
+    char val[32];
+
+    if (fresh) {
+        fmt_signed_deci(b->voltage_dv, "V", val, sizeof(val));
+    } else {
+        strcpy(val, "---");
+    }
+    elrs_row(ELRS_ROW_Y(0), "Voltage", val, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(0) + ELRS_ROW_H - 1);
+
+    if (fresh && b->remaining_pct <= 100) {
+        snprintf(val, sizeof(val), "%u%%", (unsigned)b->remaining_pct);
+    } else {
+        strcpy(val, "--");
+    }
+    elrs_row(ELRS_ROW_Y(1), "Remain", val, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(1) + ELRS_ROW_H - 1);
+
+    const crsf_cells_t *c = &s.tlm.cells;
+    const bool cfresh = tlm_fresh(c->valid, c->last_tick) && c->cell_count > 0;
+    if (cfresh) {
+        snprintf(val, sizeof(val), "%uS", (unsigned)c->cell_count);
+    } else {
+        strcpy(val, "---");
+    }
+    elrs_row(ELRS_ROW_Y(2), "Cells", val, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(2) + ELRS_ROW_H - 1);
+
+    if (fresh) {
+        fmt_signed_deci(b->current_da, "A", val, sizeof(val));
+    } else {
+        strcpy(val, "---");
+    }
+    elrs_row(ELRS_ROW_Y(3), "Current", val, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(3) + ELRS_ROW_H - 1);
+
+    if (fresh) {
+        snprintf(val, sizeof(val), "%lu mAh", (unsigned long)b->capacity_mah);
+    } else {
+        strcpy(val, "---");
+    }
+    elrs_row(ELRS_ROW_Y(4), "Used", val, false, false, 0);
+
+    const int pct = (fresh && b->remaining_pct <= 100)
+                        ? (int)b->remaining_pct
+                        : -1;
+    draw_segbar(6, 102, 228, 6, pct, 10,
+                (pct >= 0 && pct <= 20) ? V2_RED : V2_ORANGE);
+    elrs_hint("LR PAGE", "UP ABOUT");
+    draw_toast();
+}
+
+static void draw_tlm_channels_elrs(void)
+{
+    clear_page();
+    const bool fresh =
+        s.mon.channels_valid && tlm_fresh(true, s.mon.channels_tick);
+    elrs_header("Channels", "3/6", fresh);
+
+    if (s.ch_numeric) {
+        char buf[8];
+        for (int idx = 0; idx < CRSF_CHANNELS_COUNT; idx++) {
+            const int col = idx % 4;
+            const int row = idx / 4;
+            const int x = 6 + col * 58;
+            const int y = 24 + row * 22;
+            snprintf(buf, sizeof(buf), "CH%d", idx + 1);
+            v2_display_text(x, y + 4, buf, 1, V2_G3);
+            if (fresh) {
+                snprintf(buf, sizeof(buf), "%u", (unsigned)s.mon.channels[idx]);
+            } else {
+                strcpy(buf, "---");
+            }
+            v2_display_text_right(x + 50, y, buf, 2,
+                                  fresh ? V2_ORANGE : V2_G3);
+        }
+        elrs_hint("LR PAGE", "OK BARS");
+        draw_toast();
+        return;
+    }
+
+    /* 16 vertical bars: 16 * 12 + 15 * 2 = 222 px, centred (x = 9..230). */
+    const int top = 24;
+    const int h = 84;
+    const int w = 12;
+    const int gap = 2;
+    const int x0 = 9;
+    for (int i = 0; i < CRSF_CHANNELS_COUNT; i++) {
+        const int x = x0 + i * (w + gap);
+        v2_display_fill(x, top, w, h, V2_G1);
+        if (fresh) {
+            int v = (int)s.mon.channels[i];
+            if (v < 172) {
+                v = 172;
+            }
+            if (v > 1811) {
+                v = 1811;
+            }
+            const int pct = (v - 172) * 100 / (1811 - 172);
+            const int fh = (pct * h + 50) / 100;
+            if (fh > 0) {
+                v2_display_fill(x, top + h - fh, w, fh, V2_ORANGE);
+            }
+        }
+        char num[4];
+        snprintf(num, sizeof(num), "%d", i + 1);
+        const int nw = v2_display_text_width_stretch(num, 1);
+        v2_display_text_stretch(x + (w - nw) / 2, 111, num, 1, 1, V2_G3);
+    }
+    elrs_hint("LR PAGE", "OK VALUES");
+    draw_toast();
+}
+
+static void draw_tlm_gps_elrs(void)
+{
+    clear_page();
+    const crsf_gps_t *g = &s.tlm.gps;
+    const bool fresh = tlm_fresh(g->valid, g->last_tick);
+    elrs_header("GPS", "4/6", fresh);
+    char buf[32];
+
+    if (fresh) {
+        fmt_coord(g->latitude, buf, sizeof(buf));
+    } else {
+        strcpy(buf, "---");
+    }
+    elrs_row(ELRS_ROW_Y(0), "Latitude", buf, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(0) + ELRS_ROW_H - 1);
+    if (fresh) {
+        fmt_coord(g->longitude, buf, sizeof(buf));
+    } else {
+        strcpy(buf, "---");
+    }
+    elrs_row(ELRS_ROW_Y(1), "Longitude", buf, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(1) + ELRS_ROW_H - 1);
+
+    const int cols[4] = { 6, 62, 122, 180 };
+    static const char *const labs[4] = { "SAT", "ALT", "SPD", "HDG" };
+    for (int i = 0; i < 4; i++) {
+        v2_display_text(cols[i], 56, labs[i], 1, V2_G3);
+    }
+    if (fresh) {
+        snprintf(buf, sizeof(buf), "%u", (unsigned)g->satellites);
+        v2_display_text(cols[0], 66, buf, 2, V2_ORANGE);
+        snprintf(buf, sizeof(buf), "%dm", (int)g->altitude - 1000);
+        v2_display_text_clip(cols[1], 66, cols[2] - 2, buf, 2, V2_ORANGE);
+        snprintf(buf, sizeof(buf), "%u.%u", (unsigned)(g->groundspeed / 10),
+                 (unsigned)(g->groundspeed % 10));
+        v2_display_text_clip(cols[2], 66, cols[3] - 2, buf, 2, V2_ORANGE);
+        unsigned hdg = ((unsigned)g->heading + 50) / 100;
+        if (hdg >= 360) {
+            hdg %= 360;
+        }
+        snprintf(buf, sizeof(buf), "%03u", hdg);
+        v2_display_text(cols[3], 66, buf, 2, V2_ORANGE);
+    } else {
+        for (int i = 0; i < 4; i++) {
+            v2_display_text(cols[i], 66, "---", 2, V2_G3);
+        }
+    }
+
+    elrs_rule(90);
+    const crsf_gps_time_t *t = &s.tlm.gps_time;
+    if (tlm_fresh(t->valid, t->last_tick)) {
+        char date[16], time[16];
+        snprintf(date, sizeof(date), "%04d-%02u-%02u", (int)t->year,
+                 (unsigned)t->month, (unsigned)t->day);
+        snprintf(time, sizeof(time), "%02u:%02u:%02u", (unsigned)t->hour,
+                 (unsigned)t->minute, (unsigned)t->second);
+        v2_display_text(6, 98, date, 2, V2_G3);
+        v2_display_text_right(234, 98, time, 2, V2_ORANGE);
+    } else {
+        v2_display_text_center(98, "NO GPS TIME", 1, V2_G3);
+    }
+    elrs_hint("LR PAGE", "UP ABOUT");
+    draw_toast();
+}
+
+static void draw_tlm_attitude_elrs(void)
+{
+    clear_page();
+    const crsf_attitude_t *a = &s.tlm.attitude;
+    const bool afresh = tlm_fresh(a->valid, a->last_tick);
+    elrs_header("Attitude", "5/6", afresh);
+    char buf[16];
+    const char *labels[3] = { "Pitch", "Roll", "Yaw" };
+    const int16_t vals[3] = { a->pitch, a->roll, a->yaw };
+    for (int i = 0; i < 3; i++) {
+        const int y = 24 + i * 22;
+        v2_display_text(6, y + 4, labels[i], 1, V2_WHITE);
+        if (afresh) {
+            fmt_angle_deg(vals[i], buf, sizeof(buf));
+        } else {
+            strcpy(buf, "---");
+        }
+        v2_display_text_right(234, y, buf, 2, afresh ? V2_ORANGE : V2_G3);
+        if (i < 2) {
+            elrs_rule(y + 18);
+        }
+    }
+
+    const crsf_flight_mode_t *m = &s.tlm.flight_mode;
+    const bool mfresh = tlm_fresh(m->valid, m->last_tick);
+    char mode[20];
+    bool has_mode = false;
+    if (mfresh) {
+        strncpy(mode, m->mode, sizeof(mode) - 1);
+        mode[sizeof(mode) - 1] = '\0';
+        size_t ml = strlen(mode);
+        while (ml > 0 && (mode[ml - 1] == ' ' || mode[ml - 1] == '\r' ||
+                          mode[ml - 1] == '\n')) {
+            mode[--ml] = '\0';
+        }
+        has_mode = ml > 0;
+    }
+    const int by = 92;
+    v2_display_fill(6, by, LCD_H_RES - 12, 26, V2_BG);
+    v2_display_rect(6, by, LCD_H_RES - 12, 26, mfresh ? V2_ORANGE : V2_G1);
+    v2_display_text(10, by + 3, "FLIGHT MODE", 1, V2_G3);
+    v2_display_text_clip(10, by + 12, LCD_H_RES - 8, has_mode ? mode : "---", 2,
+                         has_mode ? V2_ORANGE : V2_G3);
+    elrs_hint("LR PAGE", "UP ABOUT");
+    draw_toast();
+}
+
+static void draw_tlm_monitor_elrs(void)
+{
+    clear_page();
+    const bool module_ok = s.status.connected;
+    const bool efresh = elrs_status_fresh();
+    elrs_header("Monitor", "6/6", module_ok);
+    char pair[48];
+
+    if (module_ok && s.status.device_info_ready) {
+        snprintf(pair, sizeof(pair), "ONLINE %u.%u.%u",
+                 (unsigned)s.status.fw_major, (unsigned)s.status.fw_minor,
+                 (unsigned)s.status.fw_revision);
+    } else {
+        strcpy(pair, module_ok ? "ONLINE" : "OFFLINE");
+    }
+    elrs_row(ELRS_ROW_Y(0), "Device", pair, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(0) + ELRS_ROW_H - 1);
+
+    bool active = false;
+    const char *st = elrs_monitor_state(&active);
+    elrs_row(ELRS_ROW_Y(1), "RX link", st, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(1) + ELRS_ROW_H - 1);
+
+    char mid[8];
+    if (module_ok) {
+        snprintf(mid, sizeof(mid), "%02u",
+                 (unsigned)(crsf_driver_get_model_id() % 64));
+    } else {
+        strcpy(mid, "--");
+    }
+    if (efresh) {
+        snprintf(pair, sizeof(pair), "%s %u/%u", mid,
+                 (unsigned)s.elrs.pkts_good, (unsigned)s.elrs.pkts_bad);
+    } else {
+        snprintf(pair, sizeof(pair), "%s ---", mid);
+    }
+    elrs_row(ELRS_ROW_Y(2), "Model", pair, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(2) + ELRS_ROW_H - 1);
+
+    snprintf(pair, sizeof(pair), "%lu %lu/s",
+             (unsigned long)s.mon.radio_frames, (unsigned long)s.radio_fps);
+    elrs_row(ELRS_ROW_Y(3), "Radio", pair, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(3) + ELRS_ROW_H - 1);
+
+    snprintf(pair, sizeof(pair), "%lu %lu/s",
+             (unsigned long)s.mon.module_frames, (unsigned long)s.module_fps);
+    elrs_row(ELRS_ROW_Y(4), "Module", pair, false, false, 0);
+    elrs_rule(ELRS_ROW_Y(4) + ELRS_ROW_H - 1);
+
+    char ar[12], am[12], last[28];
+    fmt_age_ticks(s.mon.last_radio_tick, ar, sizeof(ar));
+    fmt_age_ticks(s.mon.last_module_tick, am, sizeof(am));
+    snprintf(last, sizeof(last), "R %s M %s", ar, am);
+    elrs_row(ELRS_ROW_Y(5), "Last", last, false, false, 0);
+
+    char crc[24];
+    snprintf(crc, sizeof(crc), "CRC %lu  OTH %lu",
+             (unsigned long)s.mon.crc_errors,
+             (unsigned long)s.mon.other_frames);
+    elrs_hint(crc, "LR PAGE");
+    draw_toast();
+}
+
 static void draw_tlm_link(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_tlm_link_elrs();
+        return;
+    }
+    clear_page();
     tlm_header("LINK STATS", 0);
 
     const bool fresh = link_fresh();
@@ -1769,7 +3196,11 @@ static void draw_tlm_link(void)
 
 static void draw_tlm_battery(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_tlm_battery_elrs();
+        return;
+    }
+    clear_page();
     tlm_header("BATTERY", 1);
 
     const crsf_battery_t *b = &s.tlm.battery;
@@ -1906,7 +3337,11 @@ static void draw_tlm_channels_values(bool fresh)
 
 static void draw_tlm_channels(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_tlm_channels_elrs();
+        return;
+    }
+    clear_page();
     tlm_header("CHANNELS", 2);
 
     const bool fresh =
@@ -1921,7 +3356,11 @@ static void draw_tlm_channels(void)
 
 static void draw_tlm_gps(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_tlm_gps_elrs();
+        return;
+    }
+    clear_page();
     tlm_header("GPS", 3);
 
     const crsf_gps_t *g = &s.tlm.gps;
@@ -1988,7 +3427,11 @@ static void draw_tlm_gps(void)
 
 static void draw_tlm_attitude(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_tlm_attitude_elrs();
+        return;
+    }
+    clear_page();
     tlm_header("ATTITUDE", 4);
 
     const crsf_attitude_t *a = &s.tlm.attitude;
@@ -2030,7 +3473,11 @@ static void draw_tlm_attitude(void)
 
 static void draw_tlm_monitor(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_tlm_monitor_elrs();
+        return;
+    }
+    clear_page();
     tlm_header("MONITOR", 5);
 
     const bool module_ok = s.status.connected;
@@ -2348,6 +3795,40 @@ static int16_t quick_def_id(const quick_param_def_t *def)
     return id;
 }
 
+/*
+ * Slot shown at a row position of the current quick page. Without a theme
+ * (v2_theme_quick_row_count() == 0) the rows keep the order of the page's
+ * definition table, so slot == position and the page is exactly what it is
+ * today. A theme lists the slots it wants in its own order; a position whose
+ * entry is absent (0xFF) or names a slot this page does not have drops out.
+ *
+ * The mapping is applied once, where the rows are built: every consumer -
+ * the value text, the draw path, the edit and save paths, the row stepping -
+ * reads s.quick_row_slot[], which then holds the slot the user actually sees,
+ * so a value edit always writes the row on screen.
+ */
+static int quick_row_slot_for(int page, int pos)
+{
+    if (v2_theme_quick_row_count() == 0) {
+        return pos;
+    }
+    if (pos < 0 || pos >= V2_THEME_MAX_QUICK) {
+        return -1;
+    }
+    int ndefs = 0;
+    (void)quick_page_defs(page, &ndefs);
+    const uint8_t slot = v2_theme_quick_row_at((uint8_t)pos);
+    if (slot == V2_THEME_NO_BG || (int)slot >= ndefs) {
+        return -1;
+    }
+    return (int)slot;
+}
+
+static int quick_row_slot_at(int pos)
+{
+    return quick_row_slot_for(s.quick_page, pos);
+}
+
 // A page is offered only when the module exposes at least one of its
 // parameters (VTX folder, WiFi folder, Backpack folder, BLE Joystick).
 static bool quick_page_available(int page)
@@ -2357,8 +3838,12 @@ static bool quick_page_available(int page)
     }
     int ndefs = 0;
     const quick_param_def_t *defs = quick_page_defs(page, &ndefs);
-    for (int i = 0; i < ndefs; i++) {
-        if (quick_def_id(&defs[i]) >= 0) {
+    // Availability must follow the theme's row mapping, not the raw definition
+    // table: a page whose every visible position maps to a missing slot has no
+    // rows even though the module does expose some of its parameters.
+    for (int pos = 0; pos < ndefs; pos++) {
+        const int slot = quick_row_slot_for(page, pos);
+        if (slot >= 0 && quick_def_id(&defs[slot]) >= 0) {
             return true;
         }
     }
@@ -2398,7 +3883,12 @@ static void quick_find_params(void)
     // rows always present on their page
     const bool loaded = crsf_params_is_loaded(MODULE_ID);
     int n = 0;
-    for (int i = 0; i < ndefs; i++) {
+    for (int pos = 0; pos < ndefs; pos++) {
+        // the theme may reorder or drop positions; slot == pos without one
+        const int i = quick_row_slot_at(pos);
+        if (i < 0) {
+            continue;
+        }
         bool core = false;
         switch (defs[i].kind) {
         case QK_TELE:
@@ -2445,24 +3935,95 @@ static void quick_goto(int page)
     }
 }
 
+// number of quick pages: 0 (tele/swch) .. 5 (Backpack)
+#define QUICK_PAGE_COUNT 6
+
+/*
+ * Fill seq with the effective quick page order and return its length.
+ *
+ * A theme names the pages it wants, in its order: entries that are not a
+ * quick page and repeats are skipped, and a theme that names no valid page
+ * leaves the built-in order in force. The override applies only when a theme
+ * payload was actually parsed (v2_theme_ready()): the built-in page_order
+ * names the master pages SC_DASH..SC_DEVICE, which are unreachable, and
+ * reading those scene ids as quick page indices would reorder the carousel on
+ * a device that has no theme installed.
+ */
+static int quick_page_seq(int *seq, bool *themed)
+{
+    static const int builtin[QUICK_PAGE_COUNT] = {2, 1, 0, 3, 4, 5};
+    int n = 0;
+    if (v2_theme_ready()) {
+        const uint8_t count = v2_theme_page_count();
+        for (uint8_t i = 0; i < count; i++) {
+            const uint8_t page = v2_theme_page_at(i);
+            if (page >= QUICK_PAGE_COUNT) {
+                continue;       // not a quick page
+            }
+            bool dup = false;
+            for (int k = 0; k < n; k++) {
+                if (seq[k] == (int)page) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                seq[n++] = (int)page;
+            }
+        }
+    }
+    *themed = n > 0;
+    if (n == 0) {
+        for (int i = 0; i < QUICK_PAGE_COUNT; i++) {
+            seq[i] = builtin[i];
+        }
+        n = QUICK_PAGE_COUNT;
+    }
+    return n;
+}
+
 // page order: 2 (band/rate/antenna) -> 1 (power) -> 0 (tele/swch) ->
-// 3 (VTX) -> 4 (WiFi) -> 5 (Backpack); pages the module does not offer are
-// skipped, -1 means stepping past either end (back to the device page)
+// 3 (VTX) -> 4 (WiFi) -> 5 (Backpack), or the pages the theme names; pages
+// the module does not offer are skipped, -1 means stepping past either end
+// (back to the device page)
 static int quick_page_step(int current, int dir)
 {
-    static const int order[6] = {2, 1, 0, 3, 4, 5};
-    int pos = dir > 0 ? -1 : 6;
-    for (int i = 0; i < 6; i++) {
-        if (order[i] == current) {
+    int seq[QUICK_PAGE_COUNT];
+    bool themed = false;
+    const int n = quick_page_seq(seq, &themed);
+    int pos = dir > 0 ? -1 : n;
+    for (int i = 0; i < n; i++) {
+        if (seq[i] == current) {
             pos = i;
         }
     }
-    for (int i = pos + dir; i >= 0 && i < 6; i += dir) {
-        if (quick_page_available(order[i])) {
-            return order[i];
+    for (int i = pos + dir; i >= 0 && i < n; i += dir) {
+        if (quick_page_available(seq[i])) {
+            return seq[i];
         }
     }
     return -1;
+}
+
+// A page can turn out empty once the parameter list is known: fall back to
+// the first page the theme asks for, or to today's core page 0 without one.
+static int quick_fallback_page(void)
+{
+    int seq[QUICK_PAGE_COUNT];
+    bool themed = false;
+    const int n = quick_page_seq(seq, &themed);
+    if (!themed) {
+        return 0;
+    }
+    // A theme may list a page the module does not expose (no VTX folder, no
+    // Backpack). Landing on an empty page re-runs quick_goto() on every poll,
+    // so fall back to the first page that actually has rows.
+    for (int i = 0; i < n; i++) {
+        if (quick_page_available(seq[i])) {
+            return seq[i];
+        }
+    }
+    return 0;
 }
 
 // "Max Power" options arrive as bare milliwatts: 1000/2000 read as 1W/2W
@@ -2910,11 +4471,12 @@ static void draw_quick_carousel(int rows)
 
     // UP/DOWN switch: the whole column slides one step in the key's direction
     int rdy = 0;
+    const uint32_t val_dur = motion_dur(V2_UI_VAL_MS);
     const int row_el = (int)(now_ms() - s.quick_sel_ms);
-    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+    if (s.quick_sel_ms != 0 && row_el >= 0 && row_el < (int32_t)val_dur &&
         s.quick_sel_from != s.quick_sel) {
         const int span = 40;
-        rdy = s.quick_row_dir * (span - (span * row_el) / V2_UI_VAL_MS);
+        rdy = s.quick_row_dir * motion_slide_left(span, (uint32_t)row_el, val_dur);
     }
 
     // rail: a tick centred on each grey option, the arrow on the selected one
@@ -2943,7 +4505,7 @@ static void draw_quick_carousel(int rows)
     const int hatch_w = v2_display_text_width(cnt, 1) + 2 +
                         v2_display_text_width(total, 1);
     const int hatch_y = 2 * y_sel - (y_cnt + 6) + rdy;
-    const int phase = s.quick_edit ? (int)(now_ms() / V2_UI_HATCH_STEP_MS) : 0;
+    const int phase = s.quick_edit ? motion_hatch_phase(now_ms()) : 0;
     s.hatch_x = (int16_t)x_text;
     s.hatch_y = (int16_t)hatch_y;
     s.hatch_w = (int16_t)hatch_w;
@@ -2956,9 +4518,9 @@ static void draw_quick_carousel(int rows)
     // option switch: the value chip slides in from the key's direction
     int vdx = 0;
     const int val_el = (int)(now_ms() - s.quick_val_ms);
-    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < V2_UI_VAL_MS) {
+    if (s.quick_val_ms != 0 && val_el >= 0 && val_el < (int32_t)val_dur) {
         const int span = 26;
-        vdx = s.quick_val_dir * (span - (span * val_el) / V2_UI_VAL_MS);
+        vdx = s.quick_val_dir * motion_slide_left(span, (uint32_t)val_el, val_dur);
     }
     const bool inverted = s.quick_edit || quick_row_running(sel);
     quick_fill_round(vx - 5 + vdx, vy - 5 + rdy, vw + 10, vh, 5, V2_ORANGE);
@@ -2976,7 +4538,11 @@ static void draw_quick_carousel(int rows)
 
 static void draw_quick(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_quick_elrs();
+        return;
+    }
+    clear_page();
     // orange rule down the left edge: 6 px in, 4 px clear top and bottom,
     // 1 px wide
     v2_display_fill(6, 4, 1, LCD_V_RES - 8, V2_ORANGE);
@@ -3037,7 +4603,11 @@ static void model_row_value(int row, char *out, size_t len)
 
 static void draw_model(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_model_elrs();
+        return;
+    }
+    clear_page();
     // orange rule down the left edge, as on the settings pages
     v2_display_fill(6, 4, 1, LCD_V_RES - 8, V2_ORANGE);
 
@@ -3092,12 +4662,13 @@ static void draw_model(void)
 
     // UP/DOWN switch: the whole column slides one step in the key's direction
     int rdy = 0;
+    const uint32_t row_dur = motion_dur(V2_UI_VAL_MS);
     const int row_el = (int)(now_ms() - s.model_row_ms);
-    if (s.model_row_ms != 0 && row_el >= 0 && row_el < V2_UI_VAL_MS &&
+    if (s.model_row_ms != 0 && row_el >= 0 && row_el < (int32_t)row_dur &&
         s.model_row_from != (int8_t)s.model_row) {
         const int span = 40;
         const int d = (s.model_row > s.model_row_from) ? 1 : -1;
-        rdy = d * (span - (span * row_el) / V2_UI_VAL_MS);
+        rdy = d * motion_slide_left(span, (uint32_t)row_el, row_dur);
     }
 
     tri_left(16, y_sel + rdy, V2_RED);
@@ -3119,7 +4690,7 @@ static void draw_model(void)
     const int hatch_w = v2_display_text_width(cnt, 1) + 2 +
                         v2_display_text_width(total, 1);
     const int hatch_y = 2 * y_sel - (y_cnt + 6) + rdy;
-    const int phase = s.model_edit ? (int)(now_ms() / V2_UI_HATCH_STEP_MS) : 0;
+    const int phase = s.model_edit ? motion_hatch_phase(now_ms()) : 0;
     s.hatch_x = (int16_t)x_text;
     s.hatch_y = (int16_t)hatch_y;
     s.hatch_w = (int16_t)hatch_w;
@@ -3312,9 +4883,63 @@ static void bind_word_line(int x, int y, int w, const char *t, int scale, v2_col
     v2_display_text(x + (w - v2_display_text_width(t, scale)) / 2, y, t, scale, c);
 }
 
+/*
+ * Bind page in the ELRS idiom: UID (when the module exposes it) as an info
+ * row, then one row per action. A running bind turns its value chip into the
+ * same pulsing accent fill an edited chip uses, and shows RUNNING, so the
+ * screen says the module is busy instead of leaving a still button behind.
+ */
+static void draw_binding_elrs(void)
+{
+    clear_page();
+    const bool uid_ok = module_uid_supported();
+    const int sel = uid_ok ? s.bind_sel : 1;
+    const bool flashing = (int32_t)(now_ms() - s.bind_flash_until) < 0;
+
+    char pos[8] = "";
+    if (uid_ok) {
+        snprintf(pos, sizeof(pos), "%d/2", sel == 0 ? 2 : 1);
+    }
+    elrs_header("Bind", pos, s.status.connected);
+
+    int y = ELRS_ROW_TOP;
+    if (uid_ok) {
+        char hex[20];
+        if (s.status.uid_valid) {
+            snprintf(hex, sizeof(hex), "%02X%02X%02X%02X%02X%02X",
+                     s.status.uid[0], s.status.uid[1], s.status.uid[2],
+                     s.status.uid[3], s.status.uid[4], s.status.uid[5]);
+        } else {
+            strcpy(hex, "------------");
+        }
+        elrs_row(y, "UID", hex, false, false, 0);
+        elrs_rule(y + ELRS_ROW_H - 1);
+        y += ELRS_ROW_H;
+    }
+
+    elrs_row(y, "Bind", flashing ? "RUNNING" : "RUN", sel == 1, flashing, 0);
+    if (uid_ok) {
+        elrs_rule(y + ELRS_ROW_H - 1);
+        elrs_row(y + ELRS_ROW_H, "Phrase", "SET", sel == 0, false, 0);
+    }
+
+    if (flashing) {
+        elrs_hint("", "");
+    } else if (uid_ok && sel == 0) {
+        elrs_hint("HOLD < BACK", "OK SET");
+    } else {
+        elrs_hint("HOLD < BACK", "OK BIND");
+    }
+    draw_toast();
+}
+
 static void draw_binding(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_binding_elrs();
+        return;
+    }
+    clear_page();
     const bool uid_ok = module_uid_supported();
     const int sel = uid_ok ? s.bind_sel : 1;
 
@@ -3345,9 +4970,11 @@ static void draw_binding(void)
         const int ring_to = (sel == 0) ? 124 : 6;
         int ring_x = ring_to;
         const uint32_t el = now_ms() - s.sel_anim_ms;
-        if (s.sel_anim_ms != 0 && (int32_t)(el - V2_UI_SEL_MS) < 0) {
+        const uint32_t sel_dur = motion_dur(V2_UI_SEL_MS);
+        if (s.sel_anim_ms != 0 && (int32_t)(el - sel_dur) < 0) {
             const int ring_from = (s.sel_from == 0) ? 124 : 6;
-            ring_x = ring_from + (ring_to - ring_from) * (int)el / V2_UI_SEL_MS;
+            ring_x = ring_from + (ring_to - ring_from) *
+                                     motion_ease(el, sel_dur) / 256;
         }
         bind_box(ring_x, box_y, 110, box_h, true, false);
         if (flashing) {
@@ -3380,9 +5007,72 @@ static const char *keypad_label(int i)
     return labels[i];
 }
 
+/*
+ * Binding phrase keypad in the ELRS idiom: six boxes for the phrase (the next
+ * one breathes so the cursor is obvious) over a 3 x 4 grid of keys whose
+ * selection uses the pulsing accent fill of an active chip.
+ */
+static void draw_keypad_elrs(void)
+{
+    clear_page();
+    const uint32_t now = now_ms();
+    char right[8];
+    snprintf(right, sizeof(right), "%u/6", (unsigned)s.phrase_len);
+    elrs_header("Phrase", right, false);
+
+    const int sw = 30;
+    const int gap = 6;
+    const int x0 = (LCD_H_RES - (6 * sw + 5 * gap)) / 2;
+    const int sy = 23;
+    const int sh = 18;
+    for (int k = 0; k < 6; k++) {
+        const int x = x0 + k * (sw + gap);
+        const bool filled = k < (int)s.phrase_len;
+        const bool cursor = k == (int)s.phrase_len;
+        if (cursor) {
+            v2_display_fill(x, sy, sw, sh,
+                            elrs_blend(V2_ORANGE, V2_BG,
+                                       30 + elrs_tri(now, 1400, 30)));
+        }
+        v2_display_rect(x, sy, sw, sh, cursor ? V2_ORANGE : V2_G1);
+        char t[2] = { filled ? s.phrase[k] : '-', 0 };
+        const int tw = v2_display_text_width(t, 2);
+        v2_display_text(x + (sw - tw) / 2, sy + (sh - 14) / 2, t, 2,
+                        (filled || cursor) ? V2_ORANGE : V2_G3);
+    }
+
+    const int top = 47;
+    const int kw = 74;
+    const int kh = 16;
+    const int kgap = 2;
+    static const int colx[3] = { 4, 83, 162 };
+    const int pulse = elrs_tri(now, 900, 108);
+    for (int i = 0; i < 12; i++) {
+        const int x = colx[i % 3];
+        const int y = top + (i / 3) * (kh + kgap);
+        const bool sel = (i == s.key_sel);
+        const char *t = keypad_label(i);
+        if (sel) {
+            v2_display_fill(x, y, kw, kh,
+                            elrs_blend(V2_ORANGE, V2_BG, 148 + pulse));
+        } else {
+            v2_display_rect(x, y, kw, kh, V2_G1);
+        }
+        const int tw = v2_display_text_width(t, 2);
+        v2_display_text(x + (kw - tw) / 2, y + (kh - 14) / 2, t, 2,
+                        sel ? V2_BG : V2_WHITE);
+    }
+    elrs_hint("HOLD < BACK", "OK TYPE");
+    draw_toast();
+}
+
 static void draw_keypad(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_keypad_elrs();
+        return;
+    }
+    clear_page();
 
     // six phrase slots on the top strip
     const int adv = 18;
@@ -3451,9 +5141,101 @@ static void keypad_press(void)
     }
 }
 
+/* What the value column of one parameter-menu row shows. */
+static void menu_row_value(int row, char *out, size_t n)
+{
+    const uint8_t id = s.menu_ids[row];
+    if (id == MENU_ID_RELOAD) {
+        snprintf(out, n, "RELOAD");
+        return;
+    }
+    if (id == MENU_ID_BACK) {
+        snprintf(out, n, "< BACK");
+        return;
+    }
+    if (id == MENU_ID_ALL) {
+        snprintf(out, n, "ALL PARAMS");
+        return;
+    }
+    crsf_param_field_t f;
+    if (crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+        const uint8_t t = field_type(&f);
+        if (t == PARAM_FIELD_FOLDER) {
+            snprintf(out, n, "OPEN >");
+        } else if (t == PARAM_FIELD_COMMAND) {
+            snprintf(out, n, "RUN");
+        } else if (t == PARAM_FIELD_STRING) {
+            snprintf(out, n, "%.12s", f.string_value);
+        } else {
+            param_value_text(&f, out, n);
+        }
+    } else {
+        out[0] = '\0';
+    }
+}
+
+/* Parameter browser in the ELRS idiom: a window of rows around the selection,
+ * with an ELRS header naming the folder instead of the classic carousel. */
+static void draw_menu_elrs(void)
+{
+    clear_page();
+    char right[24] = "";
+    if (s.menu_n > 0) {
+        snprintf(right, sizeof(right), "%d/%d", s.menu_sel + 1, s.menu_n);
+    }
+    char title[24] = "Menu";
+    if (s.menu_n == 0) {
+        elrs_header(title, right, s.status.connected);
+        v2_display_text_center(50, s.params_loaded ? "NO PARAMETERS"
+                                                   : "LOADING PARAMS",
+                               2, s.params_loaded ? V2_G3 : V2_ORANGE);
+        elrs_hint("", "OK RELOAD");
+        draw_toast();
+        return;
+    }
+    if (s.menu_dir == MENU_DIR_ALL) {
+        snprintf(title, sizeof(title), "All params");
+    } else if (s.menu_dir != 0) {
+        crsf_param_field_t dirf;
+        if (crsf_params_get_field_snapshot(MODULE_ID, s.menu_dir, &dirf)) {
+            snprintf(title, sizeof(title), "%.13s", dirf.name);
+        }
+    }
+    elrs_header(title, right, s.status.connected);
+
+    const int visible = s.menu_n < 4 ? s.menu_n : 4;
+    int first = s.menu_sel - 1;
+    if (first < 0) first = 0;
+    if (first + visible > s.menu_n) first = s.menu_n - visible;
+    for (int i = 0; i < visible; i++) {
+        const int row = first + i;
+        const char *nm = s.menu_names[row];
+        char label[16];
+        if (strlen(nm) > 11) {
+            snprintf(label, sizeof(label), "%.9s..", nm);
+        } else {
+            snprintf(label, sizeof(label), "%.11s", nm);
+        }
+        char value[24];
+        menu_row_value(row, value, sizeof(value));
+        const bool sel = row == s.menu_sel;
+        const int y = ELRS_ROW_Y(i);
+        elrs_row(y, label, value, sel, false, 0);
+        if (i + 1 < visible) {
+            elrs_rule(y + ELRS_ROW_H - 1);
+        }
+    }
+    elrs_hint("LEFT BACK", "OK OPEN");
+    draw_toast();
+}
+
 static void draw_menu(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_menu_elrs();
+        return;
+    }
+    clear_page();
     draw_corner_brackets();
     dotted_vline(4, 8, 118, 2, 4, V2_G1);
 
@@ -3545,9 +5327,156 @@ static void format_edit_value(char *out, size_t n)
     }
 }
 
+/*
+ * Value editor in the ELRS idiom: the field name in the header, the value in a
+ * pulsing accent frame (same "being edited" cue as the quick page's hero), the
+ * neighbouring options dimmed around it and the scale with an accent pointer.
+ */
+static void draw_value_elrs(void)
+{
+    clear_page();
+    const uint32_t now = now_ms();
+    char title[24];
+    snprintf(title, sizeof(title), "%.13s", s.edit_field.name);
+    char right[24] = "";
+    if (s.menu_n > 0) {
+        snprintf(right, sizeof(right), "%d/%d", (int)(s.menu_sel + 1), (int)s.menu_n);
+    }
+    elrs_header(title, right, s.status.connected);
+
+    char val[48];
+    format_edit_value(val, sizeof(val));
+    int scale = 4;
+    if (v2_display_text_width(val, scale) > 210) {
+        scale = 3;
+    }
+    const int hy = 23;
+    const int hero_h = 7 * scale + 16;
+    v2_display_fill(6, hy, LCD_H_RES - 12, hero_h, V2_BG);
+    v2_display_rect(6, hy, LCD_H_RES - 12, hero_h,
+                    elrs_blend(V2_ORANGE, V2_BG, 148 + elrs_tri(now, 900, 108)));
+    const int tw = v2_display_text_width(val, scale);
+    v2_display_text((LCD_H_RES - tw) / 2, hy + (hero_h - 7 * scale) / 2, val,
+                    scale, V2_ORANGE);
+    if (s.edit_field.unit[0]) {
+        const int ux = (LCD_H_RES + tw) / 2 + 6;
+        if (ux + v2_display_text_width(s.edit_field.unit, 1) <= 232) {
+            v2_display_text(ux, hy + hero_h - 7 - 2, s.edit_field.unit, 1,
+                            V2_G3);
+        }
+    }
+
+    const uint8_t type = field_type(&s.edit_field);
+    char left[32] = "";
+    char right_txt[32] = "";
+    int frac = 0;
+    if (type == PARAM_FIELD_SELECT) {
+        const int count = select_count(s.edit_field.values);
+        if (count > 1) {
+            select_option(s.edit_field.values,
+                          (int)((s.edit_sel + count - 1) % count), left,
+                          sizeof(left));
+            select_option(s.edit_field.values,
+                          (int)((s.edit_sel + 1) % count), right_txt,
+                          sizeof(right_txt));
+            frac = (int)s.edit_sel * 100 / (count - 1);
+        }
+    } else if (type == PARAM_FIELD_FLOAT) {
+        snprintf(left, sizeof(left), "%.*f", s.edit_field.decimals,
+                 (double)s.edit_field.float_min);
+        snprintf(right_txt, sizeof(right_txt), "%.*f", s.edit_field.decimals,
+                 (double)s.edit_field.float_max);
+        if (s.edit_field.max > s.edit_field.min) {
+            frac = (int)((int64_t)(s.edit_raw - s.edit_field.min) * 100 /
+                         (s.edit_field.max - s.edit_field.min));
+        }
+    } else if (type != PARAM_FIELD_STRING && type != PARAM_FIELD_COMMAND) {
+        snprintf(left, sizeof(left), "%ld", (long)s.edit_field.min);
+        snprintf(right_txt, sizeof(right_txt), "%ld", (long)s.edit_field.max);
+        if (s.edit_field.max > s.edit_field.min) {
+            frac = (int)((int64_t)(s.edit_raw - s.edit_field.min) * 100 /
+                         (s.edit_field.max - s.edit_field.min));
+        }
+    }
+
+    const int ny = 70;
+    if (left[0]) {
+        v2_display_text_clip(8, ny, 104, left, 2, V2_G3);
+    }
+    if (right_txt[0]) {
+        const int w = v2_display_text_width(right_txt, 2);
+        int x = LCD_H_RES - 8 - w;
+        if (x < 132) {
+            x = 132;
+        }
+        v2_display_text_clip(x, ny, 234, right_txt, 2, V2_G3);
+    }
+    elrs_rule(90);
+
+    const bool is_numeric = (type == PARAM_FIELD_UINT8 || type == PARAM_FIELD_INT8 ||
+                             type == PARAM_FIELD_UINT16 || type == PARAM_FIELD_INT16 ||
+                             type == PARAM_FIELD_UINT32 || type == PARAM_FIELD_INT32 ||
+                             type == PARAM_FIELD_FLOAT);
+    const bool has_scale = (type == PARAM_FIELD_SELECT) || is_numeric;
+    if (has_scale) {
+        if (frac < 0) frac = 0;
+        if (frac > 100) frac = 100;
+        int ofrac = s.edit_orig_frac;
+        if (ofrac < 0) ofrac = 0;
+        if (ofrac > 100) ofrac = 100;
+
+        const int ty_bar = 113;
+        const int head_y = 96;
+        const int line_top = 100;
+        const int tick_top = 104;
+        const int count = (type == PARAM_FIELD_SELECT)
+                              ? select_count(s.edit_field.values)
+                              : 0;
+
+        v2_display_fill(20, ty_bar, 200, 2, V2_G1);
+        const int tick_h = ty_bar - tick_top;
+        if (type == PARAM_FIELD_SELECT && count > 1) {
+            for (int i = 0; i < count; i++) {
+                const int x = 20 + (200 * i) / (count - 1);
+                v2_display_fill(x - 1, tick_top, 2, tick_h, V2_G3);
+            }
+        } else {
+            for (int i = 0; i <= 10; i++) {
+                v2_display_fill(20 + 20 * i - 1, tick_top, 2, tick_h, V2_G3);
+            }
+        }
+
+        int px;
+        int ox;
+        if (type == PARAM_FIELD_SELECT && count > 1) {
+            px = 20 + (200 * (int)s.edit_sel) / (count - 1);
+            ox = 20 + (200 * s.edit_orig_sel) / (count - 1);
+        } else {
+            px = 20 + 200 * frac / 100;
+            ox = 20 + 200 * ofrac / 100;
+        }
+        /* where the module currently has the value */
+        v2_display_fill(ox - 3, head_y, 6, 4, V2_WHITE);
+        /* the accent pointer: line down to the track, triangle beneath */
+        v2_display_fill(px - 2, line_top, 4, ty_bar - line_top, V2_ORANGE);
+        for (int i = 0; i < 6; i++) {
+            v2_display_fill(px - 2 - i, ty_bar + 2 + i, 4 + 2 * i, 1, V2_ORANGE);
+        }
+    } else if (type == PARAM_FIELD_COMMAND) {
+        v2_display_text_center(100, "PRESS OK TO RUN", 1, V2_ORANGE);
+    }
+
+    elrs_hint("HOLD < BACK", "OK SAVE");
+    draw_toast();
+}
+
 static void draw_value(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_value_elrs();
+        return;
+    }
+    clear_page();
     v2_display_text_clip(6, 2, 196, s.edit_field.name, 2, V2_WHITE);
 
     char cnt_cur[12];
@@ -3686,9 +5615,42 @@ static void draw_value(void)
     draw_toast();
 }
 
+/* Bind-in-progress page in the ELRS idiom: header with the elapsed timer, a
+ * breathing title and rings whose bright one travels outward. */
+static void draw_bind_elrs(void)
+{
+    clear_page();
+    const uint32_t now = now_ms();
+    const uint32_t secs = (now - s.scene_ms) / 1000U;
+    char t[16];
+    snprintf(t, sizeof(t), "T+%02lu", (unsigned long)secs);
+    elrs_header("Binding", t, true);
+
+    v2_display_text(8, 42, "BINDING", 3,
+                    elrs_blend(V2_ORANGE, V2_BG, 148 + elrs_tri(now, 900, 108)));
+    const int cx = 180;
+    const int cy = 74;
+    const int ph = (int)((now / 140u) % 4u);
+    for (int i = 0; i < 4; i++) {
+        const int r = 8 + i * 12;
+        const bool hot = ((ph + i) % 4) == 3;
+        draw_circle(cx, cy, r, hot ? V2_ORANGE : V2_G1);
+    }
+    v2_display_fill(cx - 3, cy - 3, 7, 7, V2_ORANGE);
+
+    v2_display_text(8, 86, "put the RX in", 1, V2_G3);
+    v2_display_text(8, 98, "bind mode", 1, V2_G3);
+    elrs_hint("OK HOME", "");
+    draw_toast();
+}
+
 static void draw_bind(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_bind_elrs();
+        return;
+    }
+    clear_page();
     v2_display_fill(8, 16, 6, 6, V2_RED);
     v2_display_text(8, 26, "BINDING", 3, V2_WHITE);
 
@@ -3764,9 +5726,71 @@ static int draw_qr_block(const char *text)
     return qw;
 }
 
+/*
+ * QR block in ELRS colours. The classic version paints the paper with V2_WHITE
+ * and the modules with V2_BG; in the ELRS palette V2_WHITE is the dark ink, so
+ * the code would come out inverted. Pick the lighter of the two for paper here,
+ * so a phone camera always sees dark modules on a light field.
+ */
+static int elrs_draw_qr_block(const char *text, int qx, int qy, int max_px)
+{
+    int qw = max_px;
+    if (qr_prepare(text, 0, 1)) {
+        const int size = qrcodegen_getSize(s_qr_code[0]);
+        const int total = size + 4;
+        int scale = max_px / total;
+        if (scale < 2) {
+            scale = 2;
+        }
+        qw = total * scale;
+        const bool light_bg = elrs_luma(V2_BG) >= elrs_luma(V2_WHITE);
+        const v2_color_t paper = light_bg ? V2_BG : V2_WHITE;
+        const v2_color_t ink = light_bg ? V2_WHITE : V2_BG;
+        v2_display_fill(qx, qy, qw, qw, paper);
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                if (qrcodegen_getModule(s_qr_code[0], x, y)) {
+                    v2_display_fill(qx + (x + 2) * scale, qy + (y + 2) * scale,
+                                    scale, scale, ink);
+                }
+            }
+        }
+    } else {
+        v2_display_text(qx + 2, qy + 24, "QR FAILED", 1, V2_RED);
+    }
+    return qw;
+}
+
+/* Module WiFi hotspot page in the ELRS idiom: QR on the left, the join details
+ * as accent values on the right, OK STOP on the hint row. */
+static void draw_wifi_elrs(void)
+{
+    clear_page();
+    elrs_header("WiFi", "HOTSPOT", s.status.connected);
+
+    const int qw = elrs_draw_qr_block("WIFI:T:WPA;S:ExpressLRS TX;P:expresslrs;;",
+                                      6, 23, 90);
+    const int tx = 6 + qw + 8;
+    int ty = 21;
+    v2_display_text(tx, ty, "SSID", 1, V2_G3);
+    v2_display_text(tx, ty + 9, "ExpressLRS", 2, V2_ORANGE);
+    v2_display_text(tx, ty + 23, "TX", 2, V2_ORANGE);
+    v2_display_text(tx, ty + 41, "PASSWORD", 1, V2_G3);
+    v2_display_text(tx, ty + 50, "expresslrs", 2, V2_ORANGE);
+    v2_display_text(tx, ty + 68, "THEN OPEN", 1, V2_G3);
+    v2_display_text_clip(tx, ty + 77, 234, OTA_WIFI_ADDR, 2, V2_ORANGE);
+
+    elrs_hint("OK STOP", "SCAN TO JOIN");
+    draw_toast();
+}
+
 static void draw_wifi(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_wifi_elrs();
+        return;
+    }
+    clear_page();
 
     const int qx = 6;
     const int qw = draw_qr_block("WIFI:T:WPA;S:ExpressLRS TX;P:expresslrs;;");
@@ -3797,9 +5821,55 @@ static void draw_wifi(void)
 // Idle helper (no RF module): offer the helper's own firmware update
 // hotspot. Same layout as the module WiFi page; the bottom line reports
 // upload progress and the page is locked while an upload runs.
+/* Helper OTA hotspot page in the ELRS idiom, same layout as the module WiFi
+ * page; upload progress fills a slim accent bar over a dim track. */
+static void draw_ota_wifi_elrs(void)
+{
+    clear_page();
+    elrs_header("Update", "HOTSPOT", false);
+
+    const int qw = elrs_draw_qr_block("WIFI:T:WPA;S:" OTA_WIFI_SSID
+                                      ";P:" OTA_WIFI_PASSWORD ";;",
+                                      6, 23, 90);
+    const int tx = 6 + qw + 8;
+    int ty = 21;
+    v2_display_text(tx, ty, "SSID", 1, V2_G3);
+    v2_display_text(tx, ty + 9, "ELRS", 2, V2_ORANGE);
+    v2_display_text(tx, ty + 23, "HELPER", 2, V2_ORANGE);
+    v2_display_text(tx, ty + 41, "PASSWORD", 1, V2_G3);
+    v2_display_text_clip(tx, ty + 50, 234, OTA_WIFI_PASSWORD, 2, V2_ORANGE);
+    v2_display_text(tx, ty + 68, "THEN OPEN", 1, V2_G3);
+    v2_display_text_clip(tx, ty + 77, 234, OTA_WIFI_ADDR, 2, V2_ORANGE);
+
+    if (ota_wifi_done()) {
+        elrs_hint("UPDATE OK", "");
+    } else if (ota_wifi_busy()) {
+        char line[24];
+        const int pct = ota_wifi_percent();
+        if (pct >= 0) {
+            snprintf(line, sizeof(line), "UPDATING %d%%", pct);
+        } else {
+            strcpy(line, "UPDATING");
+        }
+        elrs_hint(line, "");
+        const int fill = pct >= 0 ? (228 * pct) / 100 : 0;
+        v2_display_fill(6, 119, 228, 2, V2_G1);
+        v2_display_fill(6, 119, fill, 2,
+                        elrs_blend(V2_ORANGE, V2_G1,
+                                   120 + elrs_tri(now_ms(), 700, 120)));
+    } else {
+        elrs_hint("OK CLOSE", "");
+    }
+    draw_toast();
+}
+
 static void draw_ota_wifi(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_ota_wifi_elrs();
+        return;
+    }
+    clear_page();
 
     const int qx = 6;
     const int qw = draw_qr_block("WIFI:T:WPA;S:" OTA_WIFI_SSID
@@ -3882,9 +5952,71 @@ static void draw_qr_text_block(const char *text, int x, int y, int block,
     }
 }
 
+/* One QR card in the ELRS palette: light paper, dark modules, so a phone
+ * camera always sees contrast in both the dark classic and the light ELRS
+ * themes. */
+static void elrs_qr_card(const char *text, int slot, int x, int y, int block,
+                         int minver)
+{
+    if (!qr_prepare(text, slot, minver)) {
+        v2_display_fill(x, y, block, block, V2_BG);
+        v2_display_rect(x, y, block, block, V2_RED);
+        const int w = v2_display_text_width("QR ERR", 1);
+        v2_display_text(x + (block - w) / 2, y + block / 2 - 4, "QR ERR", 1,
+                        V2_RED);
+        return;
+    }
+    const int size = qrcodegen_getSize(s_qr_code[slot]);
+    const int total = size + 4;
+    int scale = block / total;
+    if (scale < 1) {
+        scale = 1;
+    }
+    const int qw = total * scale;
+    const int ox = x + (block - qw) / 2;
+    const int oy = y + (block - qw) / 2;
+    const bool light_bg = elrs_luma(V2_BG) >= elrs_luma(V2_WHITE);
+    const v2_color_t paper = light_bg ? V2_BG : V2_WHITE;
+    const v2_color_t ink = light_bg ? V2_WHITE : V2_BG;
+    v2_display_fill(ox, oy, qw, qw, paper);
+    for (int my = 0; my < size; my++) {
+        for (int mx = 0; mx < size; mx++) {
+            if (qrcodegen_getModule(s_qr_code[slot], mx, my)) {
+                v2_display_fill(ox + (mx + 2) * scale, oy + (my + 2) * scale,
+                                scale, scale, ink);
+            }
+        }
+    }
+}
+
+/* About page in the ELRS idiom: the two project QR codes on light cards with
+ * the back hint in the header. */
+static void draw_about_elrs(void)
+{
+    clear_page();
+    elrs_header("About", "DOWN BACK", false);
+    const int block = 90;
+    const int y = 22;
+    const int lx = 20;
+    const int rx = 130;
+    elrs_qr_card(V2_ABOUT_GITHUB_URL, 0, lx, y, block, ABOUT_QR_VERSION);
+    elrs_qr_card(V2_ABOUT_QQ_URL, 1, rx, y, block, ABOUT_QR_VERSION);
+    const char *left = "GITHUB";
+    const char *right = "QQ";
+    v2_display_text(lx + (block - v2_display_text_width(left, 1)) / 2,
+                    y + block + 3, left, 1, V2_G3);
+    v2_display_text(rx + (block - v2_display_text_width(right, 1)) / 2,
+                    y + block + 3, right, 1, V2_G3);
+    draw_toast();
+}
+
 static void draw_about(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_about_elrs();
+        return;
+    }
+    clear_page();
     v2_display_fill(5, 6, 7, 7, V2_ORANGE);
     v2_display_text(16, 2, "ABOUT", 2, V2_WHITE);
     v2_display_text_right(234, 5, "DOWN BACK", 1, V2_G3);
@@ -3962,7 +6094,10 @@ static void pad_pos(uint32_t now, int *dx, int *dy)
     const int d = (int)s.pad_dur;
     const int num = t * t * (3 * d - 2 * t);   // 3t^2 - 2t^3, scaled by d^3
     const int den = d * d * d;
-    const int f = (int)((int64_t)num * 1024 / den);   // 0..1024
+    int f = (int)((int64_t)num * 1024 / den);   // 0..1024
+    if (v2_theme_anim_curve() != V2_THEME_ANIM_CURVE_STANDARD) {
+        f = motion_curve(f >> 2) << 2;
+    }
     *dx = s.pad_x0 + ((int)s.pad_x1 - s.pad_x0) * f / 1024;
     *dy = s.pad_y0 + ((int)s.pad_y1 - s.pad_y0) * f / 1024;
 }
@@ -3998,8 +6133,8 @@ static void pad_tick(uint32_t now)
     s.pad_x1 = (int8_t)nx;
     s.pad_y1 = (int8_t)ny;
     s.pad_t0 = now;
-    s.pad_dur = (uint16_t)(220 + pad_rand() % 260);   // 220..479 ms glide
-    s.pad_next_ms = now + s.pad_dur + pad_rand() % 120;
+    s.pad_dur = (uint16_t)motion_dur(220 + pad_rand() % 260);   // 220..479 ms
+    s.pad_next_ms = now + s.pad_dur + pad_rand() % motion_dur(120);
 }
 
 static void pad_line(int x0, int y0, int x1, int y1, v2_color_t c)
@@ -4051,9 +6186,37 @@ static void draw_gamepad_icon(uint32_t now)
     quick_fill_disc(cx + dx, cy + dy, 6, V2_ORANGE);
 }
 
+/* BLE gamepad page in the ELRS idiom. The gamepad icon rect and the two LIVE
+ * hatch blocks keep their classic coordinates on purpose: the strip-flush fast
+ * path in v2_ui_task repaints exactly those rectangles while the stick glides. */
+static void draw_ble_status_elrs(void)
+{
+    clear_page();
+    const uint32_t now = now_ms();
+    elrs_header("Gamepad", "BLE", true);
+
+    v2_display_text(6, 28, "BLUETOOTH", 1, V2_G3);
+    v2_display_text(6, 39, "JOYSTICK", 2, V2_WHITE);
+
+    draw_gamepad_icon(now);
+
+    const int live_phase = motion_hatch_phase(now);
+    live_hatch(live_phase);
+    s.live_phase = live_phase;
+    v2_display_text(LIVE_TX, LIVE_TY, "LIVE", 3,
+                    elrs_blend(V2_ORANGE, V2_BG, 148 + elrs_tri(now, 900, 108)));
+
+    elrs_hint("OK STOP", "");
+    draw_toast();
+}
+
 static void draw_ble_status(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_ble_status_elrs();
+        return;
+    }
+    clear_page();
 
     // title with a short orange dash either side, the group centred
     const int title_w = v2_display_text_width("GAMEPAD", 4);
@@ -4072,7 +6235,7 @@ static void draw_ble_status(void)
     draw_gamepad_icon(now_ms());
 
     // LIVE flanked by flowing hatch blocks
-    const int live_phase = (int)(now_ms() / V2_UI_HATCH_STEP_MS);
+    const int live_phase = motion_hatch_phase(now_ms());
     live_hatch(live_phase);
     s.live_phase = live_phase;
     v2_display_text(LIVE_TX, LIVE_TY, "LIVE", 3, V2_ORANGE);
@@ -5942,6 +8105,145 @@ static void profile_label(int x, int y, const char *text, v2_color_t color)
     }
 }
 
+/*
+ * Profiles overview in the ELRS idiom: one row per slot with its saved model in
+ * the value chip, the selected row's chip sliding in on a change (the same
+ * slide as the quick pages), and a hero card under the list with the selected
+ * slot's source device or EMPTY.
+ */
+static void draw_profile_elrs(void)
+{
+    clear_page();
+    const uint32_t now = now_ms();
+    char pos[8];
+    snprintf(pos, sizeof(pos), "%u/%u", (unsigned)(s.profile_sel + 1),
+             (unsigned)PROFILE_SLOTS);
+    elrs_header("Profiles", pos, s.status.connected);
+
+    int vdx = 0;
+    const int el = (int)(now - s.profile_sel_ms);
+    const uint32_t prof_dur = motion_dur(V2_UI_VAL_MS);
+    if (s.profile_sel_ms != 0 && el >= 0 && el < (int32_t)prof_dur) {
+        const int span = 26;
+        vdx = s.profile_sel_dir * motion_slide_left(span, (uint32_t)el, prof_dur);
+    }
+    for (int i = 0; i < PROFILE_SLOTS; i++) {
+        const bool sel = s.profile_sel == i;
+        char label[12];
+        snprintf(label, sizeof(label), "Slot %d", i + 1);
+        char value[16];
+        if (s_prof_valid[i]) {
+            snprintf(value, sizeof(value), "M%02u SAVED",
+                     (unsigned)s_prof_model[i]);
+        } else {
+            strcpy(value, "EMPTY");
+        }
+        const int y = ELRS_ROW_Y(i);
+        elrs_row(y, label, value, sel, false, sel ? vdx : 0);
+        if (i + 1 < PROFILE_SLOTS) {
+            elrs_rule(y + ELRS_ROW_H - 1);
+        }
+    }
+
+    const int sel = s.profile_sel;
+    const int hy = 70;
+    const int box_h = 46;
+    v2_display_fill(6, hy, LCD_H_RES - 12, box_h, V2_BG);
+    v2_display_rect(6, hy, LCD_H_RES - 12, box_h, V2_G1);
+    v2_display_text(10, hy + 4, "PROFILE", 1, V2_G3);
+    if (s_prof_valid[sel]) {
+        const char *name = s_prof_dev[sel][0] ? s_prof_dev[sel] : "SAVED";
+        v2_display_text_clip(10, hy + 16, LCD_H_RES - 8, name, 2, V2_ORANGE);
+    } else {
+        v2_display_text(10, hy + 14, "EMPTY", 4, V2_G2);
+    }
+    elrs_hint("DOWN BACK", "OK OPEN");
+    draw_toast();
+}
+
+/* One profile slot: the saved identity as rows and the two actions as tiles
+ * (OVERWRITE / APPLY), or EMPTY over a SAVE tile when the slot holds nothing. */
+static void draw_profile_slot_elrs(void)
+{
+    clear_page();
+    const bool valid = s_prof_valid[s.profile_slot] != 0;
+    char title[16];
+    snprintf(title, sizeof(title), "Slot %u", (unsigned)(s.profile_slot + 1));
+    elrs_header(title, valid ? "SAVED" : "EMPTY", s.status.connected);
+
+    if (valid) {
+        const char *dev = s_prof_dev[s.profile_slot][0]
+                              ? s_prof_dev[s.profile_slot]
+                              : "--";
+        elrs_row(ELRS_ROW_TOP, "Device", dev, false, false, 0);
+        elrs_rule(ELRS_ROW_TOP + ELRS_ROW_H - 1);
+        char model[12];
+        snprintf(model, sizeof(model), "M%02u",
+                 (unsigned)s_prof_model[s.profile_slot]);
+        elrs_row(ELRS_ROW_Y(1), "Model", model, false, false, 0);
+
+        const int by = 66;
+        const int bh = 34;
+        elrs_button(5, by, 114, bh, "OVERWRITE", 2, s.profile_btn == 0, false);
+        elrs_button(121, by, 114, bh, "APPLY", 2, s.profile_btn == 1, false);
+        elrs_hint("< BACK", "OK GO");
+    } else {
+        v2_display_fill(6, 34, LCD_H_RES - 12, 44, V2_BG);
+        v2_display_rect(6, 34, LCD_H_RES - 12, 44, V2_G1);
+        const int tw = v2_display_text_width("EMPTY", 4);
+        v2_display_text((LCD_H_RES - tw) / 2, 34 + (44 - 28) / 2, "EMPTY", 4,
+                        V2_G2);
+        elrs_button(40, 86, 160, 32, "SAVE", 2, true, false);
+        elrs_hint("< BACK", "OK SAVE");
+    }
+    draw_toast();
+}
+
+/* Confirmation page in the ELRS idiom: the action in the header, the question
+ * as two centred lines over a CONFIRM tile; the running apply shows its count
+ * and a progress bar. */
+static void draw_profile_confirm_elrs(void)
+{
+    clear_page();
+    elrs_header("Confirm", s.profile_confirm ? "APPLY" : "SAVE",
+                s.status.connected);
+
+    if (s_apply_active) {
+        v2_display_text_center(32, "APPLYING", 3,
+                               elrs_blend(V2_ORANGE, V2_BG,
+                                          148 + elrs_tri(now_ms(), 900, 108)));
+        char t[16];
+        snprintf(t, sizeof(t), "%u/%u", (unsigned)s_apply_ok,
+                 (unsigned)s_apply_blob.count);
+        v2_display_text_center(62, t, 4, V2_WHITE);
+        const int bar_w = 200;
+        const int filled = s_apply_blob.count
+                               ? (int)((uint32_t)s_apply_idx * bar_w /
+                                       s_apply_blob.count)
+                               : bar_w;
+        v2_display_fill(20, 102, bar_w, 8, V2_G1);
+        v2_display_fill(20, 102, filled, 8, V2_ORANGE);
+        draw_toast();
+        return;
+    }
+
+    if (s.profile_confirm == 0) {
+        if (s_prof_valid[s.profile_slot]) {
+            v2_display_text_center(30, "OVERWRITE", 3, V2_WHITE);
+            v2_display_text_center(56, "THIS SLOT", 3, V2_WHITE);
+        } else {
+            v2_display_text_center(30, "SAVE TO", 3, V2_WHITE);
+            v2_display_text_center(56, "THIS SLOT", 3, V2_WHITE);
+        }
+    } else {
+        v2_display_text_center(30, "APPLY TO", 3, V2_WHITE);
+        v2_display_text_center(56, "CURRENT MODEL", 3, V2_WHITE);
+    }
+    elrs_button(40, 90, 160, 30, "CONFIRM", 2, true, false);
+    elrs_hint("< BACK", "OK GO");
+    draw_toast();
+}
+
 // Centre of one of the PROFILE carousel cards: the ripple origin when its
 // slot page opens or closes.
 static void profile_slot_center(int slot, int *cx, int *cy)
@@ -5954,7 +8256,11 @@ static void profile_slot_center(int slot, int *cx, int *cy)
 
 static void draw_profile(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_profile_elrs();
+        return;
+    }
+    clear_page();
 
     // three rounded cards with a 3 px gap; "PROFILE" is condensed to fit
     const int w = 78;
@@ -5963,9 +8269,11 @@ static void draw_profile(void)
     const int y0 = 4;
     int dx = 0;
     const int sel_el = (int)(now_ms() - s.profile_sel_ms);
-    if (s.profile_sel_ms != 0 && sel_el >= 0 && sel_el < V2_UI_VAL_MS) {
+    const uint32_t slot_dur = motion_dur(V2_UI_VAL_MS);
+    if (s.profile_sel_ms != 0 && sel_el >= 0 && sel_el < (int32_t)slot_dur) {
         const int span = 14;
-        dx = s.profile_sel_dir * (span - (span * sel_el) / V2_UI_VAL_MS);
+        dx = s.profile_sel_dir * motion_slide_left(span, (uint32_t)sel_el,
+                                                   slot_dur);
     }
     for (int i = 0; i < PROFILE_SLOTS; i++) {
         const int x = i * (w + gap) + dx;
@@ -6036,7 +8344,11 @@ static void profile_wrap_name(const char *src, int max_w, char *l1, char *l2)
 
 static void draw_profile_slot(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_profile_slot_elrs();
+        return;
+    }
+    clear_page();
 
     const bool valid = s_prof_valid[s.profile_slot] != 0;
     if (valid) {
@@ -6078,11 +8390,13 @@ static void draw_profile_slot(void)
         const int bh = 34;
         int ring_y = -1;
         const int bel = (int)(now_ms() - s.profile_btn_ms);
-        if (s.profile_btn_ms != 0 && bel >= 0 && bel < PROFILE_BTN_ANIM_MS &&
+        const uint32_t btn_dur = motion_dur(PROFILE_BTN_ANIM_MS);
+        if (s.profile_btn_ms != 0 && bel >= 0 && bel < (int32_t)btn_dur &&
             s.profile_btn_from != s.profile_btn) {
             const int y_from = s.profile_btn_from ? by1 : by0;
             const int y_to = s.profile_btn == 1 ? by1 : by0;
-            ring_y = y_from + (y_to - y_from) * bel / PROFILE_BTN_ANIM_MS;
+            ring_y = y_from + (y_to - y_from) *
+                                  motion_ease((uint32_t)bel, btn_dur) / 256;
         }
         if (ring_y >= 0) {
             // neutral buttons, then one orange ring slides across them
@@ -6110,7 +8424,11 @@ static void draw_profile_slot(void)
 
 static void draw_profile_confirm(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_profile_confirm_elrs();
+        return;
+    }
+    clear_page();
 
     if (s_apply_active) {
         v2_display_text_center(30, "APPLYING", 3, V2_ORANGE);
@@ -6150,9 +8468,34 @@ static void draw_profile_confirm(void)
 
 // ---------------------------------------------------------------- pages
 
+/* Confirmation dialog in the ELRS idiom: the action in the header, the question
+ * across the top and the two choices as accent tiles. */
+static void draw_mode_confirm_elrs(void)
+{
+    clear_page();
+    const char *title = "ENTERING SETUP";
+    const char *tag = "SETUP";
+    if (s.mode_confirm_kind == MODE_CONFIRM_EXIT_SETUP) {
+        title = "EXITING SETUP";
+    } else if (s.mode_confirm_kind == MODE_CONFIRM_OTA) {
+        title = "ENTER OTA UPDATE";
+        tag = "OTA";
+    }
+    elrs_header("Confirm", tag, false);
+    v2_display_text_fit(20, 28, 200, title, 2, V2_WHITE);
+    elrs_button(20, 56, 200, 30, "CONFIRM", 2, s.mode_confirm_sel == 0, false);
+    elrs_button(20, 90, 200, 30, "EXIT", 2, s.mode_confirm_sel == 1, false);
+    elrs_hint("< BACK", "UP/DN PICK");
+    draw_toast();
+}
+
 static void draw_mode_confirm(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_mode_confirm_elrs();
+        return;
+    }
+    clear_page();
     const int bx = 20;
     const int bw = 200;
 
@@ -6169,11 +8512,13 @@ static void draw_mode_confirm(void)
 
     int ring_y = -1;
     const int el = (int)(now_ms() - s.mode_confirm_ms);
-    if (s.mode_confirm_ms != 0 && el >= 0 && el < MODE_CONFIRM_ANIM_MS &&
+    const uint32_t mode_dur = motion_dur(MODE_CONFIRM_ANIM_MS);
+    if (s.mode_confirm_ms != 0 && el >= 0 && el < (int32_t)mode_dur &&
         s.mode_confirm_from != s.mode_confirm_sel) {
         const int y_from = s.mode_confirm_from ? by1 : by0;
         const int y_to = s.mode_confirm_sel ? by1 : by0;
-        ring_y = y_from + (y_to - y_from) * el / MODE_CONFIRM_ANIM_MS;
+        ring_y = y_from + (y_to - y_from) *
+                              motion_ease((uint32_t)el, mode_dur) / 256;
     }
     if (ring_y >= 0) {
         // neutral buttons, then the orange preselection ring slides between
@@ -6194,6 +8539,8 @@ static void draw_mode_confirm(void)
 
 static void draw_scene(void)
 {
+    paint_background();
+
     switch (s.scene) {
     case SC_DEVICE: draw_device(); break;
     case SC_MODEL: draw_model(); break;
@@ -6449,9 +8796,66 @@ static void save_string(void)
     }
 }
 
+/* String editor in the ELRS idiom: header with name and length, a window of the
+ * text with a breathing accent caret under the cursor, and the current
+ * character large beside the key legend. */
+static void draw_stredit_elrs(void)
+{
+    clear_page();
+    const uint32_t now = now_ms();
+    const size_t len = strlen(s.edit_str);
+    char title[24];
+    snprintf(title, sizeof(title), "%.13s", s.edit_field.name);
+    char right[24];
+    snprintf(right, sizeof(right), "%u/%u", (unsigned)len, (unsigned)s.edit_max);
+    elrs_header(title, right, s.status.connected);
+
+    uint8_t pos = s.edit_pos;
+    if (pos > len) {
+        pos = (uint8_t)len;
+    }
+    int start = 0;
+    if (pos > 17) {
+        start = pos - 17;
+    }
+    int x = 6;
+    for (int k = 0; k < 18; k++) {
+        const size_t i = (size_t)start + (size_t)k;
+        if (i > len) {
+            break;
+        }
+        const bool present = i < len;
+        const bool caret = i == pos;
+        if (caret) {
+            v2_display_fill(x - 1, 42, 12, 3,
+                            elrs_blend(V2_ORANGE, V2_BG,
+                                       148 + elrs_tri(now, 900, 108)));
+        }
+        if (present) {
+            char one[2] = { s.edit_str[i], 0 };
+            v2_display_text(x, 26, one, 2, V2_WHITE);
+        }
+        x += 12;
+    }
+
+    v2_display_text(6, 58, "CHAR", 1, V2_G3);
+    char cur[2] = { pos < len ? s.edit_str[pos] : ' ', 0 };
+    v2_display_text(44, 54, cur, 4,
+                    elrs_blend(V2_ORANGE, V2_BG,
+                               148 + elrs_tri(now, 900, 108)));
+    v2_display_text(6, 96, "LEFT/RIGHT MOVE", 1, V2_G3);
+    v2_display_text(6, 108, "UP/DOWN CHANGE", 1, V2_G3);
+    elrs_hint("HOLD < BACK", "OK SAVE");
+    draw_toast();
+}
+
 static void draw_stredit(void)
 {
-    v2_display_clear(V2_BG);
+    if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
+        draw_stredit_elrs();
+        return;
+    }
+    clear_page();
     v2_display_text_clip(6, 2, 190, s.edit_field.name, 2, V2_WHITE);
     v2_display_text_right(236, 2, "STRING", 1, V2_G3);
     v2_display_hline(0, HDR_H - 1, LCD_H_RES, V2_G1);
@@ -6601,7 +9005,13 @@ static void menu_enter(void)
 // the same particle dissolve/reassemble transition to the QR page.
 static void ota_scene_enter_from_confirm(void)
 {
+    /* Claim OTA atomically against BLE config before touching the radio. */
+    if (!v2_bridge_ota_enter()) {
+        toast("BLE CONFIG MODE");
+        return;
+    }
     if (!ota_wifi_start()) {
+        v2_bridge_ota_exit();
         toast("WIFI FAILED");
         return;
     }
@@ -6622,6 +9032,7 @@ static void ota_scene_enter_from_confirm(void)
 static void ota_scene_leave(void)
 {
     ota_wifi_stop();
+    v2_bridge_ota_exit();
     s.ota_restart_ms = 0;
     particle_capture();
     scene_t back = s.ota_return_scene;
@@ -6634,9 +9045,11 @@ static void ota_scene_leave(void)
     particle_transition_start();
 }
 
-static void enter_settings_mode(void)
+static bool enter_settings_mode(void)
 {
-    v2_bridge_set_settings_mode(true);
+    if (!v2_bridge_set_settings_mode(true)) {
+        return false;
+    }
     s.monitor = false;
     s.slide_active = false;
     s.params_loaded = false;
@@ -6675,6 +9088,7 @@ static void enter_settings_mode(void)
     s.last_input_ms = now_ms();
     s.toast[0] = '\0';
     ESP_LOGI(TAG, "settings mode ON (RC forwarding closed)");
+    return true;
 }
 
 static void leave_settings_mode(void)
@@ -6787,6 +9201,13 @@ static void handle_key(const v2_key_event_t *ev)
         }
         if (ev->key == V2_KEY_CENTER && press) {
             if (s.mode_confirm_sel == 0) {
+                if ((s.mode_confirm_kind == MODE_CONFIRM_OTA ||
+                     s.mode_confirm_kind == MODE_CONFIRM_ENTER_SETUP) &&
+                    v2_bridge_ble_config_active()) {
+                    toast("BLE CONFIG MODE");
+                    mode_confirm_close_to(s.mode_confirm_back);
+                    return;
+                }
                 if (s.mode_confirm_kind == MODE_CONFIRM_OTA) {
                     ota_scene_enter_from_confirm();
                     return;
@@ -6794,8 +9215,10 @@ static void handle_key(const v2_key_event_t *ev)
                 particle_capture();
                 if (s.mode_confirm_kind == MODE_CONFIRM_EXIT_SETUP) {
                     leave_settings_mode();
-                } else {
-                    enter_settings_mode();
+                } else if (!enter_settings_mode()) {
+                    toast("BLE CONFIG MODE");
+                    mode_confirm_close_to(s.mode_confirm_back);
+                    return;
                 }
                 s.scene_ms = now_ms();
                 s.last_input_ms = now_ms();
@@ -6816,6 +9239,10 @@ static void handle_key(const v2_key_event_t *ev)
 
     // Long-press CENTER toggles settings mode from anywhere outside OTA.
     if (longp && ev->key == V2_KEY_CENTER) {
+        if (v2_bridge_ble_config_active()) {
+            toast("BLE CONFIG MODE");
+            return;
+        }
         mode_confirm_open(s.monitor ? MODE_CONFIRM_ENTER_SETUP
                                     : MODE_CONFIRM_EXIT_SETUP);
         return;
@@ -7203,12 +9630,20 @@ static void handle_key(const v2_key_event_t *ev)
         if (ev->key == V2_KEY_DOWN) {
             const uint32_t tnow = now_ms();
             if (ev->evt == V2_KEY_EVT_PRESS && s.scene == SC_DEVICE) {
-                s.ota_hold_active = true;
-                s.ota_hold_ms = tnow;
+                if (v2_bridge_ble_config_active()) {
+                    s.ota_hold_active = false;
+                    toast("BLE CONFIG MODE");
+                } else {
+                    s.ota_hold_active = true;
+                    s.ota_hold_ms = tnow;
+                }
             } else if ((ev->evt == V2_KEY_EVT_REPEAT ||
                         ev->evt == V2_KEY_EVT_LONG) &&
                        s.ota_hold_active && s.scene == SC_DEVICE) {
-                if ((uint32_t)(tnow - s.ota_hold_ms) >= V2_OTA_HOLD_MS) {
+                if (v2_bridge_ble_config_active()) {
+                    s.ota_hold_active = false;
+                    toast("BLE CONFIG MODE");
+                } else if ((uint32_t)(tnow - s.ota_hold_ms) >= V2_OTA_HOLD_MS) {
                     s.ota_hold_active = false;
                     mode_confirm_open(MODE_CONFIRM_OTA);
                 }
@@ -7412,7 +9847,7 @@ static void poll_crsf(uint32_t now)
     // a settings page can turn out empty once the parameter list is known
     // (e.g. no VTX folder); fall back to the first core page
     if (s.scene == SC_QUICK && !s.quick_edit && s.quick_rows == 0) {
-        quick_goto(0);
+        quick_goto(quick_fallback_page());
     }
 
     // WiFi / BLE modes own the screen while running: lock to their status
@@ -7453,18 +9888,32 @@ static void poll_crsf(uint32_t now)
     }
 }
 
-static void v2_ui_task(void *arg)
+/*
+ * One iteration of the UI loop, exposed so the simulator can drive the real
+ * firmware with a virtual clock instead of a FreeRTOS scheduler.
+ *
+ * Re-entrancy is safe and load-bearing: the loop's whole state lives in the
+ * file-scope `s`, and the only thing that must not repeat is the one-time boot
+ * setup below. The host aborts a step by throwing from vTaskDelay, then calls
+ * this again to resume; without the `booted` guard the scene would snap back to
+ * the splash screen on every step. On the device xTaskCreate() calls it once.
+ */
+void v2_ui_task(void *arg)
 {
+    static bool booted;
     uint32_t now = now_ms();
-    s.scene = SC_DEVICE;
-    s.scene_ms = now;
-    s.last_draw_ms = now;
-    s.last_poll_ms = now;
-    s.last_hist_ms = now;
-    s.last_fps_ms = now;
-    s.last_input_ms = now;
-    s.ota_hold_active = false;
-    s.hnav_dir = 0;
+    if (!booted) {
+        booted = true;
+        s.scene = SC_DEVICE;
+        s.scene_ms = now;
+        s.last_draw_ms = now;
+        s.last_poll_ms = now;
+        s.last_hist_ms = now;
+        s.last_fps_ms = now;
+        s.last_input_ms = now;
+        s.ota_hold_active = false;
+        s.hnav_dir = 0;
+    }
 
     while (1) {
         now = now_ms();
@@ -7474,6 +9923,21 @@ static void v2_ui_task(void *arg)
         while (v2_key_poll(&ev)) {
             handle_key(&ev);
             key_seen = true;
+        }
+
+        // BLE config ownership: show the pending enter/exit toast and keep the
+        // local UI in monitor mode. A confirm page opened before BLE took over
+        // is dismissed instead of being allowed to enter settings/OTA.
+        const int8_t ble_note = s_ble_notify_pending;
+        if (ble_note >= 0 && !s.particle_active) {
+            s_ble_notify_pending = -1;
+            toast(ble_note ? "BLE CONFIG ON" : "BLE CONFIG OFF");
+        }
+        if (v2_bridge_ble_config_active() && !s.particle_active &&
+            s.scene == SC_MODE_CONFIRM &&
+            (s.mode_confirm_kind == MODE_CONFIRM_ENTER_SETUP ||
+             s.mode_confirm_kind == MODE_CONFIRM_OTA)) {
+            mode_confirm_close_to(SC_DEVICE);
         }
 
         if (s.scene == SC_BIND && (int32_t)(now - s.scene_ms) >= 15000) {
@@ -7490,6 +9954,7 @@ static void v2_ui_task(void *arg)
         // upload locks the page until it completes and the device reboots.
         if (s.scene != SC_OTA_WIFI && ota_wifi_running()) {
             ota_wifi_stop();
+            v2_bridge_ota_exit();
         }
         if (s.scene == SC_OTA_WIFI) {
             if (ota_wifi_take_failed()) {
@@ -7509,25 +9974,28 @@ static void v2_ui_task(void *arg)
             }
         }
 
+        const uint32_t val_dur = motion_dur(V2_UI_VAL_MS);
+        const uint32_t btn_dur = motion_dur(PROFILE_BTN_ANIM_MS);
+        const uint32_t mode_dur = motion_dur(MODE_CONFIRM_ANIM_MS);
         const bool val_anim =
             (s.scene == SC_QUICK && s.quick_val_ms != 0 &&
-             (int32_t)(now - s.quick_val_ms) < V2_UI_VAL_MS) ||
+             (int32_t)(now - s.quick_val_ms) < (int32_t)val_dur) ||
             (s.scene == SC_MODEL && s.model_val_ms != 0 &&
-             (int32_t)(now - s.model_val_ms) < V2_UI_VAL_MS);
+             (int32_t)(now - s.model_val_ms) < (int32_t)val_dur);
         const bool row_anim =
             (s.scene == SC_QUICK && s.quick_sel_ms != 0 &&
-             (int32_t)(now - s.quick_sel_ms) < V2_UI_VAL_MS &&
+             (int32_t)(now - s.quick_sel_ms) < (int32_t)val_dur &&
              s.quick_sel_from != s.quick_sel) ||
             (s.scene == SC_MODEL && s.model_row_ms != 0 &&
-             (int32_t)(now - s.model_row_ms) < V2_UI_VAL_MS &&
+             (int32_t)(now - s.model_row_ms) < (int32_t)val_dur &&
              s.model_row_from != (int8_t)s.model_row);
         const bool prof_anim =
             (s.scene == SC_PROFILE && s.profile_sel_ms != 0 &&
-             (int32_t)(now - s.profile_sel_ms) < V2_UI_VAL_MS) ||
+             (int32_t)(now - s.profile_sel_ms) < (int32_t)val_dur) ||
             (s.scene == SC_PROFILE_SLOT && s.profile_btn_ms != 0 &&
-             (int32_t)(now - s.profile_btn_ms) < PROFILE_BTN_ANIM_MS) ||
+             (int32_t)(now - s.profile_btn_ms) < (int32_t)btn_dur) ||
             (s.scene == SC_MODE_CONFIRM && s.mode_confirm_ms != 0 &&
-             (int32_t)(now - s.mode_confirm_ms) < MODE_CONFIRM_ANIM_MS &&
+             (int32_t)(now - s.mode_confirm_ms) < (int32_t)mode_dur &&
              s.mode_confirm_from != s.mode_confirm_sel);
         // editing a value animates the hatch stripes, and the device page
         // sweeps the antenna arcs: keep redrawing at the loop's full rate
@@ -7541,9 +10009,11 @@ static void v2_ui_task(void *arg)
         const bool hatch_flow = hatch_edit && s.hatch_w > 0 && !toast_up &&
                                 !s.slide_active && !val_anim && !row_anim;
         // Forwarding mode has no antenna icon on the device page; redraw
-        // the page normally so the RSSI / LQ values refresh.
+        // the page normally so the RSSI / LQ values refresh. The ELRS
+        // layout has no icon either, so keep the sweep off there too.
         const bool ant_flow = s.scene == SC_DEVICE && s.status.connected &&
-                              !s.monitor && !s.slide_active;
+                              !s.monitor && !s.slide_active &&
+                              v2_theme_ui_style() != V2_THEME_UI_ELRS;
         // the gamepad stick dot glides between random targets
         const bool pad_flow =
             s.scene == SC_BLE && !s.slide_active && !toast_up &&
@@ -7551,16 +10021,21 @@ static void v2_ui_task(void *arg)
         // page transitions and the flows run at the fastest gate; the
         // one-shot row / value animations keep their 12 ms pacing
         const bool ota_busy = s.scene == SC_OTA_WIFI && ota_wifi_busy();
+        // A live animation forces full draws (draw_scene + a ~13 ms SPI
+        // flush), so it must not inherit the 5 ms flow gate: that would
+        // saturate the UI task. Fall back to the normal 33 ms frame.
         const uint32_t frame_ms =
             s.particle_active
                 ? V2_UI_FLOW_FRAME_MS
                 : ((val_anim || row_anim || prof_anim)
                        ? V2_UI_ANIM_FRAME_MS
                        : ((s.slide_active || hatch_flow || ant_flow || pad_flow)
-                              ? V2_UI_FLOW_FRAME_MS
+                              ? (s_bg_animating ? V2_UI_FRAME_MS : V2_UI_FLOW_FRAME_MS)
                               : (ota_busy ? V2_OTA_PROGRESS_MS
-                                          : (s.monitor ? V2_UI_MONITOR_FRAME_MS
-                                                       : V2_UI_FRAME_MS))));
+                                          : ((s.monitor &&
+                                              v2_theme_ui_style() != V2_THEME_UI_ELRS)
+                                                 ? V2_UI_MONITOR_FRAME_MS
+                                                 : V2_UI_FRAME_MS))));
         // a flow-only frame skips draw_scene, so re-sync the whole panel
         // every V2_UI_FLOW_SYNC_MS to pick up anything else that changed
         const bool flow_sync =
@@ -7572,21 +10047,24 @@ static void v2_ui_task(void *arg)
                 // full-screen particle dissolve / reassembly; sample a fresh
                 // tick because the triggering key ran after `now` was taken
                 (void)particle_frame(now_ms());
-            } else if (hatch_flow && s.hatch_flush_on && !flow_sync) {
+            } else if (hatch_flow && s.hatch_flush_on && !flow_sync &&
+                       !s_bg_animating) {
                 // flow-only frame: repaint the hatch rect and flush just that
                 // band (a full-frame flush would take ~13 ms over SPI)
                 quick_draw_hatch(s.hatch_x, s.hatch_y, s.hatch_w, 7,
-                                 (int)(now / V2_UI_HATCH_STEP_MS));
+                                 motion_hatch_phase(now));
                 v2_display_flush_strip(s.hatch_x, s.hatch_y, s.hatch_w, 7, 0);
-            } else if (ant_flow && s.ant_flush_on && !flow_sync) {
+            } else if (ant_flow && s.ant_flush_on && !flow_sync &&
+                       !s_bg_animating) {
                 // arc sweep frame: repaint the icon rect and push its four
                 // 8-row strips
                 draw_antenna_icon(ANT_ICON_X, ANT_ICON_Y, s.rf_ant,
-                                  (int)((now / V2_UI_ANT_STEP_MS) % 3));
+                                  (int)((now / motion_dur(V2_UI_ANT_STEP_MS)) % 3));
                 for (int ay = ANT_ICON_Y; ay < ANT_ICON_Y + ICON_H; ay += 8) {
                     v2_display_flush_strip(ANT_ICON_X, ay, ICON_W, 8, 0);
                 }
-            } else if (pad_flow && s.pad_flush_on && !flow_sync) {
+            } else if (pad_flow && s.pad_flush_on && !flow_sync &&
+                       !s_bg_animating) {
                 // stick glide frame: the icon is large, so push it on every
                 // V2_UI_PAD_FLOW_MS tick; the LIVE hatch follows its phase
                 if ((uint32_t)(now - s.pad_last_ms) >= V2_UI_PAD_FLOW_MS) {
@@ -7598,7 +10076,7 @@ static void v2_ui_task(void *arg)
                                                0);
                     }
                 }
-                const int phase = (int)(now / V2_UI_HATCH_STEP_MS);
+                const int phase = motion_hatch_phase(now);
                 if (phase != s.live_phase) {
                     live_hatch(phase);
                     live_hatch_flush();
@@ -7615,15 +10093,13 @@ static void v2_ui_task(void *arg)
                     // transition on its first frame.
                     const uint32_t draw_now = now_ms();
                     const uint32_t el = draw_now - s.slide_start_ms;
-                    if ((int32_t)(el - V2_UI_SLIDE_MS) >= 0) {
+                    const uint32_t slide_dur = motion_dur(V2_UI_SLIDE_MS);
+                    if ((int32_t)(el - slide_dur) >= 0) {
                         s.slide_active = false;
                         v2_display_flush();
                     } else {
-                        int stage = (int)((el * V2_UI_DISSOLVE_STEPS) /
-                                          V2_UI_SLIDE_MS);
-                        if (stage >= V2_UI_DISSOLVE_STEPS) {
-                            stage = V2_UI_DISSOLVE_STEPS - 1;
-                        }
+                        int stage = motion_stage(el, slide_dur,
+                                                 V2_UI_DISSOLVE_STEPS);
                         if (stage > s.slide_reveal) {
                             const int prev = s.slide_reveal;
                             for (int ty = 0; ty < DISS_ROWS; ty++) {
@@ -7675,6 +10151,83 @@ static void v2_ui_task(void *arg)
 
         vTaskDelay(pdMS_TO_TICKS(V2_UI_TICK_MS));
     }
+}
+
+/**
+ * The scene the UI is showing right now, as the scene_t ordinal. Exposed for the
+ * simulator so its page list can follow the screen after a key press instead of
+ * guessing where navigation landed.
+ */
+uint8_t v2_ui_current_scene(void)
+{
+    return (uint8_t)s.scene;
+}
+
+/*
+ * Which quick page is showing (0 = RF Link, 1 = RF Power, 2 = RF Mode, ...).
+ * The carousel position is a separate thing: the theme's page order maps a
+ * position to a page id. A host that reads this gets the id directly, so it
+ * does not have to reconstruct the carousel arithmetic - which got the wrap
+ * wrong (LEFT from the device page jumps to the last page, not to none).
+ */
+uint8_t v2_ui_current_quick_page(void)
+{
+    return s.quick_page;
+}
+
+/* Which row the quick page has selected. Exposed so the simulator's tests can
+ * verify that holding a key auto-repeats and releasing stops it, instead of
+ * inferring both from pixels. */
+int8_t v2_ui_current_quick_row(void)
+{
+    return s.quick_sel;
+}
+
+/* Whether a page transition is still on screen. The ELRS pages animate all
+ * the time now, so "the last two frames are identical" no longer tells a
+ * finished dissolve from a running one; a test needs the firmware's own flag. */
+uint8_t v2_ui_slide_active(void)
+{
+    return s.slide_active ? 1 : 0;
+}
+
+/* 1 while the UI is in forwarding/monitor mode (bridge home + telemetry pages),
+ * 0 in settings mode. Lets the editor's preview enter settings mode after boot. */
+uint8_t v2_ui_monitor_mode(void)
+{
+    return s.monitor ? 1 : 0;
+}
+
+/* 1 while the OTA Wi-Fi page/hotspot owns the mode claim. Read through the
+ * bridge's lock-protected claim rather than touching UI state from the BLE
+ * task, so OTA and BLE config cannot overlap. */
+uint8_t v2_ui_ota_active(void)
+{
+    return v2_bridge_ota_active() ? 1 : 0;
+}
+
+void v2_ui_ble_config_notify(bool active)
+{
+    s_ble_notify_pending = active ? 1 : 0;
+}
+
+void v2_ui_refresh_dashboard(void)
+{
+    if (!crsf_params_is_loaded(MODULE_ID)) {
+        return;
+    }
+    dashboard_scan();
+    /* Same guards as the firmware's parameter-loaded path: refreshing while an
+     * edit is active would throw away the pending value. */
+    if (!s.quick_edit) {
+        quick_find_params();
+    }
+    if (!s.model_edit) {
+        model_find_match();
+    }
+    refresh_rf_info();
+    s.params_loaded = true;
+    s.params_rev = crsf_params_get_revision();
 }
 
 void v2_ui_start(void)

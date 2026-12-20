@@ -1,0 +1,51 @@
+name: Deploy theme editor
+
+# Publishes tools/simulator as the installable editor at
+# https://schrodil.github.io/ExpressLRS-Helper/
+#
+# The editor is a plain static app (no build step), so the workflow only has to
+# upload the folder. GitHub Pages serves it over https, which is what both
+# service workers and WebSerial require: navigator.serial is unavailable on
+# plain http and on file://.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/simulator/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Let a running deploy finish rather than cancelling it halfway; queue at most
+# one behind it.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fails the job if a module the service worker precaches is missing, if a
+      # new module is not precached, if any shell file loads a remote URL, or if
+      # the manifest stops being installable. All four break the offline promise
+      # without breaking the online page, so they cannot be caught by hand.
+      - name: Check the installable shell
+        run: node tools/tests/check-shell.mjs tools/simulator
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: tools/simulator
+      - id: deployment
+        uses: actions/deploy-pages@v4

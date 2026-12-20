@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/Card">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/SectionTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="配置模式" />
+
+        <TextView
+            android:id="@+id/tvConfigModeChip"
+            style="@style/Chip"
+            android:text="监控模式" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvConfigHint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:lineSpacingExtra="2dp"
+        android:text="进入配置模式需要先完成 PIN 认证。进入后将暂停 RC 转发，退出配置或断开连接后自动恢复。"
+        android:textColor="@color/text_secondary"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/tvConfigStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:lineSpacingExtra="2dp"
+        android:text="尚未连接设备"
+        android:textColor="@color/text_primary"
+        android:textSize="13sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnEnterConfig"
+            style="@style/BtnPrimary"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:text="进入配置模式" />
+
+        <Button
+            android:id="@+id/btnExitConfig"
+            style="@style/BtnGhost"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:text="退出配置模式" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvParamsMeta"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:fontFamily="monospace"
+        android:text="参数已加载: 否 · 数量: -- · 修订: --"
+        android:textColor="@color/text_muted"
+        android:textSize="11sp" />
+</LinearLayout>
