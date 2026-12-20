@@ -84,7 +84,7 @@ object SettingsDialog {
         }
 
         addField("lowLq", "低 LQ 告警阈值（%）", "1–100，默认 70", current.lowLq.toString(), false)
-        addField("lowRssi", "低 RSSI 告警阈值", "有源天线 RSSI 数值低于阈值时告警，1–255，默认 30", current.lowRssi.toString(), false)
+        addField("lowRssi", "低 RSSI 告警阈值", "有源天线 RSSI 幅值高于阈值时告警（越大越弱），1–255，默认 90", current.lowRssi.toString(), false)
         addField(
             "lowBatteryPct", "低电量百分比（%）", "0–100，默认 25",
             current.lowBatteryPct.toString(), false

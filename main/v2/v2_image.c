@@ -1,5 +1,7 @@
 #include "v2_image.h"
 
+#include <string.h>
+
 #ifdef ESP_PLATFORM
 #include "v2_display.h"
 #else
@@ -116,8 +118,8 @@ static void decode_rle(const uint8_t *stream, size_t length, uint8_t *dst,
     }
 }
 
-/* Copy packed indices, low nibble first for 4bpp. Missing tail bytes are a
- * truncated file and simply leave the rest of dst untouched. */
+/* Copy packed indices, low nibble first for 4bpp. The caller only passes a
+ * full frame span; dst is zero-initialised before decoding. */
 static void decode_raw(const uint8_t *data, size_t length, uint8_t *dst,
                        size_t pixels, const image_format_t *fmt,
                        uint16_t entries)
@@ -151,7 +153,7 @@ static uint32_t read_le32(const uint8_t *p)
 /*
  * Every RLE frame is preceded by a 4-byte little-endian length. Walk the
  * length-prefixed blocks from the end of the palette up to the requested frame;
- * a block running past the payload is treated as truncated, not fatal.
+ * a missing prefix or a block running past the payload is a truncated file.
  */
 static bool rle_frame_span(const uint8_t *payload, size_t length,
                            size_t palette_bytes, uint16_t frame, size_t *pos,
@@ -161,15 +163,13 @@ static bool rle_frame_span(const uint8_t *payload, size_t length,
 
     for (uint16_t f = 0; f <= frame; f++) {
         if (at + 4u > length) {
-            *pos = length;
-            *span = 0;
-            return true;
+            return false;
         }
         uint32_t frame_len = read_le32(payload + at);
         at += 4u;
         size_t room = length - at;
         if ((size_t)frame_len > room) {
-            frame_len = (uint32_t)room;
+            return false;
         }
         if (f == frame) {
             *pos = at;
@@ -179,9 +179,7 @@ static bool rle_frame_span(const uint8_t *payload, size_t length,
         at += (size_t)frame_len;
     }
 
-    *pos = length;
-    *span = 0;
-    return true;
+    return false;
 }
 
 static bool decode_frame_internal(const v2_asset_entry_t *e, uint16_t frame,
@@ -194,10 +192,16 @@ static bool decode_frame_internal(const v2_asset_entry_t *e, uint16_t frame,
         return false;
     }
 
+    if ((size_t)e->width > SIZE_MAX / (size_t)e->height) {
+        return false;
+    }
     size_t pixels = (size_t)e->width * (size_t)e->height;
     if (dst_len < pixels) {
         return false;
     }
+    /* Every decode result, successful or not, leaves deterministic indices:
+     * truncated/short frames never expose stale bytes to the blitter. */
+    memset(dst, 0, pixels);
 
     image_format_t fmt;
     if (!format_info(e->format, &fmt)) {
@@ -229,23 +233,22 @@ static bool decode_frame_internal(const v2_asset_entry_t *e, uint16_t frame,
     } else {
         size_t data_bytes = raw_data_bytes(&fmt, pixels);
         size_t stride = palette_bytes + data_bytes;
+        if ((size_t)selected > (SIZE_MAX - stride) / stride) {
+            return false;
+        }
         size_t frame_start = (size_t)selected * stride;
         if (frame_start >= length) {
-            /* A frame past the end of a truncated file is not a crash. */
-            return true;
+            return false;
         }
-        if (palette_bytes > length - frame_start) {
-            return true;
+        if (stride > length - frame_start) {
+            return false;
         }
         pos = frame_start + palette_bytes;
-        span = length - pos;
-        if (span > data_bytes) {
-            span = data_bytes;
-        }
+        span = data_bytes;
     }
 
     if (pos >= length || span == 0u) {
-        return true;
+        return false;
     }
 
     const uint8_t *src = payload + pos;

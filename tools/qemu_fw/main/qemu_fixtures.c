@@ -148,10 +148,14 @@ void crsf_driver_get_telemetry_snapshot(crsf_telemetry_t *out)
 }
 
 /* Forwarding-mode bridge link: this prototype has no RMT/UART bridge. */
-void v2_bridge_set_settings_mode(bool enable) { (void)enable; }
+bool v2_bridge_set_settings_mode(bool enable) { (void)enable; return true; }
 bool v2_bridge_ble_config_enter(void) { return false; }
 void v2_bridge_ble_config_exit(void) {}
 bool v2_bridge_ble_config_active(void) { return false; }
+static bool s_ota_claimed;
+bool v2_bridge_ota_enter(void) { s_ota_claimed = true; return true; }
+void v2_bridge_ota_exit(void) { s_ota_claimed = false; }
+bool v2_bridge_ota_active(void) { return s_ota_claimed; }
 bool v2_bridge_settings_active(void) { return false; }
 esp_err_t v2_bridge_start(void) { return ESP_OK; }
 

@@ -91,9 +91,10 @@ Modes reported by the firmware:
 - `1` = CONFIG: helper-owned CRSF settings mode (`v2_bridge_set_settings_mode`)
   in which RC forwarding is paused. Entering requires AUTH and explicit
   `ENTER_CONFIG`. Only one owner is supported: if the physical UI is in its own
-  settings mode, `ENTER_CONFIG` returns `BUSY`. While BLE owns config mode the
-  physical UI must not enter its own settings mode or OTA; the UI shows a toast
-  and ignores the long-press/OTA gesture.
+  settings mode or while the OTA Wi-Fi page/hotspot is active, `ENTER_CONFIG`
+  returns `BUSY`. While BLE owns config mode the physical UI must not enter its
+  own settings mode or OTA; the UI shows a toast and ignores the long-press/OTA
+  gesture.
 - If the BLE connection drops while BLE owns CONFIG, or no authenticated control
   request arrives for 60 seconds, the firmware automatically exits CONFIG and
   resumes RC forwarding. The app should send `PING` or `GET_STATUS` at least
@@ -148,7 +149,7 @@ Response payload: `[status u8]`, where status: 0 OK, 1 BAD_PIN, 2 LOCKED.
 
 Requires AUTH. Request payload empty.
 Response payload: `[status u8]`: 0 OK, 1 AUTH_REQUIRED, 2 BUSY (physical UI is in
-settings mode), 3 NO_MODULE, 4 FAILED.
+settings mode or OTA Wi-Fi mode), 3 NO_MODULE, 4 FAILED.
 On 0 the firmware stops RC forwarding, resets the parameter cache and starts
 loading the CRSF parameter tree. The phone polls `GET_STATUS` until
 `params_loaded` (bit2) is set before reading parameters; a full CRSF load can
@@ -296,8 +297,8 @@ be treated as stale by the app.
 - Telemetry notifications never stop RC forwarding; parameter reads/writes and
   CONFIG mode do (they require the helper to own the half-duplex CRSF bus).
 - The physical UI and BLE must not both own settings mode; BLE CONFIG is refused
-  while the local UI is in settings mode, and local long-press/OTA entry is
-  ignored while BLE owns CONFIG.
+  while the local UI is in settings mode or OTA Wi-Fi mode, and local
+  long-press/OTA entry is ignored while BLE owns CONFIG.
 - Disconnect and 60 s inactivity auto-exit CONFIG and resume forwarding.
 - PIN/auth is required for CONFIG and all parameter operations. BLE link
   encryption/bonding can be layered on later without changing this framing.
@@ -314,7 +315,7 @@ iOS). Alert rules and cooldowns live in the app; the board only sends telemetry.
 | `module_lost` | `raw/module_lost.wav` | module disconnected / telemetry stale |
 | `link_lost` | `raw/link_lost.wav` | ELRS link invalid or uplink_lq == 0 |
 | `low_lq` | `raw/low_lq.wav` | uplink_lq below threshold (default 70%) |
-| `low_rssi` | `raw/low_rssi.wav` | active antenna RSSI magnitude below threshold |
+| `low_rssi` | `raw/low_rssi.wav` | active antenna RSSI magnitude above threshold (weaker signal) |
 | `low_battery` | `raw/low_battery.wav` | remaining_pct <= 25% or voltage <= threshold |
 | `critical_battery` | `raw/critical_battery.wav` | remaining_pct <= 10% or voltage <= 3.3 V/cell equivalent |
 | `gps_lost` | `raw/gps_lost.wav` | GPS valid lost after being valid |

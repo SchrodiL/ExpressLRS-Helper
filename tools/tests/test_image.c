@@ -106,7 +106,8 @@ void test_image(void)
     /* frame index past the end is clamped to the last frame */
     e.format = V2_FMT_PAL8;
     e.frame_count = 2;
-    e.length = 8;
+    e.length = 16;
+    memset(g_payload + 8, 0, 8);
     publish_payload();
     TEST_ASSERT(v2_image_decode_frame(&e, 99, out, sizeof(out)) == true);
 
@@ -137,6 +138,46 @@ void test_image(void)
     TEST_ASSERT(out[0] == 1 && out[1] == 1 && out[2] == 1 && out[3] == 1);
     TEST_ASSERT(v2_image_decode_frame(&e, 1, out, sizeof(out)) == true);
     TEST_ASSERT(out[0] == 3 && out[1] == 3 && out[2] == 3 && out[3] == 3);
+
+    /* truncated raw frame is rejected and clears the destination */
+    e.format = V2_FMT_PAL8;
+    e.width = 2;
+    e.height = 2;
+    e.frame_count = 1;
+    e.flags = 2;
+    e.length = 5;  /* palette + 1 of 4 index bytes */
+    publish_payload();
+    memset(out, 0xAA, sizeof(out));
+    TEST_ASSERT(v2_image_decode(&e, out, sizeof(out)) == false);
+    TEST_ASSERT(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+
+    /* a frame missing beyond a truncated payload is rejected */
+    e.length = 8;
+    e.frame_count = 2;
+    publish_payload();
+    TEST_ASSERT(v2_image_decode_frame(&e, 1, out, sizeof(out)) == false);
+
+    /* truncated RLE frame (length prefix exceeds payload) is rejected */
+    e.format = V2_FMT_PAL8_RLE;
+    e.frame_count = 1;
+    g_payload[4] = 0x04; g_payload[5] = 0x00;  /* declares 4 bytes */
+    g_payload[6] = 0x00; g_payload[7] = 0x00;
+    g_payload[8] = 0x00; g_payload[9] = 0x00;  /* only 2 remain */
+    e.length = 10;
+    publish_payload();
+    memset(out, 0xAA, sizeof(out));
+    TEST_ASSERT(v2_image_decode(&e, out, sizeof(out)) == false);
+    TEST_ASSERT(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+
+    /* a complete but short RLE stream still leaves the tail zeroed */
+    g_payload[4] = 0x02; g_payload[5] = 0x00;  /* frame length = 2 */
+    g_payload[6] = 0x00; g_payload[7] = 0x00;
+    g_payload[8] = 0x01; g_payload[9] = 0x01;  /* one pixel of index 1 */
+    e.length = 10;
+    publish_payload();
+    memset(out, 0xAA, sizeof(out));
+    TEST_ASSERT(v2_image_decode(&e, out, sizeof(out)) == true);
+    TEST_ASSERT(out[0] == 1 && out[1] == 0 && out[2] == 0 && out[3] == 0);
 
     /* blit clips to [0,239] x [0,134] inside the loop */
     uint8_t bi[4] = { 0, 0, 0, 0 };

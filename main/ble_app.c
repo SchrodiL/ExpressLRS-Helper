@@ -633,6 +633,8 @@ static void ble_handle_enter_config(const ble_frame_t *frame)
         return;
     } else if (s_config_owned) {
         status = BLE_CONFIG_ENTER_OK;
+    } else if (v2_ui_ota_active()) {
+        status = BLE_CONFIG_ENTER_BUSY;
     } else if (!v2_ui_monitor_mode()) {
         status = BLE_CONFIG_ENTER_BUSY;
     } else {

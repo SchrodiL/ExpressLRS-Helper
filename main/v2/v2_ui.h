@@ -33,6 +33,9 @@ uint8_t v2_ui_slide_active(void);
 /* 1 while the UI is in forwarding/monitor mode, 0 in settings mode. */
 uint8_t v2_ui_monitor_mode(void);
 
+/* 1 while the OTA Wi-Fi page is open or its hotspot is still running. */
+uint8_t v2_ui_ota_active(void);
+
 /*
  * Called from the BLE task when BLE enters/exits its own config mode. Safe to
  * call from another task: it only records a pending toast that the UI task

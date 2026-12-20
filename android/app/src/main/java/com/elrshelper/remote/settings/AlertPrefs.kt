@@ -58,7 +58,9 @@ class AlertPrefs(context: Context) {
 
         private const val KEY_MUTED = "voice_muted"
         private const val KEY_LOW_LQ = "threshold_low_lq"
-        private const val KEY_LOW_RSSI = "threshold_low_rssi"
+        // v2: the low_rssi comparison flipped from magnitude < threshold to
+        // magnitude > threshold, so previously saved values use opposite semantics.
+        private const val KEY_LOW_RSSI = "threshold_low_rssi_v2"
         private const val KEY_LOW_BATTERY_PCT = "threshold_low_battery_pct"
         private const val KEY_CRITICAL_BATTERY_PCT = "threshold_critical_battery_pct"
         private const val KEY_LOW_BATTERY_CELL_MV = "threshold_low_battery_cell_mv"

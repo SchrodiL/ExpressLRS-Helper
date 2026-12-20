@@ -37,8 +37,8 @@ object AlertIds {
 data class AlertThresholds(
     /** uplink_lq in 1..lowLq-1 triggers low_lq (default 70%). */
     val lowLq: Int = 70,
-    /** active antenna RSSI magnitude below this value triggers low_rssi (default 30). */
-    val lowRssi: Int = 30,
+    /** active antenna RSSI magnitude above this value triggers low_rssi (default 90, weaker than ~-90 dBm). */
+    val lowRssi: Int = 90,
     /** remaining_pct <= lowBatteryPct triggers low_battery (default 25%). */
     val lowBatteryPct: Int = 25,
     /** remaining_pct <= criticalBatteryPct triggers critical_battery (default 10%). */
@@ -212,7 +212,8 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
                     conditions.add(AlertIds.LINK_LOST)
                 } else {
                     if (t.uplinkLq > 0 && t.uplinkLq < thresholds.lowLq) conditions.add(AlertIds.LOW_LQ)
-                    if (t.activeRssi < thresholds.lowRssi) conditions.add(AlertIds.LOW_RSSI)
+                    // RSSI is a positive dBm magnitude: larger means weaker signal.
+                    if (t.activeRssi > thresholds.lowRssi) conditions.add(AlertIds.LOW_RSSI)
                 }
             }
 

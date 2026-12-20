@@ -82,7 +82,7 @@ class AlertEngineTest {
     fun defaultThresholdsMatchSpec() {
         val d = AlertThresholds()
         assertEquals(70, d.lowLq)
-        assertEquals(30, d.lowRssi)
+        assertEquals(90, d.lowRssi)
         assertEquals(25, d.lowBatteryPct)
         assertEquals(10, d.criticalBatteryPct)
         assertEquals(3500, d.lowBatteryCellMv)
@@ -296,23 +296,23 @@ class AlertEngineTest {
 
     @Test
     fun lowRssiUsesActiveAntennaMagnitudeAndThreshold() {
-        // active antenna 0 -> RSSI1 below 30
+        // RSSI is a positive dBm magnitude: larger means weaker. active antenna 0 -> RSSI1 above 90
         val a = connectedEngine()
-        assertEquals(listOf("low_rssi"), a.feed(100, telemetry(activeAntenna = 0, rssi1 = 29, rssi2 = 90)))
-        assertTrue(a.feed(200, telemetry(activeAntenna = 0, rssi1 = 30, rssi2 = 90)).isEmpty())
+        assertEquals(listOf("low_rssi"), a.feed(100, telemetry(activeAntenna = 0, rssi1 = 91, rssi2 = 10)))
+        assertTrue(a.feed(200, telemetry(activeAntenna = 0, rssi1 = 90, rssi2 = 10)).isEmpty())
         assertTrue(a.activeAlertIds().isEmpty())
-        assertTrue(a.feed(300, telemetry(activeAntenna = 0, rssi1 = 31, rssi2 = 5)).isEmpty())
+        assertTrue(a.feed(300, telemetry(activeAntenna = 0, rssi1 = 89, rssi2 = 200)).isEmpty())
 
         // active antenna 1 -> RSSI2 is used
         val b = connectedEngine()
-        assertTrue(b.feed(100, telemetry(activeAntenna = 1, rssi1 = 5, rssi2 = 45)).isEmpty())
-        assertEquals(listOf("low_rssi"), b.feed(200, telemetry(activeAntenna = 1, rssi1 = 5, rssi2 = 29)))
-        assertTrue(b.feed(300, telemetry(activeAntenna = 1, rssi1 = 5, rssi2 = 30)).isEmpty())
+        assertTrue(b.feed(100, telemetry(activeAntenna = 1, rssi1 = 200, rssi2 = 50)).isEmpty())
+        assertEquals(listOf("low_rssi"), b.feed(200, telemetry(activeAntenna = 1, rssi1 = 5, rssi2 = 91)))
+        assertTrue(b.feed(300, telemetry(activeAntenna = 1, rssi1 = 5, rssi2 = 90)).isEmpty())
         assertTrue(b.activeAlertIds().isEmpty())
 
         // invalid link flag gates low_rssi
         val c = connectedEngine()
-        assertTrue(c.feed(100, telemetry(linkValid = false, rssi1 = 5, rssi2 = 5)).isEmpty())
+        assertTrue(c.feed(100, telemetry(linkValid = false, rssi1 = 95, rssi2 = 95)).isEmpty())
     }
 
     // --- battery ---
@@ -476,7 +476,7 @@ class AlertEngineTest {
     @Test
     fun staleTelemetryClearsDerivedAlertsAndOnlyTelemetryLostFires() {
         val engine = connectedEngine()
-        val bad = telemetry(lq = 50, rssi1 = 20, remainingPct = 20)
+        val bad = telemetry(lq = 50, rssi1 = 95, remainingPct = 20)
         assertEquals(listOf("low_battery", "low_rssi", "low_lq"), engine.feed(100, bad))
         assertEquals(listOf("low_battery", "low_rssi", "low_lq"), engine.activeAlertIds())
 
@@ -514,7 +514,7 @@ class AlertEngineTest {
     @Test
     fun priorityOrderingCriticalThenLowRssiThenLowLq() {
         val engine = connectedEngine()
-        val fired = engine.feed(100, telemetry(lq = 50, rssi1 = 20, remainingPct = 10))
+        val fired = engine.feed(100, telemetry(lq = 50, rssi1 = 95, remainingPct = 10))
         assertEquals(listOf("critical_battery", "low_rssi", "low_lq"), fired)
         assertFalse(engine.isConditionActive("low_battery"))
     }
@@ -536,7 +536,7 @@ class AlertEngineTest {
                 criticalCooldownMs = 1_500L
             )
         )
-        val t = telemetry(lq = 85, rssi1 = 35, remainingPct = 28, voltageDv = 168, cellCount = 4)
+        val t = telemetry(lq = 85, rssi1 = 45, remainingPct = 28, voltageDv = 168, cellCount = 4)
         assertEquals(listOf("low_battery", "low_rssi", "low_lq"), engine.feed(100, t))
         // custom cooldown 1_000 ms
         assertTrue(engine.feed(600, t).isEmpty())

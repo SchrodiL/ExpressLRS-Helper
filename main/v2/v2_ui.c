@@ -9005,7 +9005,13 @@ static void menu_enter(void)
 // the same particle dissolve/reassemble transition to the QR page.
 static void ota_scene_enter_from_confirm(void)
 {
+    /* Claim OTA atomically against BLE config before touching the radio. */
+    if (!v2_bridge_ota_enter()) {
+        toast("BLE CONFIG MODE");
+        return;
+    }
     if (!ota_wifi_start()) {
+        v2_bridge_ota_exit();
         toast("WIFI FAILED");
         return;
     }
@@ -9026,6 +9032,7 @@ static void ota_scene_enter_from_confirm(void)
 static void ota_scene_leave(void)
 {
     ota_wifi_stop();
+    v2_bridge_ota_exit();
     s.ota_restart_ms = 0;
     particle_capture();
     scene_t back = s.ota_return_scene;
@@ -9038,9 +9045,11 @@ static void ota_scene_leave(void)
     particle_transition_start();
 }
 
-static void enter_settings_mode(void)
+static bool enter_settings_mode(void)
 {
-    v2_bridge_set_settings_mode(true);
+    if (!v2_bridge_set_settings_mode(true)) {
+        return false;
+    }
     s.monitor = false;
     s.slide_active = false;
     s.params_loaded = false;
@@ -9079,6 +9088,7 @@ static void enter_settings_mode(void)
     s.last_input_ms = now_ms();
     s.toast[0] = '\0';
     ESP_LOGI(TAG, "settings mode ON (RC forwarding closed)");
+    return true;
 }
 
 static void leave_settings_mode(void)
@@ -9205,8 +9215,10 @@ static void handle_key(const v2_key_event_t *ev)
                 particle_capture();
                 if (s.mode_confirm_kind == MODE_CONFIRM_EXIT_SETUP) {
                     leave_settings_mode();
-                } else {
-                    enter_settings_mode();
+                } else if (!enter_settings_mode()) {
+                    toast("BLE CONFIG MODE");
+                    mode_confirm_close_to(s.mode_confirm_back);
+                    return;
                 }
                 s.scene_ms = now_ms();
                 s.last_input_ms = now_ms();
@@ -9942,6 +9954,7 @@ void v2_ui_task(void *arg)
         // upload locks the page until it completes and the device reboots.
         if (s.scene != SC_OTA_WIFI && ota_wifi_running()) {
             ota_wifi_stop();
+            v2_bridge_ota_exit();
         }
         if (s.scene == SC_OTA_WIFI) {
             if (ota_wifi_take_failed()) {
@@ -10183,6 +10196,14 @@ uint8_t v2_ui_slide_active(void)
 uint8_t v2_ui_monitor_mode(void)
 {
     return s.monitor ? 1 : 0;
+}
+
+/* 1 while the OTA Wi-Fi page/hotspot owns the mode claim. Read through the
+ * bridge's lock-protected claim rather than touching UI state from the BLE
+ * task, so OTA and BLE config cannot overlap. */
+uint8_t v2_ui_ota_active(void)
+{
+    return v2_bridge_ota_active() ? 1 : 0;
 }
 
 void v2_ui_ble_config_notify(bool active)
