@@ -167,7 +167,7 @@ void crsf_params_start_load(uint8_t device_id, uint16_t field_count)
 	if (!crsf_params_is_loaded(device_id)) {
 		crsf_params_reset_device(device_id);
 	}
-	ESP_LOGI(TAG, "Starting load of parameter fields 0..%u for device 0x%02X",
+	ESP_LOGI(TAG, "Starting load of parameter fields 1..%u for device 0x%02X",
 			 field_count, device_id);
 }
 
@@ -513,7 +513,7 @@ static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 
 	size_t offset = 0;
 	field->parent = payload[offset++];
-	field->type = payload[offset] & 0x7F;
+	field->type = payload[offset] & CRSF_PARAM_FIELD_TYPE_MASK;
 	field->hidden = (payload[offset] & CRSF_PARAM_FIELD_HIDDEN_FLAG) ? true : false;
 	offset++;
 
@@ -808,7 +808,7 @@ void crsf_params_handle_response(const uint8_t *frame, size_t frame_len)
 	}
 
 	// Mark device as loaded when responses complete. Field ids are inclusive:
-	// ELRS uses 0 (root folder) .. fields_count, see elrs.lua/crossfire spec.
+	// real parameters are 1..fields_count (0 is the unused root folder).
 	if (chunks_remain == 0) {
 		bool loaded_now = false;
 		portENTER_CRITICAL(&s_params_lock);
@@ -959,7 +959,7 @@ void crsf_params_apply_write(uint8_t device_id, uint8_t field_id,
 
 	portENTER_CRITICAL(&s_params_lock);
 	crsf_param_field_t *field = &device->params[field_id];
-	const uint8_t type = field->type & 0x7F;
+	const uint8_t type = field->type & CRSF_PARAM_FIELD_TYPE_MASK;
 
 	switch (type) {
 	case PARAM_FIELD_UINT8:

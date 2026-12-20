@@ -36,6 +36,8 @@
 
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 
 #include "crsf_driver.h"
 #include "crsf_params.h"
@@ -111,7 +113,9 @@ int gpio_set_pull_mode(gpio_num_t p, gpio_pull_mode_t m) { (void)p; (void)m; ret
 
 /*
  * The five-way ladder, in raw ADC counts, from main/v2/v2_key.c. KEY_NONE is
- * the idle level the 10k pull-up produces.
+ * the idle level the 10k pull-up produces. The firmware now maps calibrated
+ * millivolts, so adc_cali_raw_to_voltage() below reproduces the curve measured
+ * on the real board; these raw values still select the same keys.
  */
 #define KEY_UP 2330
 #define KEY_LEFT 2540
@@ -119,6 +123,24 @@ int gpio_set_pull_mode(gpio_num_t p, gpio_pull_mode_t m) { (void)p; (void)m; ret
 #define KEY_DOWN 3820
 #define KEY_CENTER 1615
 #define KEY_NONE 4095
+
+/*
+ * Calibration points measured on the bridge board (raw count, millivolts),
+ * straight from the comments in main/v2/v2_key.c plus the idle level. The host
+ * has no eFuse calibration, so it interpolates this table instead: the firmware
+ * keeps its real millivolt code path and picks the same keys.
+ */
+static const struct {
+    int raw;
+    int mv;
+} s_cali_points[] = {
+    {1617, 1160},   // CENTER, F1 2.7k
+    {2395, 1707},   // UP,     F2 7.5k
+    {2541, 1808},   // LEFT,   F3 18k
+    {3472, 2442},   // RIGHT,  F4 30k
+    {3825, 2670},   // DOWN,   F5 68k
+    {4095, 2838},   // idle
+};
 
 /*
  * Interactive hold: the on-screen joystick keeps a key down for as long as the
@@ -144,6 +166,49 @@ int adc_oneshot_read(adc_oneshot_unit_handle_t h, adc_channel_t ch, int *out)
     *out = s_held_adc != KEY_NONE
                ? s_held_adc
                : (s_script_n > 0 ? adc_at(s_now_ms) : KEY_NONE);
+    return 0;
+}
+
+/*
+ * ADC calibration stand-in. The firmware converts raw counts to millivolts and
+ * then matches the nearest calibrated key centre, so the shim interpolates the
+ * measured table above (piecewise linear, clamped at both ends). Returns the
+ * real ESP-IDF error code on a NULL handle, which the firmware treats as "no
+ * calibration data" and falls back to raw counts - the same path the device
+ * takes on a chip without calibration.
+ */
+int adc_cali_create_scheme_curve_fitting(
+    const adc_cali_curve_fitting_config_t *config, adc_cali_handle_t *ret_handle)
+{
+    (void)config;
+    if (ret_handle == NULL) {
+        return -1;   /* ESP_ERR_INVALID_ARG */
+    }
+    *ret_handle = (adc_cali_handle_t)&s_cali_points[0];
+    return 0;        /* ESP_OK */
+}
+
+int adc_cali_raw_to_voltage(adc_cali_handle_t handle, int raw, int *voltage)
+{
+    if (handle == NULL || voltage == NULL) {
+        return -1;   /* ESP_ERR_INVALID_ARG */
+    }
+    const int n = (int)(sizeof(s_cali_points) / sizeof(s_cali_points[0]));
+    if (raw <= s_cali_points[0].raw) {
+        *voltage = s_cali_points[0].mv;
+        return 0;
+    }
+    for (int i = 1; i < n; i++) {
+        if (raw <= s_cali_points[i].raw) {
+            const int raw0 = s_cali_points[i - 1].raw;
+            const int raw1 = s_cali_points[i].raw;
+            const int mv0 = s_cali_points[i - 1].mv;
+            const int mv1 = s_cali_points[i].mv;
+            *voltage = mv0 + (raw - raw0) * (mv1 - mv0) / (raw1 - raw0);
+            return 0;
+        }
+    }
+    *voltage = s_cali_points[n - 1].mv;
     return 0;
 }
 

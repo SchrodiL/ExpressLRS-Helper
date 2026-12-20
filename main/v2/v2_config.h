@@ -1,6 +1,6 @@
 #pragma once
 
-// Bridge/forwarder board (ELRS helper V2): ST7789V 240x135 SPI,
+// Bridge/forwarder board (ELRS helper): ST7789V 240x135 SPI,
 // 3.3V 5-way key ladder.
 // Topology: radio (PL18 Ultra CRSF2, SPORTI) -> GPIO7 (RMT 8N0.5)
 //           module (ELRS TX, SPORTO)          -> GPIO0 (UART 8N1 half-duplex)
@@ -38,7 +38,7 @@
 #define V2_KEY_ADC_UNIT      ADC_UNIT_1
 // Raw ADC above this is treated as "no key" (idle ~4095). Between the
 // centres everything is mapped to the nearest one, no dead zones.
-// New key ladder (2.7k/7.5k/15k/30k/68k on F1..F5): measured on the real
+// New key ladder (2.7k/7.5k/18k/30k/68k on F1..F5): measured on the real
 // bridge board, DOWN reads ~3820 and idle is 4095, so the idle threshold is
 // 3950.
 #define V2_KEY_IDLE_ABOVE   3950

@@ -23,8 +23,8 @@ static const char *TAG = "bridge";
 // PL18 sends a 26-byte 0xEE/0x16 frame (~594 us at 416000 8N0.5) and
 // releases the half-duplex line ~800 us after the frame start. Our RMT RX
 // done event fires ~25 us after the last edge (~620 us after the start).
-// Wait until done + 350 us (~970 us after start) before driving the line.
-#define BRIDGE_TX_START_DELAY_US  350
+// Wait until done + 300 us (~920 us after start) before driving the line.
+#define BRIDGE_TX_START_DELAY_US  300
 // Minimum idle gap between two module -> radio frames.
 #define BRIDGE_TX_GAP_US          250
 // Keep the end of the last transmission this far ahead of the next radio
@@ -65,6 +65,14 @@ static bridge_frame_t s_txq[BRIDGE_TXQ_LEN];
 static uint8_t s_tx_head = 0;
 static uint8_t s_tx_tail = 0;
 static uint8_t s_tx_count = 0;
+
+// Passive-parser frames queued in forwarding mode and fed to the CRSF driver
+// after the critical module -> radio transmissions have been started.
+#define BRIDGE_PARSEQ_LEN 16
+static bridge_frame_t s_parseq[BRIDGE_PARSEQ_LEN];
+static uint8_t s_parse_head = 0;
+static uint8_t s_parse_tail = 0;
+static uint8_t s_parse_count = 0;
 
 static uint8_t s_acc[BRIDGE_UART_ACCUM_LEN];
 static size_t s_acc_len = 0;
@@ -128,6 +136,40 @@ static void txq_clear(void)
     s_tx_count = 0;
 }
 
+static void parseq_clear(void)
+{
+    s_parse_head = 0;
+    s_parse_tail = 0;
+    s_parse_count = 0;
+}
+
+static void parseq_push(const uint8_t *frame, size_t len)
+{
+    if (len == 0 || len > BRIDGE_FRAME_MAX) {
+        return;
+    }
+    if (s_parse_count >= BRIDGE_PARSEQ_LEN) {
+        // Keep the newest monitor data; the parser state tolerates gaps.
+        s_parse_head = (uint8_t)((s_parse_head + 1) % BRIDGE_PARSEQ_LEN);
+        s_parse_count--;
+    }
+    bridge_frame_t *slot = &s_parseq[s_parse_tail];
+    slot->len = (uint8_t)len;
+    memcpy(slot->data, frame, len);
+    s_parse_tail = (uint8_t)((s_parse_tail + 1) % BRIDGE_PARSEQ_LEN);
+    s_parse_count++;
+}
+
+static void bridge_process_parseq(void)
+{
+    while (s_parse_count > 0) {
+        const bridge_frame_t *slot = &s_parseq[s_parse_head];
+        crsf_driver_bridge_feed_frame(slot->data, slot->len, false);
+        s_parse_head = (uint8_t)((s_parse_head + 1) % BRIDGE_PARSEQ_LEN);
+        s_parse_count--;
+    }
+}
+
 static void txq_push(const uint8_t *frame, size_t len)
 {
     if (len == 0 || len > BRIDGE_FRAME_MAX) {
@@ -164,18 +206,24 @@ static void module_handle_frame(const uint8_t *frame, size_t len)
     // not be queued for the radio (RC is closed). In forwarding mode the
     // replies to the helper's own queries (0x29 device info, 0x2E ELRS
     // status) are for the UI only.
-    if (!s_settings_active) {
-        const int64_t now_us = esp_timer_get_time();
-        const bool helper_reply =
-            (frame[2] == 0x29 || frame[2] == 0x2E) &&
-            now_us < s_helper_reply_until_us;
-        if (helper_reply) {
-            s_module_reply_us = now_us;
-        } else {
-            txq_push(norm, len);
-        }
+    if (s_settings_active) {
+        // Settings mode owns the parser synchronously.
+        crsf_driver_bridge_feed_frame(norm, len, false);
+        return;
     }
-    crsf_driver_bridge_feed_frame(norm, len, false);
+
+    const int64_t now_us = esp_timer_get_time();
+    const bool helper_reply =
+        (frame[2] == 0x29 || frame[2] == 0x2E) &&
+        now_us < s_helper_reply_until_us;
+    if (helper_reply) {
+        s_module_reply_us = now_us;
+    } else {
+        txq_push(norm, len);
+    }
+    // Defer the passive-monitor parse so it does not sit between a module
+    // reply arriving and the reply being forwarded to the radio.
+    parseq_push(norm, len);
 }
 
 static void module_feed_bytes(const uint8_t *data, size_t n)
@@ -311,46 +359,73 @@ static void bridge_try_tx(void)
 
     while (s_tx_enabled && s_tx_count > 0) {
         int64_t now = esp_timer_get_time();
+        int64_t wait_until = 0;
+
         if (now < s_window_start_us) {
             if (s_window_start_us - now > 600) {
                 return;
             }
-            while (esp_timer_get_time() < s_window_start_us) {
-            }
-            now = esp_timer_get_time();
-        }
-        if (now > s_window_end_us) {
-            return;
-        }
-        if (now < s_next_tx_us) {
-            if (!sent_in_call) {
+            wait_until = s_window_start_us;
+        } else {
+            if (now > s_window_end_us) {
                 return;
             }
-            // Back-to-back telemetry replies: wait out only the inter-frame
-            // gap instead of sleeping a full bridge loop tick between them.
-            if (s_next_tx_us - now > 600) {
-                return;
+            if (now < s_next_tx_us) {
+                if (!sent_in_call) {
+                    return;
+                }
+                // Back-to-back telemetry replies: wait out only the
+                // inter-frame gap instead of sleeping a full bridge loop tick
+                // between them.
+                if (s_next_tx_us - now > 600) {
+                    return;
+                }
+                wait_until = s_next_tx_us;
             }
-            while (esp_timer_get_time() < s_next_tx_us) {
+        }
+
+        const bridge_frame_t *slot = &s_txq[s_tx_head];
+        const size_t len = slot->len;
+        // Build the RMT symbols before waiting for the reply window, so the
+        // CPU conversion is not on the critical path once the window opens.
+        if (!v2_radio_link_prepare_tx(slot->data, len)) {
+            s_tx_head = (uint8_t)((s_tx_head + 1) % BRIDGE_TXQ_LEN);
+            s_tx_count--;
+            s_stats.radio_tx_fail++;
+            continue;
+        }
+
+        if (wait_until > now) {
+            while (esp_timer_get_time() < wait_until) {
             }
             now = esp_timer_get_time();
             if (now > s_window_end_us) {
                 return;
             }
+            if (now < s_next_tx_us) {
+                if (!sent_in_call) {
+                    return;
+                }
+                if (s_next_tx_us - now > 600) {
+                    return;
+                }
+                while (esp_timer_get_time() < s_next_tx_us) {
+                }
+                now = esp_timer_get_time();
+                if (now > s_window_end_us) {
+                    return;
+                }
+            }
         }
 
-        const bridge_frame_t *slot = &s_txq[s_tx_head];
-        const int64_t dur_us = (int64_t)slot->len * 25 + 100;
+        const int64_t dur_us = (int64_t)len * 25 + 100;
         if (now + dur_us > s_window_end_us) {
             return;
         }
-        uint8_t buf[BRIDGE_FRAME_MAX];
-        const size_t len = slot->len;
-        memcpy(buf, slot->data, len);
         s_tx_head = (uint8_t)((s_tx_head + 1) % BRIDGE_TXQ_LEN);
         s_tx_count--;
 
-        if (v2_radio_link_send(buf, len)) {
+        if (v2_radio_link_send_prepared()) {
             s_stats.radio_tx++;
         } else {
             s_stats.radio_tx_fail++;
@@ -425,6 +500,22 @@ static void bridge_try_module_queries(void)
     }
 }
 
+static TaskHandle_t s_bridge_task = NULL;
+
+static void bridge_uart_wake_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        if (!halfduplex_uart_wait_event()) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (s_bridge_task) {
+            xTaskNotifyGive(s_bridge_task);
+        }
+    }
+}
+
 static void bridge_task(void *arg)
 {
     (void)arg;
@@ -439,10 +530,16 @@ static void bridge_task(void *arg)
         }
     }
 
+    s_bridge_task = xTaskGetCurrentTaskHandle();
+    if (xTaskCreate(bridge_uart_wake_task, "bridge_uart_wake", 2048, NULL, 7,
+                    NULL) != pdPASS) {
+        ESP_LOGW(TAG, "UART wake task failed; using 1 ms polling");
+    }
+
     uint32_t last_log_ms = xTaskGetTickCount();
     while (1) {
-        // Woken by the RMT RX done callback, or at least every 1 ms to poll
-        // the module UART / reply window.
+        // Woken by the RMT RX done callback, by module UART events, or at
+        // least every 1 ms for timers and the reply window.
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
 
         // Mode transition: RC forwarding <-> helper-owned CRSF settings.
@@ -452,6 +549,7 @@ static void bridge_task(void *arg)
         if (settings_req != s_settings_active) {
             s_settings_active = settings_req;
             txq_clear();
+            parseq_clear();
             s_acc_len = 0;
             s_have_last = false;
             s_period_samples = 0;
@@ -498,6 +596,7 @@ static void bridge_task(void *arg)
             crsf_driver_bridge_poll();
         } else {
             bridge_try_tx();
+            bridge_process_parseq();
             bridge_try_module_queries();
             crsf_driver_bridge_poll();
         }

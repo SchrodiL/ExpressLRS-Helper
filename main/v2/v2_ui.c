@@ -176,6 +176,7 @@ typedef struct {
     uint32_t last_input_ms;    // last key event timestamp
     bool ota_hold_active;      // monitor home: DOWN hold in progress
     uint32_t ota_hold_ms;      // timestamp when DOWN was pressed
+    int8_t hnav_dir;           // pending LEFT/RIGHT short-press on carousels
     bool prev_connected;       // module link edge detection
     scene_t ota_return_scene;  // page restored when the hotspot closes
     uint32_t ota_restart_ms;   // 0 = none; deadline to reboot after OTA
@@ -889,7 +890,7 @@ static bool name_contains(const char *name, const char *needle)
 
 static uint8_t field_type(const crsf_param_field_t *f)
 {
-    return f->type & 0x7F;
+    return f->type & CRSF_PARAM_FIELD_TYPE_MASK;
 }
 
 static void dashboard_scan(void)
@@ -1528,6 +1529,26 @@ static int16_t find_param_by_name_type_exact(const char *needle, uint8_t type)
     return -1;
 }
 
+// ELRS 3.5 and 4.x expose the firmware version as an INFO field whose
+// dynamic name carries the regulatory domain, e.g. "3.5.0 EU868".
+static int16_t find_elrs_version_info_id(void)
+{
+    const uint8_t count = crsf_params_get_count(MODULE_ID);
+    for (uint8_t id = 1; id <= count && id < CRSF_PARAM_MAX; id++) {
+        crsf_param_field_t f;
+        if (!crsf_params_get_field_snapshot(MODULE_ID, id, &f)) {
+            continue;
+        }
+        if (f.hidden || field_type(&f) != PARAM_FIELD_INFO) {
+            continue;
+        }
+        if (f.name[0] >= '0' && f.name[0] <= '9' && strchr(f.name, '.')) {
+            return (int16_t)id;
+        }
+    }
+    return -1;
+}
+
 static void refresh_rf_info(void)
 {
     const bool module_ok = s.status.connected;
@@ -1551,19 +1572,35 @@ static void refresh_rf_info(void)
             strcpy(s.rf_band, "D.B.");
         } else {
             const int16_t rid = find_param_by_name("PACKET RATE");
+            bool dual = false;
             bool is_24g = false;
             if (rid >= 0 && crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)rid, &f)) {
+                // ELRS 3.5 LR1121 lists both bands in one Packet Rate field:
+                // "250 Low Band" ... "500 2.4G" ... "X100 Full".
+                dual = name_contains(f.values, "LOW BAND") &&
+                       name_contains(f.values, "2.4G");
                 is_24g = name_contains(f.values, "F1000") ||
                          name_contains(f.values, "500Hz") ||
                          name_contains(f.values, "D500") ||
                          name_contains(f.values, "333");
             }
-            if (is_24g) {
+            if (dual) {
+                strcpy(s.rf_band, "D.B.");
+            } else if (is_24g) {
                 strcpy(s.rf_band, "2.4G");
-            } else if (name_contains(s.status.device_name, "868")) {
-                strcpy(s.rf_band, "868M");
             } else {
-                strcpy(s.rf_band, "915M");
+                bool is_868 = name_contains(s.status.device_name, "868");
+                if (!is_868) {
+                    // ELRS 3.5 has no "RF Band" field; the regulatory domain
+                    // is appended to the version INFO field name.
+                    const int16_t vid = find_elrs_version_info_id();
+                    crsf_param_field_t vf;
+                    if (vid >= 0 &&
+                        crsf_params_get_field_snapshot(MODULE_ID, (uint8_t)vid, &vf)) {
+                        is_868 = name_contains(vf.name, "868");
+                    }
+                }
+                strcpy(s.rf_band, is_868 ? "868M" : "915M");
             }
         }
     }
@@ -3607,7 +3644,7 @@ typedef enum {
     QK_RATE,
     QK_TELE,
     QK_SWCH,
-    QK_LINK,    // Link Mode: Normal / MAVLink (ELRS 4.1+)
+    QK_LINK,    // Link Mode: Normal / MAVLink
     QK_PWR,     // Max Power (dual-band pairs show the 2.4 GHz side)
     QK_BAND,    // RF Band: 2.4G / SubG / Dual
     QK_ANT,     // Antenna Mode: GEMI / ANT1 / ANT2 / SWCH
@@ -3746,9 +3783,16 @@ static const quick_param_def_t *quick_page_defs(int page, int *count)
 
 static int16_t quick_def_id(const quick_param_def_t *def)
 {
-    return def->type == PARAM_FIELD_INFO
-               ? find_param_by_name_type_exact(def->name, def->type)
-               : find_param_by_name_type(def->name, def->type);
+    if (def->type == PARAM_FIELD_INFO) {
+        return find_param_by_name_type_exact(def->name, def->type);
+    }
+    int16_t id = find_param_by_name_type(def->name, def->type);
+    if (id < 0 && def->kind == QK_VTXB) {
+        // ELRS 3.5 calls the VTX band row "Band" instead of "Band/Enable".
+        // Match it exactly so the RF "Band" field can never be picked.
+        id = find_param_by_name_type_exact("BAND", def->type);
+    }
+    return id;
 }
 
 /*
@@ -4080,12 +4124,28 @@ static void quick_row_value(int row, char *out, size_t n)
         }
         switch (kind) {
         case QK_RATE: {
+            // ELRS 3.5 LR1121 labels spell the band out after the rate
+            // ("250 Low Band", "500 2.4G", "333 Full 2.4G"); shorten those
+            // to keep the row as compact as the 4.x labels.
+            char *lb = strstr(opt, " Low Band");
+            if (lb) {
+                strcpy(lb, " LB");
+            }
+            char *g24 = strstr(opt, " 2.4G");
+            if (g24) {
+                strcpy(g24, " 2G");
+            }
             char *full = strstr(opt, " Full");
             if (full) {
                 // "500Hz Full" -> "500HzF": no space, so the compact unit
                 // below still leaves the value at the common font scale.
+                // Keep a trailing band marker: "200 Full Low Band" -> "200F LB".
                 full[0] = 'F';
-                full[1] = 0;
+                if (full[5] != '\0') {
+                    memmove(full + 1, full + 5, strlen(full + 5) + 1);
+                } else {
+                    full[1] = '\0';
+                }
             }
             // "500Hz" -> "500~": '~' is the one-cell "Hz" ligature, so the
             // rate row keeps the same value font scale as the other rows.
@@ -4113,7 +4173,10 @@ static void quick_row_value(int row, char *out, size_t n)
             quick_ant_text(opt, out, n);
             break;
         case QK_VTXB:
-            snprintf(out, n, "%s", strstr(opt, "Disabled") ? "OFF" : opt);
+            snprintf(out, n, "%s",
+                     (strstr(opt, "Disabled") || name_equals_ci(opt, "Off"))
+                         ? "OFF"
+                         : opt);
             break;
         case QK_VTXP:
             snprintf(out, n, "%s", strcmp(opt, "-") == 0 ? "NONE" : opt);
@@ -6507,7 +6570,7 @@ static bool profile_parse_rate_label(const char *src, profile_rate_info_t *out)
     char buf[PROFILE_LABEL_LEN + 8];
     profile_strip_note(src, buf, sizeof(buf));
     char *p = buf;
-    uint8_t prefix = 0;   // 0 none, 1 D, 2 DK, 3 F, 4 K
+    uint8_t prefix = 0;   // 0 none, 1 D, 2 DK, 3 F, 4 K, 5 X (dual-band)
     if ((p[0] == 'D' || p[0] == 'd') && (p[1] == 'K' || p[1] == 'k')) {
         prefix = 2;
         p += 2;
@@ -6519,6 +6582,9 @@ static bool profile_parse_rate_label(const char *src, profile_rate_info_t *out)
         p++;
     } else if (p[0] == 'K' || p[0] == 'k') {
         prefix = 4;
+        p++;
+    } else if (p[0] == 'X' || p[0] == 'x') {
+        prefix = 5;
         p++;
     }
     if (!(p[0] >= '0' && p[0] <= '9')) {
@@ -6542,18 +6608,24 @@ static bool profile_parse_rate_label(const char *src, profile_rate_info_t *out)
         p++;
     }
     bool full = false;
-    if (*p) {
-        if (strcasecmp(p, "Full") == 0) {
-            full = true;
-            p += 4;
-        } else {
-            return false;
-        }
+    if (strncasecmp(p, "Full", 4) == 0 &&
+        (p[4] == '\0' || p[4] == ' ' || p[4] == '\t')) {
+        full = true;
+        p += 4;
     }
     while (*p == ' ' || *p == '\t') {
         p++;
     }
-    if (*p || hz == 0) {
+    if (*p) {
+        // ELRS 3.5 LR1121 appends the band after the rate ("Low Band",
+        // "2.4G"/"2.4GHz"). It does not change the numeric rate identity.
+        if (strcasecmp(p, "Low Band") != 0 &&
+            strcasecmp(p, "LowBand") != 0 &&
+            strncasecmp(p, "2.4", 3) != 0) {
+            return false;
+        }
+    }
+    if (hz == 0) {
         return false;
     }
     out->hz = (uint16_t)hz;
@@ -6584,6 +6656,11 @@ static bool profile_parse_rate_label(const char *src, profile_rate_info_t *out)
         out->family = 1;
         out->mode = 4;
         break;
+    case 5:   // ELRS 3.5 X100/X150 dual-band mode
+        out->dvda = 0;
+        out->family = 0;
+        out->mode = 6;
+        break;
     default:
         out->dvda = 0;
         out->family = 0;
@@ -6594,12 +6671,24 @@ static bool profile_parse_rate_label(const char *src, profile_rate_info_t *out)
 }
 
 // Band implied by an exclusive rate label; 0 for shared labels (50Hz,
-// 100Hz Full, 250Hz) and the dual-band X modes (caller uses RF Band for X).
+// 100Hz Full, 250Hz) whose band comes from the RF Band field.
 static uint8_t profile_rate_label_band(const char *label)
 {
     profile_rate_info_t r;
     if (!profile_parse_rate_label(label, &r)) {
         return PROFILE_BAND_UNKNOWN;
+    }
+    if (r.mode == 6) {
+        return PROFILE_BAND_X;         // X100 / X150 dual-band mode
+    }
+    // ELRS 3.5 LR1121 labels carry an explicit band suffix.
+    char norm[PROFILE_LABEL_LEN + 8];
+    profile_norm(norm, sizeof(norm), label);
+    if (strstr(norm, "lowband")) {
+        return PROFILE_BAND_SUB;
+    }
+    if (strstr(norm, "24g")) {
+        return PROFILE_BAND_24G;
     }
     if (r.mode == 1) {
         return PROFILE_BAND_SUB;       // D50Hz
@@ -6651,13 +6740,29 @@ static int profile_rate_score(const profile_rate_info_t *src,
     return score;
 }
 
+// Prefer a slot whose label names the band we are targeting (ELRS 3.5 lists
+// Low Band and 2.4G rates with the same Hz in one field).
+static int profile_rate_band_score(const crsf_param_field_t *f, int slot,
+                                   uint8_t prefer_band)
+{
+    if (prefer_band == PROFILE_BAND_UNKNOWN) {
+        return 0;
+    }
+    char raw[PROFILE_LABEL_LEN + 1];
+    if (!profile_select_label(f, (uint8_t)slot, raw, sizeof(raw))) {
+        return 0;
+    }
+    return profile_rate_label_band(raw) == prefer_band ? 4 : 0;
+}
+
 // Resolve a Packet Rate option on the target module:
 //   T1 exact canonical label (Hz + Full + mode)
 //   T2 same Hz, best Full/family/DVDA match, then lowest slot index
 //   T3 numeric fallback: clamp to max/min Hz, otherwise nearest Hz; ties
 //      prefer the lower Hz; then the same attribute ranking
 // Returns the CRSF slot index (empty slots included) or -1.
-static int profile_rate_index(const crsf_param_field_t *f, const char *label)
+static int profile_rate_index(const crsf_param_field_t *f, const char *label,
+                              uint8_t prefer_band)
 {
     if (!f || !label) {
         return -1;
@@ -6672,13 +6777,22 @@ static int profile_rate_index(const crsf_param_field_t *f, const char *label)
     }
     profile_rate_info_t r;
 
+    int exact = -1;
+    int exact_score = -1;
     for (int i = 0; i < count; i++) {
         if (!profile_rate_at(f, i, &r)) {
             continue;
         }
         if (r.hz == src.hz && r.full == src.full && r.mode == src.mode) {
-            return i;
+            const int score = profile_rate_band_score(f, i, prefer_band);
+            if (score > exact_score) {
+                exact_score = score;
+                exact = i;
+            }
         }
+    }
+    if (exact >= 0) {
+        return exact;
     }
 
     int best = -1;
@@ -6687,7 +6801,8 @@ static int profile_rate_index(const crsf_param_field_t *f, const char *label)
         if (!profile_rate_at(f, i, &r) || r.hz != src.hz) {
             continue;
         }
-        const int score = profile_rate_score(&src, &r);
+        const int score = profile_rate_score(&src, &r) +
+                          profile_rate_band_score(f, i, prefer_band);
         if (score > best_score) {
             best_score = score;
             best = i;
@@ -6744,7 +6859,8 @@ static int profile_rate_index(const crsf_param_field_t *f, const char *label)
         if (!profile_rate_at(f, i, &r) || r.hz != want_hz) {
             continue;
         }
-        const int score = profile_rate_score(&src, &r);
+        const int score = profile_rate_score(&src, &r) +
+                          profile_rate_band_score(f, i, prefer_band);
         if (score > best_score) {
             best_score = score;
             best = i;
@@ -7126,7 +7242,8 @@ static bool profile_collect(profile_blob_t *b)
                 b->band = rb;
             }
         }
-        if (type == PARAM_FIELD_SELECT && profile_is_rf_band_name(f.name)) {
+        if (type == PARAM_FIELD_SELECT && profile_is_rf_band_name(f.name) &&
+            profile_field_has_rf_bands(&f)) {
             char blabel[PROFILE_LABEL_LEN + 1];
             blabel[0] = 0;
             profile_select_label(&f, (uint8_t)f.value, blabel, sizeof(blabel));
@@ -7342,7 +7459,7 @@ static uint32_t s_apply_wait_deadline_ms;
 
 static int profile_classify_entry(const uint8_t *e)
 {
-    if (!e || (e[P_OFF_TYPE] & 0x7F) != PARAM_FIELD_SELECT) {
+    if (!e || (e[P_OFF_TYPE] & CRSF_PARAM_FIELD_TYPE_MASK) != PARAM_FIELD_SELECT) {
         return -1;
     }
     const char *name = (const char *)e;
@@ -7373,7 +7490,7 @@ static uint8_t profile_blob_band(const profile_blob_t *b)
     }
     for (uint8_t i = 0; i < b->count; i++) {
         const uint8_t *e = b->e[i];
-        if ((e[P_OFF_TYPE] & 0x7F) != PARAM_FIELD_SELECT) {
+        if ((e[P_OFF_TYPE] & CRSF_PARAM_FIELD_TYPE_MASK) != PARAM_FIELD_SELECT) {
             continue;
         }
         if (profile_is_rf_band_name((const char *)e)) {
@@ -7385,7 +7502,7 @@ static uint8_t profile_blob_band(const profile_blob_t *b)
     }
     for (uint8_t i = 0; i < b->count; i++) {
         const uint8_t *e = b->e[i];
-        if ((e[P_OFF_TYPE] & 0x7F) != PARAM_FIELD_SELECT) {
+        if ((e[P_OFF_TYPE] & CRSF_PARAM_FIELD_TYPE_MASK) != PARAM_FIELD_SELECT) {
             continue;
         }
         if (profile_is_rate_field_name((const char *)e)) {
@@ -7759,7 +7876,11 @@ static void profile_apply_step(uint32_t now)
             crsf_param_field_t f;
             const int id = profile_find_target_field(PROFILE_E_RATE, &f);
             if (id >= 0) {
-                const int idx = profile_rate_index(&f, label);
+                const uint8_t prefer_band =
+                    s_apply_target_band != PROFILE_BAND_UNKNOWN
+                        ? s_apply_target_band
+                        : s_apply_source_band;
+                const int idx = profile_rate_index(&f, label, prefer_band);
                 if (idx >= 0 && (int)f.value != idx) {
                     bool wrote = false;
                     if (!profile_apply_select((uint8_t)id, idx, now, &wrote)) {
@@ -8895,6 +9016,7 @@ static void ota_scene_enter_from_confirm(void)
         s.ota_return_scene = SC_DEVICE;
     }
     s.ota_restart_ms = 0;
+    s.hnav_dir = 0;
     s.scene = SC_OTA_WIFI;
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
@@ -8926,6 +9048,7 @@ static void enter_settings_mode(void)
     s.rebuild_pending = false;
     s.reload_scheduled = false;
     s.refresh_quiet = false;
+    s.hnav_dir = 0;
     s.menu_n = 0;
     s.menu_sel = 0;
     s.menu_top = 0;
@@ -8967,6 +9090,7 @@ static void leave_settings_mode(void)
     s.load_requested = false;
     s.rebuild_pending = false;
     s.reload_scheduled = false;
+    s.hnav_dir = 0;
     s.scene = SC_DEVICE;
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
@@ -8983,6 +9107,7 @@ static void mode_confirm_open(mode_confirm_kind_t kind)
     s.mode_confirm_from = 0;
     s.mode_confirm_ms = 0;
     s.ota_hold_active = false;
+    s.hnav_dir = 0;
     s.scene = SC_MODE_CONFIRM;
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
@@ -9092,7 +9217,9 @@ static void handle_key(const v2_key_event_t *ev)
             return;
         }
         if (ev->key == V2_KEY_LEFT && press) {
-            mode_confirm_close_to(s.mode_confirm_back);
+            if (s.mode_confirm_kind != MODE_CONFIRM_OTA) {
+                mode_confirm_close_to(s.mode_confirm_back);
+            }
             return;
         }
         return;
@@ -9159,11 +9286,6 @@ static void handle_key(const v2_key_event_t *ev)
 
     if (s.scene == SC_QUICK) {
         if (s.quick_edit) {
-            if (ev->key == V2_KEY_LEFT && longp) {
-                s.quick_edit = false;
-                scene_slide(SC_DEVICE, 1, -1);
-                return;
-            }
             if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
                 const int i = s.quick_row_slot[s.quick_sel];
                 if ((press || repeat) && s.quick_id[i] >= 0) {
@@ -9197,15 +9319,24 @@ static void handle_key(const v2_key_event_t *ev)
             }
             return;
         }
-        if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
-            const int next = quick_page_step(s.quick_page,
-                                             ev->key == V2_KEY_RIGHT ? 1 : -1);
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
             const int hdir = ev->key == V2_KEY_RIGHT ? 1 : -1;
-            if (next < 0) {
+            if (press) {
+                s.hnav_dir = (int8_t)hdir;
+            } else if (longp) {
+                s.hnav_dir = 0;
                 scene_slide(SC_DEVICE, 1, hdir);
-            } else {
-                quick_goto(next);
-                slide_begin(1, hdir);
+            } else if (ev->evt == V2_KEY_EVT_RELEASE) {
+                if (s.hnav_dir == (int8_t)hdir) {
+                    s.hnav_dir = 0;
+                    const int next = quick_page_step(s.quick_page, hdir);
+                    if (next < 0) {
+                        scene_slide(SC_DEVICE, 1, hdir);
+                    } else {
+                        quick_goto(next);
+                        slide_begin(1, hdir);
+                    }
+                }
             }
             return;
         }
@@ -9292,10 +9423,6 @@ static void handle_key(const v2_key_event_t *ev)
         const int sel = uid_ok ? s.bind_sel : 1;
         if (ev->key == V2_KEY_UP && press) {
             scene_slide(SC_DEVICE, 0, -1);
-            return;
-        }
-        if (ev->key == V2_KEY_LEFT && longp) {
-            scene_slide(SC_DEVICE, 1, -1);
             return;
         }
         if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && (press || repeat)) {
@@ -9513,8 +9640,21 @@ static void handle_key(const v2_key_event_t *ev)
             }
             return;
         }
-        if ((ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) && press) {
-            monitor_page_step(ev->key == V2_KEY_RIGHT ? 1 : -1);
+        if (ev->key == V2_KEY_LEFT || ev->key == V2_KEY_RIGHT) {
+            const int mdir = ev->key == V2_KEY_RIGHT ? 1 : -1;
+            if (press) {
+                s.hnav_dir = (int8_t)mdir;
+            } else if (longp) {
+                s.hnav_dir = 0;
+                if (s.scene != SC_DEVICE) {
+                    scene_slide(SC_DEVICE, 1, mdir);
+                }
+            } else if (ev->evt == V2_KEY_EVT_RELEASE) {
+                if (s.hnav_dir == (int8_t)mdir) {
+                    s.hnav_dir = 0;
+                    monitor_page_step(mdir);
+                }
+            }
         } else if (ev->key == V2_KEY_UP && press) {
             s.about_back = s.scene;
             scene_slide(SC_ABOUT, 0, -1);
@@ -9760,6 +9900,7 @@ void v2_ui_task(void *arg)
         s.last_fps_ms = now;
         s.last_input_ms = now;
         s.ota_hold_active = false;
+        s.hnav_dir = 0;
     }
 
     while (1) {

@@ -58,6 +58,7 @@ static rmt_encoder_handle_t s_copy_encoder = NULL;
 
 static rmt_symbol_word_t s_rx_buf[RADIO_RX_SYMBOLS];
 static rmt_symbol_word_t s_tx_buf[RADIO_RX_SYMBOLS];
+static size_t s_prepared_syms = 0;
 
 static TaskHandle_t s_owner = NULL;
 static portMUX_TYPE s_rx_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -444,11 +445,23 @@ bool v2_radio_link_poll_rx(uint8_t out[64], size_t *out_len, int64_t *done_us)
     return true;
 }
 
-bool v2_radio_link_send(const uint8_t *frame, size_t len)
+bool v2_radio_link_prepare_tx(const uint8_t *frame, size_t len)
 {
+    s_prepared_syms = 0;
     if (!s_inited || !frame || len == 0 || len > RADIO_MAX_FRAME_LEN) {
         return false;
     }
+    s_prepared_syms = build_tx_symbols(frame, len, s_tx_buf, RADIO_RX_SYMBOLS);
+    return s_prepared_syms > 0;
+}
+
+bool v2_radio_link_send_prepared(void)
+{
+    if (!s_inited || s_prepared_syms == 0) {
+        return false;
+    }
+    const size_t nsym = s_prepared_syms;
+    s_prepared_syms = 0;
 
     // Stop RX so our own transmission is not captured as an incoming frame.
     // Track the channel enable state separately from whether a receive job
@@ -468,31 +481,28 @@ bool v2_radio_link_send(const uint8_t *frame, size_t len)
     portEXIT_CRITICAL(&s_rx_lock);
 
     bool ok = false;
-    const size_t nsym = build_tx_symbols(frame, len, s_tx_buf, RADIO_RX_SYMBOLS);
-    if (nsym > 0) {
-        // Reconnect the RMT TX signal and enable the pad output only for the
-        // duration of the frame (connect_out_signal sets the output enable).
-        esp_rom_gpio_connect_out_signal(V2_RADIO_GPIO, RMT_SIG_OUT0_IDX,
-                                        false, false);
-        rmt_transmit_config_t tx_cfg = {
-            .loop_count = 0,
-            .flags = {
-                .eot_level = 1,
-                .queue_nonblocking = false,
-            },
-        };
-        esp_err_t err = rmt_transmit(s_tx_chan, s_copy_encoder, s_tx_buf,
-                                     nsym * sizeof(rmt_symbol_word_t), &tx_cfg);
-        if (err == ESP_OK) {
-            err = rmt_tx_wait_all_done(s_tx_chan, 20);
-        }
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "radio TX failed: %s", esp_err_to_name(err));
-        } else {
-            ok = true;
-        }
-        gpio_output_disable(V2_RADIO_GPIO);
+    // Reconnect the RMT TX signal and enable the pad output only for the
+    // duration of the frame (connect_out_signal sets the output enable).
+    esp_rom_gpio_connect_out_signal(V2_RADIO_GPIO, RMT_SIG_OUT0_IDX,
+                                    false, false);
+    rmt_transmit_config_t tx_cfg = {
+        .loop_count = 0,
+        .flags = {
+            .eot_level = 1,
+            .queue_nonblocking = false,
+        },
+    };
+    esp_err_t err = rmt_transmit(s_tx_chan, s_copy_encoder, s_tx_buf,
+                                 nsym * sizeof(rmt_symbol_word_t), &tx_cfg);
+    if (err == ESP_OK) {
+        err = rmt_tx_wait_all_done(s_tx_chan, 20);
     }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "radio TX failed: %s", esp_err_to_name(err));
+    } else {
+        ok = true;
+    }
+    gpio_output_disable(V2_RADIO_GPIO);
 
     // Hand the line back to the radio: re-enable and arm RX.
     if (!s_rx_enabled) {
@@ -510,6 +520,11 @@ bool v2_radio_link_send(const uint8_t *frame, size_t len)
         (void)arm_rx();
     }
     return ok;
+}
+
+bool v2_radio_link_send(const uint8_t *frame, size_t len)
+{
+    return v2_radio_link_prepare_tx(frame, len) && v2_radio_link_send_prepared();
 }
 
 void v2_radio_link_get_rx_counters(uint32_t *events, uint32_t *bad)

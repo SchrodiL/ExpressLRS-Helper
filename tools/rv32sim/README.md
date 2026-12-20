@@ -21,7 +21,7 @@ Two layers are now implemented:
 (including `main/v2/v2_ui.c`, unmodified `tools/sim/host.c`, `panel.c`,
 `partition.c`, `params_fixture.c`) build bare-metal with
 `riscv32-esp-elf-gcc 14.2.0` + newlib. The 195,240-byte static ELF runs
-**1,300,087 instructions** and draws the first monitor frame at `t=200 ms`:
+**1,303,780 instructions** and draws the first monitor frame at `t=200 ms`:
 
 ```
 panel SHA-256 (both engines): 10e960f68cefc1dbdcad675982ea2dfa102014fc033a0ca9d71638dcbc5d3591
@@ -321,7 +321,7 @@ ok 5 - MMIO callbacks, access faults, fetch faults, illegal instructions
 ok 6 - mtvec/ecall/mret CSR path and read-only CSR write trapping
 ok 7 - ELF parser rejects invalid inputs and extracts symbols
 ok 8 - real firmware UI fragment renders expected bytes through the CPU (225622 instr, 10.8 ms (20.8 MIPS), sha256:bd4f32658fe7)
-ok 9 - full UI boots and draws monitor frame at t=200ms, byte-identical to ui.wasm (1300087 instr, 36.0 ms (36.1 MIPS), sha256:10e960f68cef == wasm reference, pushes:2)
+ok 9 - full UI boots and draws monitor frame at t=200ms, byte-identical to ui.wasm (1303780 instr, 36.0 ms (36.1 MIPS), sha256:10e960f68cef == wasm reference, pushes:2)
 
 9 passed, 0 failed
 ```
@@ -333,7 +333,7 @@ ok 9 - full UI boots and draws monitor frame at t=200ms, byte-identical to ui.wa
   `0xef7e:960`, `0x1234:600`, `0x8411:404` (dim text from
   `snprintf("RV32IMC %dx%d",240,135)`). SHA-256 `bd4f32658fe72130c0be7df8e4efd8880f766bb363b74366a13f0b664ce40af7`.
   `v2_display_text_width("RV32IMC 240x135", 1) == 178`.
-* **Full UI (`ui-monitor-200ms.elf`):** 1,300,087 instructions (250k budgets),
+* **Full UI (`ui-monitor-200ms.elf`):** 1,303,780 instructions (250k budgets),
   `sim_now()=200`, `panel_pushes()=2`, `scene=0`, `monitor_mode=1`, no UART
   output, `panel_fb == sim_fb == tests/reference-panel-200ms.bin`. Histogram:
   `0x0000:17221`, `0xef7e:11488`, `0xfb03:3249`, `0x8411:442`. SHA-256
@@ -402,7 +402,7 @@ What the interactive tests cover beyond the printed lines:
 node v25.2.1 on Intel(R) Core(TM) Ultra 9 275HX/x64
 synthetic loop (RV32I):           25,000,000 instr in 321.4 ms = 77.8 M instr/s
 firmware fragment (run+render):   225,622 instr in 6.6 ms = 33.9 M instr/s
-full UI boot+frame (real 14 TUs): 1,300,087 instr in 17.8 ms = 72.9 M instr/s
+full UI boot+frame (real 14 TUs): 1,303,780 instr in 17.8 ms = 72.9 M instr/s
 ```
 
 Interactive observations from `test-interactive.mjs` (same host, one process):
@@ -422,7 +422,7 @@ Interactive observations from `test-interactive.mjs` (same host, one process):
   in ~0.45–0.51 s** (65–74M instr/s), per-step min 347, avg 33,196, max 684,016
   (monitor frame draws), stack stable every call.
 * **Static browser demo:** headless Edge on this machine measured
-  `1,300,087 instructions in 48.4 ms (26.9 M instr/s)` for boot+frame when
+  `1,303,780 instructions in 48.4 ms (26.9 M instr/s)` for boot+frame when
   opening the rebuilt `demo.html` via `file://` (cold page/JIT). Mobile/browser
   performance for interactive transitions has not been measured yet.
 

@@ -37,6 +37,11 @@ typedef enum {
 } crsf_param_field_type_t;
 
 #define CRSF_PARAM_FIELD_HIDDEN_FLAG 0x80
+// ELRS 3.5 sets 0x40 on fields that only its own LUA script should hide.
+// When talking to a generic handset origin (0xEA) it arrives unmodified, so
+// the type bits are the low 6 bits only.
+#define CRSF_PARAM_FIELD_ELRS_HIDDEN_FLAG 0x40
+#define CRSF_PARAM_FIELD_TYPE_MASK 0x3F
 
 // Maximum parameters per device. CRSF allows up to 64; ELRS reserves ids
 // 0 (root folder) .. fields_count, so keep room for the full range.

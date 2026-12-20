@@ -116,6 +116,12 @@ static crsf_write_req_t g_write_queue[CRSF_WRITE_QUEUE_LEN];
 static uint8_t g_write_head = 0;
 static uint8_t g_write_tail = 0;
 static TickType_t s_bridge_ping_tick = 0;
+static TickType_t s_last_write_tx_tick = 0;
+
+// ELRS 3.5 keeps a single pending parameter-write slot and only services it
+// once per main loop. Pace queued writes so back-to-back saves (VTX band +
+// Send VTx, profile restore) are not collapsed into the last one.
+#define CRSF_PARAM_WRITE_SPACING_MS 20
 
 // 事件队列：crsf_task 只收发包，其余事件投递到此队列供 ui_task 消费
 #define CRSF_EVENT_QUEUE_LEN 8
@@ -779,7 +785,7 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 							g_runtime.pending_param_count = fldcnt;
 							if (first_query) {
 								g_runtime.param_load_enabled = false;
-								g_runtime.param_request_field_id = 0;
+								g_runtime.param_request_field_id = 1;
 								g_runtime.param_request_chunk = 0;
 								g_runtime.param_waiting_response = false;
 								g_runtime.param_retry_count = 0;
@@ -873,7 +879,7 @@ static void crsf_reset_link_runtime_state(void)
 
 	g_last_alive_rx_tick = 0;
 	crsf_soft_init_reset(&g_runtime.soft_init);
-	g_runtime.param_request_field_id = 0;
+	g_runtime.param_request_field_id = 1;
 	g_runtime.param_request_chunk = 0;
 	g_runtime.param_load_enabled = false;
 	g_runtime.param_load_request = false;
@@ -913,7 +919,7 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 			g_last_alive_rx_tick = 0;
 			crsf_soft_init_reset(soft_init);
 			// 重置参数加载状态
-			g_runtime.param_request_field_id = 0;
+			g_runtime.param_request_field_id = 1;
 			g_runtime.param_request_chunk = 0;
 			g_runtime.param_load_enabled = false;
 			g_runtime.param_load_request = false;
@@ -994,8 +1000,10 @@ static bool crsf_start_param_load_now(TickType_t now, const char *reason)
 	}
 
 	g_runtime.param_load_enabled = true;
-	// Field ids are inclusive: ELRS uses 0 (root folder) .. fields_count.
-	g_runtime.param_request_field_id = 0;
+	// Field 0 is the root folder (HooJ) and is not used by the UI. ELRS
+	// 3.5.4-3.6.4 stopped registering it, so asking for it would stall the
+	// loader for three timeouts; real parameters are ids 1..fields_count.
+	g_runtime.param_request_field_id = 1;
 	g_runtime.param_request_chunk = 0;
 	g_runtime.param_waiting_response = false;
 	g_runtime.param_retry_count = 0;
@@ -1007,7 +1015,7 @@ static bool crsf_start_param_load_now(TickType_t now, const char *reason)
 		g_runtime.param_auto_retries = 0;
 	}
 
-	ESP_LOGI(TAG, "Starting parameter load (%s): fields 0..%u query_completed=%d",
+	ESP_LOGI(TAG, "Starting parameter load (%s): fields 1..%u query_completed=%d",
 			 reason, (unsigned)g_runtime.pending_param_count,
 			 g_status.query_completed ? 1 : 0);
 	crsf_params_start_load(CRSF_ADDRESS_DEST_MODULE, g_runtime.pending_param_count);
@@ -1399,7 +1407,12 @@ void crsf_driver_run_tx_step(TickType_t now)
 	// same: a pending config write replaces one slot).
 	uint8_t write_buf[CRSF_MAX_FRAME_LEN];
 	size_t write_len = 0;
-	if (crsf_pop_write_frame(write_buf, &write_len)) {
+	const bool write_slot_due =
+		s_last_write_tx_tick == 0 ||
+		(TickType_t)(now - s_last_write_tx_tick) >=
+			pdMS_TO_TICKS(CRSF_PARAM_WRITE_SPACING_MS);
+	if (write_slot_due && crsf_pop_write_frame(write_buf, &write_len)) {
+		s_last_write_tx_tick = now;
 		(void)crsf_driver_send_frame_blocking(write_buf, write_len);
 		return;
 	}
@@ -1511,6 +1524,7 @@ void crsf_driver_set_bridge_settings_mode(bool enable)
 	portEXIT_CRITICAL(&g_runtime_lock);
 
 	s_bridge_ping_tick = 0;
+	s_last_write_tx_tick = 0;
 	// Fresh master session: clear discovery/params and start from the
 	// device-ping step.
 	crsf_reset_link_runtime_state();
