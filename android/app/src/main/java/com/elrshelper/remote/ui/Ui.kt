@@ -36,7 +36,7 @@ object Ui {
                 bg = "#26FF6262"; border = "#80FF6262"; fg = "#FFFF7B7B"
             }
             Tone.ACCENT -> {
-                bg = "#26FFA630"; border = "#80FFA630"; fg = "#FFFFB54D"
+                bg = "#26FF6A00"; border = "#80FF6A00"; fg = "#FFFF6A00"
             }
             Tone.INFO -> {
                 bg = "#223CC8C0"; border = "#663CC8C0"; fg = "#FF63DCD5"

@@ -19,6 +19,6 @@
         android:strokeWidth="4.5" />
     <!-- lightning bolt -->
     <path
-        android:fillColor="#FFFFA630"
+        android:fillColor="@color/accent"
         android:pathData="M58,26 L38,58 L52,58 L48,82 L72,48 L57,48 Z" />
 </vector>

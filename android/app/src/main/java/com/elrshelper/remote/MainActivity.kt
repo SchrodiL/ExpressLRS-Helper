@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -19,6 +20,7 @@ import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -287,6 +289,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        applySystemBarInsets()
         bindViews()
 
         prefs = AlertPrefs(this)
@@ -322,7 +325,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         handler.postDelayed(uiTick, UI_TICK_MS)
 
         if (!hasBlePermissions()) {
-            tvConnMessage.text = "点击“扫描”授予蓝牙权限并搜索 ELRS-Helper。全程离线，不申请网络权限。"
+            tvConnMessage.text = "点击“扫描”授予蓝牙权限并搜索 ELRS-Helper。"
         } else if (!ble.isBluetoothEnabled()) {
             tvConnMessage.text = "蓝牙未开启：点击“扫描”并允许开启蓝牙。"
         } else {
@@ -333,6 +336,37 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 }
             }, 350L)
         }
+    }
+
+    /**
+     * Draw edge-to-edge behind a transparent status bar on Android 11+, while
+     * padding the scroll content clear of system bars, cutouts and the IME.
+     * clipToPadding=false lets scrolled content pass behind the transparent bar
+     * once the padded top area is scrolled past.
+     */
+    private fun applySystemBarInsets() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Do not let the system draw a contrast scrim behind the transparent bar.
+            window.setStatusBarContrastEnforced(false)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        window.setDecorFitsSystemWindows(false)
+        val scroll = findViewById<ScrollView>(R.id.scrollRoot)
+        scroll.clipToPadding = false
+        scroll.setOnApplyWindowInsetsListener { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or
+                    WindowInsets.Type.displayCutout() or
+                    WindowInsets.Type.ime()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        scroll.requestApplyInsets()
     }
 
     override fun onResume() {

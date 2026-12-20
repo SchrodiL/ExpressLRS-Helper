@@ -6,9 +6,9 @@
     <color name="bg_input">#FF0A1018</color>
     <color name="border">#FF1F2E40</color>
     <color name="border_soft">#FF172331</color>
-    <color name="accent">#FFFFA630</color>
-    <color name="accent_dark">#FFD98614</color>
-    <color name="accent_soft">#26FFA630</color>
+    <color name="accent">#FFFF6A00</color>
+    <color name="accent_dark">#FFD95A00</color>
+    <color name="accent_soft">#26FF6A00</color>
     <color name="teal">#FF3CC8C0</color>
     <color name="ok">#FF43D68B</color>
     <color name="warn">#FFFFC857</color>

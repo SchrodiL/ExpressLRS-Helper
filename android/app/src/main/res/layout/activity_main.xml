@@ -4,6 +4,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_root"
+    android:clipToPadding="false"
     android:fillViewport="true"
     android:scrollbars="none">
 
@@ -30,20 +31,25 @@
                 android:orientation="vertical">
 
                 <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:fontFamily="sans-serif-condensed"
-                    android:letterSpacing="0.09"
+                    android:layout_width="match_parent"
+                    android:layout_height="28dp"
+                    android:autoSizeMaxTextSize="22sp"
+                    android:autoSizeMinTextSize="14sp"
+                    android:autoSizeTextType="uniform"
+                    android:fontFamily="@font/rog"
+                    android:gravity="center_vertical"
+                    android:includeFontPadding="false"
+                    android:letterSpacing="0.06"
+                    android:maxLines="1"
                     android:text="ELRS HELPER"
-                    android:textColor="@color/text_primary"
-                    android:textSize="23sp"
-                    android:textStyle="bold" />
+                    android:textColor="@color/accent"
+                    android:textSize="22sp" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="1dp"
-                    android:text="BLE 遥测 · 参数配置 · 离线语音告警"
+                    android:text="BLE 遥测 · 参数配置 · 语音告警"
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -68,14 +74,5 @@
         <include layout="@layout/section_telemetry" />
         <include layout="@layout/section_config" />
         <include layout="@layout/section_params" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:gravity="center"
-            android:text="@string/footer_note"
-            android:textColor="@color/text_muted"
-            android:textSize="11sp" />
     </LinearLayout>
 </ScrollView>

@@ -10,6 +10,8 @@ import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.View
 
+import com.elrshelper.remote.R
+
 /**
  * Lightweight custom view drawing 16 CRSF channel bars (2 columns x 8 rows).
  * Channel raw values are 172..1811; null means invalid/stale -> "--".
@@ -45,7 +47,7 @@ class ChannelBarsView @JvmOverloads constructor(
         color = Color.parseColor("#FF1B2A3A")
     }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFFFA630")
+        color = context.getColor(R.color.accent)
     }
     private val rect = RectF()
 
