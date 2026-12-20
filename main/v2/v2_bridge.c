@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 
 #include "crsf_driver.h"
+#include "fc_msp.h"
 #include "halfduplex_uart.h"
 #include "user_config.h"
 #include "v2_config.h"
@@ -50,6 +51,13 @@ static const char *TAG = "bridge";
 #define BRIDGE_PING_WAKE_RETRY_US    100000    // retry fast while autobaud is cycling
 #define BRIDGE_PING_KNOWN_US         2500000
 #define BRIDGE_RADIO_QUIET_US        200000
+// FC MSP requests are tiny (~10 bytes, ~30 us at 3.75 Mbaud) and the FC reply
+// comes back later over the RF link, so they only need a short clear gap ahead
+// of the next radio frame. This lets a fetch run while forwarding even on
+// links faster than the ping/status window threshold (8 ms).
+#define BRIDGE_FC_MSP_RADIO_SLACK_US 1500
+#define BRIDGE_FC_MSP_PERIOD_MIN_US  2000
+#define BRIDGE_FC_MSP_PERIOD_MAX_US  25000
 
 #define BRIDGE_FRAME_MAX          64
 #define BRIDGE_TXQ_LEN            8
@@ -82,6 +90,8 @@ static int64_t s_last_done_us = 0;
 static int s_period_samples = 0;
 static int64_t s_period_us = 15000;
 static bool s_tx_enabled = false;
+static int64_t s_frame_period_us = 15000;
+static bool s_frame_period_valid = false;
 static int64_t s_window_start_us = 0;
 static int64_t s_window_end_us = 0;
 static int64_t s_next_tx_us = 0;
@@ -218,9 +228,15 @@ static void module_handle_frame(const uint8_t *frame, size_t len)
     }
 
     const int64_t now_us = esp_timer_get_time();
+    // FC MSP responses (origin 0xC8) belong to the helper's MSP-over-CRSF
+    // tunnel: never forward them to the radio, including late replies after a
+    // fetch has timed out or finished.
+    const bool fc_msp_reply =
+        len >= 5 && frame[2] == 0x7B && frame[3] == 0xEA && frame[4] == 0xC8;
     const bool helper_reply =
-        (frame[2] == 0x29 || frame[2] == 0x2E) &&
-        now_us < s_helper_reply_until_us;
+        ((frame[2] == 0x29 || frame[2] == 0x2E) &&
+         now_us < s_helper_reply_until_us) ||
+        fc_msp_reply;
     if (helper_reply) {
         s_module_reply_us = now_us;
     } else {
@@ -316,6 +332,20 @@ static void radio_handle_frame(const uint8_t *frame, size_t len, int64_t done_us
     // Reply-window timing from valid frame completions.
     if (s_have_last) {
         const int64_t delta = done_us - s_last_done_us;
+        // Track the radio frame period across the full forwarding range so
+        // FC MSP requests can find a safe gap even when the telemetry window
+        // below is disabled.
+        if (delta >= BRIDGE_FC_MSP_PERIOD_MIN_US &&
+            delta <= BRIDGE_FC_MSP_PERIOD_MAX_US) {
+            if (!s_frame_period_valid) {
+                s_frame_period_us = delta;
+            } else {
+                s_frame_period_us = (s_frame_period_us * 7 + delta) / 8;
+            }
+            s_frame_period_valid = true;
+        } else {
+            s_frame_period_valid = false;
+        }
         if (delta > 50000) {
             // Radio was quiet for a while (menu / reconnect): restart period
             // learning and discard stale replies queued for the old session.
@@ -467,11 +497,46 @@ static bool bridge_query_line_ready(int64_t now, bool radio_active)
     return true;
 }
 
+static bool bridge_fc_msp_line_ready(int64_t now, bool radio_active)
+{
+    // Same half-duplex UART quiet checks as the periodic module queries.
+    if (s_last_mod_tx_us != 0 &&
+        (now - s_last_mod_tx_us) < BRIDGE_PING_IDLE_GAP_US) {
+        return false;
+    }
+    if (s_last_mod_rx_us != 0 &&
+        (now - s_last_mod_rx_us) < BRIDGE_PING_MOD_RX_QUIET_US) {
+        return false;
+    }
+    if (radio_active) {
+        if (!s_frame_period_valid) {
+            return false;
+        }
+        if (now + BRIDGE_FC_MSP_RADIO_SLACK_US >
+            s_last_done_us + s_frame_period_us) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void bridge_try_module_queries(void)
 {
     const int64_t now = esp_timer_get_time();
     const bool radio_active =
         s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
+
+    crsf_driver_bridge_fc_msp_tick();
+
+    // Forward an outstanding FC MSP request during an idle gap. Fetch
+    // requests precede the periodic ping/status queries but yield to the
+    // radio's own forwarded traffic.
+    if (crsf_driver_bridge_fc_msp_wants_request() &&
+        bridge_fc_msp_line_ready(now, radio_active)) {
+        if (crsf_driver_bridge_fc_msp_send_request()) {
+            s_last_mod_tx_us = esp_timer_get_time();
+        }
+    }
 
     if (now >= s_next_ping_us && bridge_query_line_ready(now, radio_active)) {
         s_helper_reply_until_us = now + BRIDGE_PING_REPLY_WINDOW_US;
@@ -568,6 +633,7 @@ static void bridge_task(void *arg)
             s_have_last = false;
             s_period_samples = 0;
             s_tx_enabled = false;
+            s_frame_period_valid = false;
             s_window_start_us = 0;
             s_window_end_us = 0;
             s_next_tx_us = 0;
@@ -681,14 +747,19 @@ void v2_bridge_ble_config_exit(void)
 bool v2_bridge_ota_enter(void)
 {
     bool accepted = false;
+    bool entered = false;
     portENTER_CRITICAL(&s_mode_lock);
     if (s_ota_req) {
         accepted = true;
     } else if (!s_ble_config_req && !s_settings_req && !s_settings_active) {
         s_ota_req = true;
         accepted = true;
+        entered = true;
     }
     portEXIT_CRITICAL(&s_mode_lock);
+    if (entered) {
+        crsf_driver_fc_msp_cancel(FC_MSP_ERR_CANCELLED);
+    }
     return accepted;
 }
 

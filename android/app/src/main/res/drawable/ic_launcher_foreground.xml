@@ -20,5 +20,5 @@
     <!-- lightning bolt -->
     <path
         android:fillColor="@color/accent"
-        android:pathData="M58,26 L38,58 L52,58 L48,82 L72,48 L57,48 Z" />
+        android:pathData="M57.4,31.6 L41.4,57.2 L52.6,57.2 L49.4,76.4 L68.6,49.2 L56.6,49.2 Z" />
 </vector>

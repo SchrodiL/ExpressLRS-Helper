@@ -784,3 +784,179 @@ bool ble_parse_telemetry(const uint8_t *payload, size_t len,
     }
     return true;
 }
+
+
+/* ------------------------------------------------------------------------- */
+/* Flight-controller mode fetch                                              */
+/* ------------------------------------------------------------------------- */
+
+size_t ble_build_fc_fetch_start_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_fc_fetch_start_response(const uint8_t *payload, size_t len,
+                                       uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_fc_fetch_status_response(const ble_fc_fetch_status_t *s,
+                                          uint8_t *out, size_t cap)
+{
+    if (!s || !out) {
+        return 0;
+    }
+    if (s->status != BLE_FC_OK) {
+        return build_u8(s->status, out, cap);
+    }
+    if (s->variant_len > BLE_FC_VARIANT_MAX ||
+        s->rx_map_len > BLE_FC_RX_MAP_MAX) {
+        return 0;
+    }
+    const size_t total = 5u + s->variant_len + 3u + 2u + 1u + 1u + s->rx_map_len;
+    if (cap < total) {
+        return 0;
+    }
+    out[0] = s->status;
+    out[1] = s->fetch_state;
+    out[2] = s->fetch_error;
+    out[3] = s->progress;
+    out[4] = s->variant_len;
+    if (s->variant_len > 0) {
+        memcpy(&out[5], s->variant, s->variant_len);
+    }
+    size_t off = 5u + s->variant_len;
+    out[off++] = s->fw_version[0];
+    out[off++] = s->fw_version[1];
+    out[off++] = s->fw_version[2];
+    out[off++] = s->api_version[0];
+    out[off++] = s->api_version[1];
+    out[off++] = s->mode_count;
+    out[off++] = s->rx_map_len;
+    if (s->rx_map_len > 0) {
+        memcpy(&out[off], s->rx_map, s->rx_map_len);
+        off += s->rx_map_len;
+    }
+    return off;
+}
+
+bool ble_parse_fc_fetch_status_response(const uint8_t *payload, size_t len,
+                                        ble_fc_fetch_status_t *out)
+{
+    if (!payload || !out || len < 1) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->status = payload[0];
+    if (out->status != BLE_FC_OK) {
+        return len == 1;
+    }
+    if (len < 5) {
+        return false;
+    }
+    const uint8_t vl = payload[4];
+    if (vl > BLE_FC_VARIANT_MAX) {
+        return false;
+    }
+    const size_t fixed = 5u + vl;
+    if (len < fixed + 3u + 2u + 1u + 1u) {
+        return false;
+    }
+    const uint8_t rl = payload[fixed + 6u];
+    if (rl > BLE_FC_RX_MAP_MAX) {
+        return false;
+    }
+    if (fixed + 7u + rl != len) {
+        return false;
+    }
+    out->fetch_state = payload[1];
+    out->fetch_error = payload[2];
+    out->progress = payload[3];
+    out->variant_len = vl;
+    if (vl > 0) {
+        copy_fixed_string(out->variant, sizeof(out->variant), &payload[5], vl);
+    }
+    size_t off = fixed;
+    out->fw_version[0] = payload[off++];
+    out->fw_version[1] = payload[off++];
+    out->fw_version[2] = payload[off++];
+    out->api_version[0] = payload[off++];
+    out->api_version[1] = payload[off++];
+    out->mode_count = payload[off++];
+    out->rx_map_len = rl;
+    off++; /* rx_map_len byte */
+    if (rl > 0) {
+        memcpy(out->rx_map, &payload[off], rl);
+    }
+    return true;
+}
+
+size_t ble_build_fc_get_mode_request(uint8_t index, uint8_t *out, size_t cap)
+{
+    return build_u8(index, out, cap);
+}
+
+bool ble_parse_fc_get_mode_request(const uint8_t *payload, size_t len,
+                                   uint8_t *index_out)
+{
+    return parse_u8(payload, len, index_out);
+}
+
+size_t ble_build_fc_mode_response(const ble_fc_mode_t *m, uint8_t *out, size_t cap)
+{
+    if (!m || !out) {
+        return 0;
+    }
+    if (m->status != BLE_FC_OK) {
+        return build_u8(m->status, out, cap);
+    }
+    const size_t nl = bounded_strlen(m->name, BLE_FC_NAME_MAX);
+    const size_t total = 8u + nl;
+    if (cap < total) {
+        return 0;
+    }
+    out[0] = m->status;
+    out[1] = m->index;
+    out[2] = m->mode_count;
+    out[3] = m->permanent_id;
+    out[4] = m->aux_index;
+    out[5] = m->start_step;
+    out[6] = m->end_step;
+    out[7] = (uint8_t)nl;
+    if (nl > 0) {
+        memcpy(&out[8], m->name, nl);
+    }
+    return total;
+}
+
+bool ble_parse_fc_mode_response(const uint8_t *payload, size_t len,
+                                ble_fc_mode_t *out)
+{
+    if (!payload || !out || len < 1) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->status = payload[0];
+    if (out->status != BLE_FC_OK) {
+        return len == 1;
+    }
+    if (len < 8) {
+        return false;
+    }
+    const uint8_t nl = payload[7];
+    if (nl > BLE_FC_NAME_MAX || (size_t)nl + 8u != len) {
+        return false;
+    }
+    out->index = payload[1];
+    out->mode_count = payload[2];
+    out->permanent_id = payload[3];
+    out->aux_index = payload[4];
+    out->start_step = payload[5];
+    out->end_step = payload[6];
+    out->name_len = nl;
+    if (nl > 0) {
+        copy_fixed_string(out->name, sizeof(out->name), &payload[8], nl);
+    }
+    return true;
+}

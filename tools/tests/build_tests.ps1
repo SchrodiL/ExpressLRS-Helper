@@ -11,6 +11,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 $candidates = @(
     "$root\main\ble_protocol.c",
+    "$root\main\fc_msp.c",
     "$root\main\v2\v2_assets.c",
     "$root\main\v2\v2_image.c",
     "$root\main\v2\v2_font.c",
@@ -22,6 +23,7 @@ $candidates = @(
     "$root\tools\tests\test_theme.c",
     "$root\tools\tests\test_anim.c",
     "$root\tools\tests\test_ble_protocol.c",
+    "$root\tools\tests\test_fc_msp.c",
     "$root\tools\tests\host_stubs.c",
     "$root\tools\tests\test_main.c"
 )

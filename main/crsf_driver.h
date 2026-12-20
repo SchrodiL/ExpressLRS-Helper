@@ -8,6 +8,7 @@
 #include "freertos/queue.h"
 
 #include "esp_err.h"
+#include "fc_msp.h"
 
 #define CRSF_CHANNELS_COUNT 16
 #define CRSF_FRAME_MAX_LEN  26
@@ -248,6 +249,18 @@ bool crsf_driver_bridge_send_elrs_status_request(void);
 // read/write). The bridge task still drains the UART and feeds complete
 // module frames through crsf_driver_bridge_feed_frame().
 void crsf_driver_set_bridge_settings_mode(bool enable);
+
+// Flight-controller mode fetch over CRSF MSP (forwarding mode only).
+// crsf_driver_fc_msp_start() queues a fetch; the bridge task drives the
+// requests/replies. Results stay available until the next fetch or reset.
+bool crsf_driver_fc_msp_start(void);
+void crsf_driver_fc_msp_cancel(uint8_t error);
+bool crsf_driver_fc_msp_active(void);
+void crsf_driver_bridge_fc_msp_tick(void);
+bool crsf_driver_bridge_fc_msp_wants_request(void);
+bool crsf_driver_bridge_fc_msp_send_request(void);
+void crsf_driver_get_fc_msp_status_snapshot(fc_msp_status_t *out);
+bool crsf_driver_get_fc_msp_mode_snapshot(uint8_t index, fc_msp_mode_t *out);
 
 // Link statistics / passive monitor snapshots for the UI task.
 void crsf_driver_get_link_stats_snapshot(crsf_link_stats_t *out);

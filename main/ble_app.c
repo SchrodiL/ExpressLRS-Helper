@@ -848,6 +848,137 @@ static void ble_handle_reload_params(const ble_frame_t *frame)
     ble_send_u8_response(BLE_OP_RELOAD_RESP, frame->seq, status);
 }
 
+static uint8_t ble_fc_state_to_wire(fc_msp_state_t state)
+{
+    switch (state) {
+    case FC_MSP_STATE_RUNNING: return BLE_FC_STATE_RUNNING;
+    case FC_MSP_STATE_DONE: return BLE_FC_STATE_DONE;
+    case FC_MSP_STATE_FAILED: return BLE_FC_STATE_FAILED;
+    case FC_MSP_STATE_IDLE:
+    default: return BLE_FC_STATE_IDLE;
+    }
+}
+
+static void ble_handle_fc_fetch_start(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_FC_OK;
+    if (!s_authenticated) {
+        status = BLE_FC_AUTH_REQUIRED;
+    } else if (frame->payload_len != 0) {
+        status = BLE_FC_BAD_ARGS;
+    } else if (s_config_owned || v2_bridge_ble_config_active() ||
+               v2_bridge_settings_active() || v2_bridge_ota_active() ||
+               v2_ui_ota_active() || !v2_ui_monitor_mode()) {
+        status = BLE_FC_NOT_MONITOR;
+    } else {
+        fc_msp_status_t fc_status;
+        crsf_driver_get_fc_msp_status_snapshot(&fc_status);
+        crsf_status_t st;
+        crsf_driver_get_status_snapshot(&st);
+        crsf_elrs_status_t elrs;
+        crsf_driver_get_elrs_status_snapshot(&elrs);
+        const TickType_t now = xTaskGetTickCount();
+        const bool elrs_valid =
+            elrs.valid && ble_tick_fresh(now, elrs.last_tick, BLE_ELRS_STALE_MS);
+
+        if (fc_status.state == FC_MSP_STATE_RUNNING) {
+            status = BLE_FC_BUSY;
+        } else if (!st.connected) {
+            status = BLE_FC_NO_MODULE;
+        } else if (!elrs_valid || !elrs.connected) {
+            status = BLE_FC_NO_LINK;
+        } else if (!crsf_driver_fc_msp_start()) {
+            status = BLE_FC_FAILED;
+        }
+    }
+    ble_send_u8_response(BLE_OP_FC_FETCH_START_RESP, frame->seq, status);
+}
+
+static void ble_handle_fc_fetch_status(const ble_frame_t *frame)
+{
+    if (frame->payload_len != 0) {
+        return;
+    }
+    ble_fc_fetch_status_t s;
+    memset(&s, 0, sizeof(s));
+    if (!s_authenticated) {
+        s.status = BLE_FC_AUTH_REQUIRED;
+    } else {
+        s.status = BLE_FC_OK;
+        fc_msp_status_t fc;
+        crsf_driver_get_fc_msp_status_snapshot(&fc);
+        s.fetch_state = ble_fc_state_to_wire(fc.state);
+        s.fetch_error = fc.error;
+        s.progress = fc.progress;
+        size_t vn = fc.variant_len;
+        if (vn > BLE_FC_VARIANT_MAX) {
+            vn = BLE_FC_VARIANT_MAX;
+        }
+        s.variant_len = (uint8_t)vn;
+        if (vn > 0) {
+            memcpy(s.variant, fc.variant, vn);
+        }
+        s.variant[vn] = '\0';
+        memcpy(s.fw_version, fc.fw_version, sizeof(s.fw_version));
+        memcpy(s.api_version, fc.api_version, sizeof(s.api_version));
+        s.mode_count = fc.mode_count;
+        size_t rn = fc.rx_map_len;
+        if (rn > BLE_FC_RX_MAP_MAX) {
+            rn = BLE_FC_RX_MAP_MAX;
+        }
+        s.rx_map_len = (uint8_t)rn;
+        if (rn > 0) {
+            memcpy(s.rx_map, fc.rx_map, rn);
+        }
+    }
+    uint8_t payload[64];
+    const size_t plen = ble_build_fc_fetch_status_response(&s, payload,
+                                                           sizeof(payload));
+    if (plen > 0) {
+        ble_send_response(BLE_OP_FC_FETCH_STATUS_RESP, frame->seq, payload, plen);
+    }
+}
+
+static void ble_handle_fc_get_mode(const ble_frame_t *frame)
+{
+    uint8_t index = 0;
+    uint8_t status = BLE_FC_OK;
+    ble_fc_mode_t m;
+    memset(&m, 0, sizeof(m));
+
+    if (!s_authenticated) {
+        status = BLE_FC_AUTH_REQUIRED;
+    } else if (!ble_parse_fc_get_mode_request(frame->payload, frame->payload_len,
+                                              &index)) {
+        status = BLE_FC_BAD_ARGS;
+    } else {
+        fc_msp_status_t fc;
+        crsf_driver_get_fc_msp_status_snapshot(&fc);
+        fc_msp_mode_t mode;
+        if (fc.state != FC_MSP_STATE_DONE) {
+            status = BLE_FC_NOT_READY;
+        } else if (index >= fc.mode_count ||
+                   !crsf_driver_get_fc_msp_mode_snapshot(index, &mode)) {
+            status = BLE_FC_BAD_INDEX;
+        } else {
+            m.index = index;
+            m.mode_count = fc.mode_count;
+            m.permanent_id = mode.permanent_id;
+            m.aux_index = mode.aux_index;
+            m.start_step = mode.start_step;
+            m.end_step = mode.end_step;
+            ble_copy_str(m.name, sizeof(m.name), mode.name, BLE_FC_NAME_MAX);
+            m.name_len = (uint8_t)strlen(m.name);
+        }
+    }
+    m.status = status;
+    uint8_t payload[64];
+    const size_t plen = ble_build_fc_mode_response(&m, payload, sizeof(payload));
+    if (plen > 0) {
+        ble_send_response(BLE_OP_FC_GET_MODE_RESP, frame->seq, payload, plen);
+    }
+}
+
 static bool ble_is_request_opcode(uint8_t opcode)
 {
     switch (opcode) {
@@ -859,6 +990,9 @@ static bool ble_is_request_opcode(uint8_t opcode)
     case BLE_OP_GET_PARAM:
     case BLE_OP_WRITE_PARAM:
     case BLE_OP_RELOAD_PARAMS:
+    case BLE_OP_FC_FETCH_START:
+    case BLE_OP_FC_FETCH_STATUS:
+    case BLE_OP_FC_GET_MODE:
         return true;
     default:
         return false;
@@ -898,6 +1032,15 @@ static void ble_handle_frame(const ble_frame_t *frame)
         break;
     case BLE_OP_RELOAD_PARAMS:
         ble_handle_reload_params(frame);
+        break;
+    case BLE_OP_FC_FETCH_START:
+        ble_handle_fc_fetch_start(frame);
+        break;
+    case BLE_OP_FC_FETCH_STATUS:
+        ble_handle_fc_fetch_status(frame);
+        break;
+    case BLE_OP_FC_GET_MODE:
+        ble_handle_fc_get_mode(frame);
         break;
     default:
         /* Unknown opcode: discard without a response. */

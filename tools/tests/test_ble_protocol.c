@@ -386,7 +386,7 @@ static void test_pong_status(void)
     size_t n = ble_build_pong(&p, buf, sizeof(buf));
     TEST_ASSERT(n == 7);
     TEST_ASSERT(buf[0] == 1 && buf[1] == 1 && buf[2] == 2 && buf[3] == 3);
-    TEST_ASSERT(buf[4] == 0x1F && buf[5] == 0x00 && buf[6] == 1);
+    TEST_ASSERT(buf[4] == 0x3F && buf[5] == 0x00 && buf[6] == 1);
     TEST_ASSERT(ble_build_pong(&p, buf, 6) == 0);
     TEST_ASSERT(ble_build_pong(NULL, buf, sizeof(buf)) == 0);
     ble_pong_payload_t po;
@@ -900,6 +900,101 @@ static void test_telemetry(void)
     TEST_ASSERT(strcmp(p.flight_mode, "ANGLE") == 0 && p.battery_cell_count == 4);
 }
 
+static void test_fc_codecs(void)
+{
+    uint8_t buf[64];
+    ble_fc_fetch_status_t s;
+    memset(&s, 0, sizeof(s));
+    s.status = BLE_FC_OK;
+    s.fetch_state = BLE_FC_STATE_RUNNING;
+    s.fetch_error = BLE_FC_ERR_NONE;
+    s.progress = 52;
+    s.variant_len = 4;
+    memcpy(s.variant, "BTFL", 4);
+    s.fw_version[0] = 4; s.fw_version[1] = 5; s.fw_version[2] = 5;
+    s.api_version[0] = 1; s.api_version[1] = 46;
+    s.mode_count = 3;
+    s.rx_map_len = 8;
+    memcpy(s.rx_map, "AETR1234", 8);
+
+    size_t n = ble_build_fc_fetch_status_response(&s, buf, sizeof(buf));
+    TEST_ASSERT(n == 5 + 4 + 3 + 2 + 1 + 1 + 8);
+    ble_fc_fetch_status_t p;
+    TEST_ASSERT(ble_parse_fc_fetch_status_response(buf, n, &p));
+    TEST_ASSERT(p.status == BLE_FC_OK && p.fetch_state == BLE_FC_STATE_RUNNING &&
+                p.progress == 52 && p.variant_len == 4 &&
+                strcmp(p.variant, "BTFL") == 0);
+    TEST_ASSERT(p.fw_version[2] == 5 && p.api_version[1] == 46 &&
+                p.mode_count == 3 && p.rx_map_len == 8 &&
+                memcmp(p.rx_map, "AETR1234", 8) == 0);
+    uint8_t saved[64];
+    memcpy(saved, buf, n);
+    TEST_ASSERT(!ble_parse_fc_fetch_status_response(saved, n - 1, &p));
+    TEST_ASSERT(!ble_parse_fc_fetch_status_response(saved, n + 1, &p));
+    TEST_ASSERT(!ble_parse_fc_fetch_status_response(NULL, n, &p));
+
+    /* Error responses are a single status byte. */
+    ble_fc_fetch_status_t err;
+    memset(&err, 0, sizeof(err));
+    err.status = BLE_FC_AUTH_REQUIRED;
+    TEST_ASSERT(ble_build_fc_fetch_status_response(&err, buf, sizeof(buf)) == 1);
+    TEST_ASSERT(buf[0] == BLE_FC_AUTH_REQUIRED);
+    TEST_ASSERT(ble_parse_fc_fetch_status_response(buf, 1, &p));
+    TEST_ASSERT(p.status == BLE_FC_AUTH_REQUIRED);
+    TEST_ASSERT(!ble_parse_fc_fetch_status_response(buf, 2, &p));
+
+    /* Bad lengths/fields are rejected. */
+    s.variant_len = BLE_FC_VARIANT_MAX + 1;
+    TEST_ASSERT(ble_build_fc_fetch_status_response(&s, buf, sizeof(buf)) == 0);
+    s.variant_len = 4;
+    s.rx_map_len = BLE_FC_RX_MAP_MAX + 1;
+    TEST_ASSERT(ble_build_fc_fetch_status_response(&s, buf, sizeof(buf)) == 0);
+    s.rx_map_len = 8;
+    TEST_ASSERT(ble_build_fc_fetch_status_response(&s, buf, n - 1) == 0);
+
+    /* Start response and get-mode request. */
+    TEST_ASSERT(ble_build_fc_fetch_start_response(BLE_FC_BUSY, buf, sizeof(buf)) == 1);
+    uint8_t status = 0xFF;
+    TEST_ASSERT(ble_parse_fc_fetch_start_response(buf, 1, &status));
+    TEST_ASSERT(status == BLE_FC_BUSY);
+    TEST_ASSERT(ble_build_fc_get_mode_request(7, buf, sizeof(buf)) == 1);
+    uint8_t idx = 0;
+    TEST_ASSERT(ble_parse_fc_get_mode_request(buf, 1, &idx) && idx == 7);
+    TEST_ASSERT(!ble_parse_fc_get_mode_request(buf, 2, &idx));
+
+    /* Mode response round-trip. */
+    ble_fc_mode_t m;
+    memset(&m, 0, sizeof(m));
+    m.status = BLE_FC_OK;
+    m.index = 2;
+    m.mode_count = 11;
+    m.permanent_id = 33;
+    m.aux_index = 4;
+    m.start_step = 9;
+    m.end_step = 41;
+    strcpy(m.name, "POS HOLD");
+    m.name_len = 8;
+    n = ble_build_fc_mode_response(&m, buf, sizeof(buf));
+    TEST_ASSERT(n == 8 + 8);
+    ble_fc_mode_t mp;
+    TEST_ASSERT(ble_parse_fc_mode_response(buf, n, &mp));
+    TEST_ASSERT(mp.status == BLE_FC_OK && mp.index == 2 && mp.mode_count == 11 &&
+                mp.permanent_id == 33 && mp.aux_index == 4 &&
+                mp.start_step == 9 && mp.end_step == 41 &&
+                strcmp(mp.name, "POS HOLD") == 0);
+    TEST_ASSERT(!ble_parse_fc_mode_response(buf, n - 1, &mp));
+    TEST_ASSERT(!ble_parse_fc_mode_response(buf, n + 1, &mp));
+    TEST_ASSERT(ble_build_fc_mode_response(&m, buf, 8) == 0);
+
+    m.status = BLE_FC_NOT_READY;
+    TEST_ASSERT(ble_build_fc_mode_response(&m, buf, sizeof(buf)) == 1);
+    TEST_ASSERT(ble_parse_fc_mode_response(buf, 1, &mp));
+    TEST_ASSERT(mp.status == BLE_FC_NOT_READY);
+
+    /* The capability bit is part of BLE_CAP_ALL. */
+    TEST_ASSERT((BLE_CAP_ALL & BLE_CAP_FC_MODES) != 0);
+}
+
 void test_ble_protocol(void)
 {
     test_crc();
@@ -910,4 +1005,5 @@ void test_ble_protocol(void)
     test_small_payloads();
     test_param_descriptor();
     test_telemetry();
+    test_fc_codecs();
 }

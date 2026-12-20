@@ -72,6 +72,7 @@
 
         <include layout="@layout/section_connection" />
         <include layout="@layout/section_telemetry" />
+        <include layout="@layout/section_fc_modes" />
         <include layout="@layout/section_config" />
         <include layout="@layout/section_params" />
     </LinearLayout>

@@ -16,6 +16,7 @@ data class Pong(
     val supportsParamWrite: Boolean get() = (capabilities and Capabilities.PARAM_WRITE) != 0
     val supportsConfigMode: Boolean get() = (capabilities and Capabilities.CONFIG_MODE) != 0
     val supportsReloadParams: Boolean get() = (capabilities and Capabilities.RELOAD_PARAMS) != 0
+    val supportsFcModes: Boolean get() = (capabilities and Capabilities.FC_MODES) != 0
 }
 
 object PongCodec {

@@ -64,6 +64,12 @@
    - 静音开关（顶部按钮，持久化到 SharedPreferences）立即停止当前音频并丢弃队列，同时屏蔽新的语音（包括配置进入/退出提示音）。
    - 阈值设置对话框（`阈值` 按钮）：低 LQ 阈值（默认 70%）、低 RSSI 阈值（默认 90，幅值越大越弱）、低电量百分比（默认 25%）、低电量单芯电压（默认 3.50 V）、严重低电量百分比（默认 10%）、严重低电量单芯电压（默认 3.30 V）、告警冷却（默认 10 s）、严重低电量冷却（默认 15 s）；带输入校验与“恢复默认”，保存到 `elrs_helper_prefs` 并立即应用到正在运行的 `AlertEngine`。
 
+6. **FC 通道功能读取与播报（MSP-over-CRSF）**
+   - 固件在监控/RC 转发模式下通过 ELRS 的 MSP-over-CRSF 隧道读取 BF/INAV 的 `FC_VARIANT`、`API_VERSION`、`FC_VERSION`、`RX_MAP`、`MODE_RANGES`；BF 额外读取 `BOXIDS`/`BOXNAMES`（含分页与校验），INAV 跳过 `BOXIDS`/`BOXNAMES` 并按内置 INAV 永久模式 ID 表解析名称（INAV 无分页且 MSP 遥测响应缓冲可能放不下完整 BOXNAMES）。结果异步逐条缓存（最多 40 个模式范围）；BLE 新增 `0x30 FC_FETCH_START`、`0x31 FC_FETCH_STATUS`、`0x32 FC_GET_MODE` 与能力位 bit5。
+   - 应用“通道功能播报”卡片：显示读取进度、FC 类型/固件/API/RX 映射与模式列表；读取结果参照 Betaflight/INAV Configurator 的 Modes/Auxiliary 页样式呈现：模式信息块按状态着色（实时通道落入区间为橙色 ON，未激活/无遥测为中性 OFF/—，播报关闭为暗红），下方显示 AUX 通道、Min/Max（μs）、900–2100 µs 区间滑条、200 µs 刻度与实时通道位置标记（`ModeRangeBarView` 自绘，不使用 WebView）。区间条按 BF Configurator 交互支持拖动：左右端点分别修改 Min/Max，拖动橙色区间整体平移，25 µs 步进吸附、最小宽度 25 µs 并限制在 900–2100 µs；拖动时 Min/Max 与激活状态实时更新，松手后写入本地规则（不写回 FC；读取 FC 只是单次导入，后续配置本地可改）。每个模式（AUX 通道 + 25 µs 步进区间，换算与 BF/INAV `crsfReadRawRC` 一致）在信息块内提供两个下拉选择框：播报方式（语音 / 振动）与次数/时长预设（1x/2x/3x/4x/5x/1s/2s/3s/4s/5s；`Nx` 播报 N 次，语音窗口 N×4 秒、振动在 1 秒内脉冲 N 次；`Ns` 语音在 N 秒内最多重复 10 次、振动持续 N 秒）。新读取规则默认“语音 + 1x”并启用，读取完成或修改下拉选项后不会立即播报：规则会以之后收到的第一帧新鲜遥测建立静默基线，首次实际发生模式变化时才触发。静音同时关闭语音与振动。
+   - 语音片段从中英两套 EdgeTX v2.12.3 语音包（GPL-2.0）离线生成，覆盖 26 个常见模式和通用开/关，共 160 个 16 kHz 单声道 16-bit WAV（`res/raw/mode_<zh|en>_<key>.wav` 为不带开/关后缀的仅模式音频，`mode_<zh|en>_<key>_<on|off>.wav` 为开/关音频，生成脚本 `tools/audio/build_mode_clips.py`）；全局可选中文/English 播报语言。未识别模式使用通用开/关音频并可手动改选。功能块提供“仅模式”和“模式开/关”两个快捷设置按钮：前者批量把所有模式的开启音频设为模式名（无后缀）、关闭音频设为不播报（未识别模式不播音频）；后者批量设为进入播开、退出播关；两者只修改音频片段，不改启用状态、播报方式/次数时长预设和旧版时间字段，也不锁定逐项选择框编辑。设置与读取结果持久化在 `elrs_helper_prefs`，重连或重启后继续生效；切换状态只在链路有效时触发，修改设置/重新读取会静默重建基线。
+   - 播报通过原有 `VoicePlayer`（模式播报优先级低于固定告警，可被告警打断；重复次数受总时长窗口约束）和 `VibrationPlayer`（按次数均匀分配脉冲）执行；AndroidManifest 增加 `VIBRATE` 权限。
+
 ### 告警规则（纯 Kotlin `AlertEngine`，`app/src/main/java/com/elrshelper/remote/alert/AlertEngine.kt`）
 
 调用约定：BLE READY 时 `setBleConnected(t, true)`，断开时 `setBleConnected(t, false)`；每个遥测通知调用 `feed(nowMs, telemetry)`；每个 STATUS 响应调用 `feedStatus(nowMs, moduleConnected)`；UI 每 250 ms 调用 `tick(nowMs)`。`feed` / `feedStatus` / `tick` 返回本次应播报的告警 ID 列表（按优先级排序）。
@@ -181,6 +187,7 @@ cd android
 | `BLUETOOTH_CONNECT` | 31+ | 连接、发现服务、通知、开启蓝牙请求 |
 | `BLUETOOTH` / `BLUETOOTH_ADMIN` | ≤ 30 | 旧版 BLE |
 | `ACCESS_FINE_LOCATION` + `ACCESS_COARSE_LOCATION` | ≤ 30 | Android 10/11 BLE 扫描结果所必需的位置权限 |
+| `VIBRATE` | 全部 | FC 模式播报振动（普通权限，无需运行时授权） |
 
 - API 31+ 首次点击“扫描”时请求 `BLUETOOTH_SCAN` + `BLUETOOTH_CONNECT`；API 26..30 请求精确+粗略位置权限（Android 10/11 需选择“精确位置”才能获得扫描结果）。
 - 权限被拒绝时在连接信息区给出说明；再次点击“扫描”会重新请求。蓝牙关闭时通过 `ACTION_REQUEST_ENABLE` 请求开启，开启成功后继续原操作。
@@ -198,6 +205,7 @@ cd android
 - 参数类型 `UINT64` / `INT64` 与未知类型仅只读展示；`hidden` 字段弱化只读展示；`BACK` 仅作为只读标签显示；`SELECT` 无选项时显示占位项且不会写入。
 - 参数范围依赖固件下发的 `min`/`max`/`float_min`/`float_max`：`min == max == 0` 的整数描述符或 `float_min == float_max == 0` 的浮点描述符按“未提供范围”处理（仅按 CRSF 类型范围校验/不限制浮点范围）；`string_max_len == 0` 时回退到 57 字节上限。
 - `RF 模式`、`TX 功率` 直接显示协议原始索引值（未内置 CRSF 表映射为具体速率/功率文本）；高度、速度、航向、姿态仅做规范规定的单位换算。
+- FC 功能读取依赖：FC 固件启用 `USE_MSP_OVER_TELEMETRY`（BF/INAV 常见目标默认启用）、接收机以 CRSF 协议输出到 FC、ELRS 链路已连接且遥测比例非 Off。读取在低遥测比例下可能需要数秒到数十秒；固件会按请求重试与超时。INAV 使用内置永久 ID 名称表（INAV 8/9 的稳定映射），未收录的新 ID 回退为 `MODE <id>`。`MSP_MODE_RANGES_EXTRA`（AND/联动模式逻辑）未读取，每个已分配区间独立作为一条规则；多区间同一模式会显示为多条规则（INAV 的 AND 逻辑多条件模式下需注意）。
 - `low_rssi` 以有源天线 RSSI 幅值（dBm 绝对值）判定：幅值 `> 阈值` 时告警，默认阈值 90（约 -90 dBm）；数值越大表示信号越弱。旧版本保存的 `threshold_low_rssi` 使用相反语义，升级后不再读取，首次启动使用新默认值 90。
 - 界面文案全部为中文并直接写在布局/Kotlin 中（单语言应用，Lint 有对应 HardcodedText/SetTextI18n 警告）。
 - 仅构建 debug APK（使用 Android 默认 debug 签名）；release 未配置签名。

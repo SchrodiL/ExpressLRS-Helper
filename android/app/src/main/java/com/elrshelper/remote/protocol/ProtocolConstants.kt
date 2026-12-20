@@ -54,6 +54,10 @@ object Opcodes {
     const val WRITE_PARAM = 0x21
     const val RELOAD_PARAMS = 0x22
 
+    const val FC_FETCH_START = 0x30
+    const val FC_FETCH_STATUS = 0x31
+    const val FC_GET_MODE = 0x32
+
     const val TELEMETRY = 0xE0
 
     const val PONG = PING or 0x80
@@ -64,6 +68,9 @@ object Opcodes {
     const val PARAM_RESP = GET_PARAM or 0x80
     const val WRITE_RESP = WRITE_PARAM or 0x80
     const val RELOAD_RESP = RELOAD_PARAMS or 0x80
+    const val FC_FETCH_START_RESP = FC_FETCH_START or 0x80
+    const val FC_FETCH_STATUS_RESP = FC_FETCH_STATUS or 0x80
+    const val FC_GET_MODE_RESP = FC_GET_MODE or 0x80
 
     fun isResponse(opcode: Int): Boolean = (opcode and 0x80) != 0
     fun responseFor(requestOpcode: Int): Int = requestOpcode or 0x80
@@ -76,4 +83,5 @@ object Capabilities {
     const val PARAM_WRITE = 0x04
     const val CONFIG_MODE = 0x08
     const val RELOAD_PARAMS = 0x10
+    const val FC_MODES = 0x20
 }

@@ -42,6 +42,9 @@ extern "C" {
 #define BLE_OP_GET_PARAM              0x20
 #define BLE_OP_WRITE_PARAM            0x21
 #define BLE_OP_RELOAD_PARAMS          0x22
+#define BLE_OP_FC_FETCH_START         0x30
+#define BLE_OP_FC_FETCH_STATUS        0x31
+#define BLE_OP_FC_GET_MODE            0x32
 
 #define BLE_OP_PONG                   0x81
 #define BLE_OP_STATUS                 0x82
@@ -51,6 +54,9 @@ extern "C" {
 #define BLE_OP_PARAM_RESP             0xA0
 #define BLE_OP_WRITE_RESP             0xA1
 #define BLE_OP_RELOAD_RESP            0xA2
+#define BLE_OP_FC_FETCH_START_RESP    0xB0
+#define BLE_OP_FC_FETCH_STATUS_RESP   0xB1
+#define BLE_OP_FC_GET_MODE_RESP       0xB2
 #define BLE_OP_TELEMETRY_EVENT        0xE0
 #define BLE_OP_RESPONSE_BIT           0x80
 
@@ -103,13 +109,45 @@ enum {
     BLE_RELOAD_FAILED = 3,
 };
 
+/* ---- flight-controller mode fetch (0x30..0x32) ---- */
+enum {
+    BLE_FC_OK = 0,
+    BLE_FC_AUTH_REQUIRED = 1,
+    BLE_FC_BAD_ARGS = 2,
+    BLE_FC_NOT_MONITOR = 3,
+    BLE_FC_NO_MODULE = 4,
+    BLE_FC_NO_LINK = 5,
+    BLE_FC_BUSY = 6,
+    BLE_FC_NOT_READY = 7,
+    BLE_FC_BAD_INDEX = 8,
+    BLE_FC_FAILED = 9,
+};
+
+/* fetch_state values (mirror fc_msp_state_t). */
+#define BLE_FC_STATE_IDLE      0
+#define BLE_FC_STATE_RUNNING   1
+#define BLE_FC_STATE_DONE      2
+#define BLE_FC_STATE_FAILED    3
+
+/* fetch_error values (mirror FC_MSP_ERR_*). */
+#define BLE_FC_ERR_NONE          0
+#define BLE_FC_ERR_TIMEOUT       1
+#define BLE_FC_ERR_BAD_RESPONSE  2
+#define BLE_FC_ERR_CANCELLED     3
+#define BLE_FC_ERR_LINK_LOST     4
+
+#define BLE_FC_VARIANT_MAX     8
+#define BLE_FC_RX_MAP_MAX      16
+#define BLE_FC_NAME_MAX        31
+
 /* ---- PONG / capabilities ---- */
 #define BLE_CAP_TELEMETRY_NOTIFY      (1u << 0)
 #define BLE_CAP_PARAM_READ            (1u << 1)
 #define BLE_CAP_PARAM_WRITE           (1u << 2)
 #define BLE_CAP_CONFIG_MODE_REQUEST   (1u << 3)
 #define BLE_CAP_RELOAD_PARAMS         (1u << 4)
-#define BLE_CAP_ALL                   (0x001Fu)
+#define BLE_CAP_FC_MODES              (1u << 5)
+#define BLE_CAP_ALL                   (0x003Fu)
 
 typedef struct {
     uint8_t protocol_version;
@@ -266,6 +304,33 @@ typedef struct {
     uint16_t channels[BLE_TELEMETRY_CHANNELS];
 } ble_telemetry_payload_t;
 
+/* ---- FC fetch status/mode payloads ---- */
+typedef struct {
+    uint8_t status;            /* BLE_FC_* */
+    uint8_t fetch_state;       /* BLE_FC_STATE_* */
+    uint8_t fetch_error;       /* BLE_FC_ERR_* */
+    uint8_t progress;          /* 0..100 */
+    uint8_t variant_len;
+    char variant[BLE_FC_VARIANT_MAX + 1];
+    uint8_t fw_version[3];     /* BF/INAV: major, minor, patch */
+    uint8_t api_version[2];    /* API major, minor */
+    uint8_t mode_count;
+    uint8_t rx_map_len;
+    uint8_t rx_map[BLE_FC_RX_MAP_MAX];
+} ble_fc_fetch_status_t;
+
+typedef struct {
+    uint8_t status;            /* BLE_FC_* */
+    uint8_t index;
+    uint8_t mode_count;
+    uint8_t permanent_id;
+    uint8_t aux_index;         /* 0 = AUX1 = CRSF CH5 */
+    uint8_t start_step;
+    uint8_t end_step;
+    uint8_t name_len;
+    char name[BLE_FC_NAME_MAX + 1];
+} ble_fc_mode_t;
+
 /* ---- CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, xorout 0 ---- */
 uint16_t ble_crc16_ccitt_false(const uint8_t *data, size_t len);
 
@@ -373,6 +438,20 @@ bool ble_parse_reload_response(const uint8_t *payload, size_t len, uint8_t *stat
 size_t ble_build_telemetry(const ble_telemetry_payload_t *t, uint8_t *out, size_t cap);
 bool ble_parse_telemetry(const uint8_t *payload, size_t len,
                          ble_telemetry_payload_t *out);
+
+size_t ble_build_fc_fetch_start_response(uint8_t status, uint8_t *out, size_t cap);
+bool ble_parse_fc_fetch_start_response(const uint8_t *payload, size_t len,
+                                       uint8_t *status_out);
+size_t ble_build_fc_fetch_status_response(const ble_fc_fetch_status_t *s,
+                                          uint8_t *out, size_t cap);
+bool ble_parse_fc_fetch_status_response(const uint8_t *payload, size_t len,
+                                        ble_fc_fetch_status_t *out);
+size_t ble_build_fc_get_mode_request(uint8_t index, uint8_t *out, size_t cap);
+bool ble_parse_fc_get_mode_request(const uint8_t *payload, size_t len,
+                                   uint8_t *index_out);
+size_t ble_build_fc_mode_response(const ble_fc_mode_t *m, uint8_t *out, size_t cap);
+bool ble_parse_fc_mode_response(const uint8_t *payload, size_t len,
+                                ble_fc_mode_t *out);
 
 #ifdef __cplusplus
 }

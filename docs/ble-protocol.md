@@ -118,7 +118,8 @@ Request payload empty. Response payload:
 | 6 | 1 | current mode (0 monitor, 1 config) |
 
 Capabilities: bit0 telemetry notify, bit1 parameter read, bit2 parameter write,
-bit3 config mode request, bit4 reload parameters.
+bit3 config mode request, bit4 reload parameters, bit5 FC mode fetch
+(`0x30..0x32`). `BLE_CAP_ALL` is `0x003F` for this firmware revision.
 
 ### 0x02 GET_STATUS -> 0x82 STATUS
 
@@ -237,6 +238,94 @@ Requires AUTH + CONFIG. Request empty. Response `[status u8]`: 0 OK,
 1 AUTH_REQUIRED, 2 NOT_CONFIG, 3 FAILED. The firmware clears/reloads the CRSF
 parameter tree; poll `GET_STATUS` / `params_revision`.
 
+### 0x30 FC_FETCH_START -> 0xB0 FC_FETCH_START_RESP
+
+Requires AUTH. Request payload empty. The firmware asynchronously reads the
+flight controller's channel mode configuration over the CRSF MSP tunnel
+(`MSP_FC_VARIANT`, `MSP_API_VERSION`, `MSP_FC_VERSION`, `MSP_RX_MAP`,
+`MSP_BOXIDS`, `MSP_BOXNAMES`, `MSP_MODE_RANGES`; on INAV `MSP_BOXIDS` and
+`MSP_BOXNAMES` are skipped and names come from the built-in INAV permanent-ID
+table) while keeping RC forwarding
+active in MONITOR mode. The helper sends CRSF extended `0x7A` frames addressed
+to the FC and reassembles `0x7B` replies; FC-origin `0x7B` replies are consumed
+by the helper and never forwarded to the radio, including late replies after a
+fetch has timed out or finished.
+
+Request is refused when BLE owns CONFIG, the local UI is in settings/OTA mode,
+or an OTA page is active. The module must be connected and the ELRS status must
+report a receiver link (`elrs.connected`). A running fetch is cancelled if the
+bridge enters CONFIG/settings/OTA mode or the module disconnects.
+
+Response payload: `[status u8]`:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | OK | Fetch started; poll `FC_FETCH_STATUS` |
+| 1 | AUTH_REQUIRED | AUTH first |
+| 2 | BAD_ARGS | Non-empty payload |
+| 3 | NOT_MONITOR | Not in monitor/forwarding mode (or UI/OTA owns the bridge) |
+| 4 | NO_MODULE | CRSF module not connected |
+| 5 | NO_LINK | ELRS receiver link not connected / ELRS status stale |
+| 6 | BUSY | A fetch is already running |
+| 7 | NOT_READY | (FC_GET_MODE only) Fetch result not ready |
+| 8 | BAD_INDEX | (FC_GET_MODE only) Mode index out of range |
+| 9 | FAILED | Firmware was unable to queue the fetch |
+
+The fetched result (status, metadata, modes) stays cached in the firmware until
+the next fetch or reboot. The helper retries individual MSP requests (3 attempts
+x 4 s timeout per chunk window); at low telemetry ratios a fetch can take from
+several seconds to tens of seconds. Firmware `MSP_MODE_RANGES_EXTRA`/linked mode
+logic is not fetched; each configured range entry is returned independently.
+
+### 0x31 FC_FETCH_STATUS -> 0xB1 FC_FETCH_STATUS_RESP
+
+Requires AUTH. Request payload empty. Response payload starts with `[status u8]`:
+on non-zero status (see table above, e.g. 1 AUTH_REQUIRED) only that byte is
+present and length is exactly 1. On status 0:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status = 0 |
+| 1 | 1 | fetch state: 0 IDLE, 1 RUNNING, 2 DONE, 3 FAILED |
+| 2 | 1 | fetch error: 0 NONE, 1 TIMEOUT, 2 BAD_RESPONSE, 3 CANCELLED, 4 LINK_LOST |
+| 3 | 1 | progress 0..100 |
+| 4 | 1 | variant length `VL` (0..8) |
+| 5 | VL | FC variant ASCII, normally `BTFL` or `INAV` |
+| 5+VL | 3 | FC firmware version major, minor, patch |
+| 8+VL | 2 | MSP API version major, minor |
+| 10+VL | 1 | mode count (`0..40`) |
+| 11+VL | 1 | RX channel map length `RL` (0..16) |
+| 12+VL | RL | RX map bytes (e.g. ASCII `AETR1234`) |
+
+### 0x32 FC_GET_MODE -> 0xB2 FC_GET_MODE_RESP
+
+Requires AUTH. Request payload: `[index u8]` (0-based mode entry). Response
+payload starts with `[status u8]`; non-zero status is one byte. On status 0:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status = 0 |
+| 1 | 1 | mode index |
+| 2 | 1 | total mode count |
+| 3 | 1 | FC permanent box ID (`MSP_BOXIDS`) |
+| 4 | 1 | aux channel index (0 = AUX1 = CRSF CH5) |
+| 5 | 1 | start step (25 us steps from 900 us) |
+| 6 | 1 | end step (25 us steps from 900 us) |
+| 7 | 1 | mode name length `NL` (0..31) |
+| 8 | NL | mode name ASCII (from `MSP_BOXNAMES` on BF, the built-in INAV permanent-ID table on INAV, or `MODE <id>` fallback) |
+
+Range semantics match Betaflight/INAV `MSP_MODE_RANGES`: entries with
+`start_step >= end_step`, or `aux_index >= 12` (CRSF only carries CH5..CH16),
+are filtered out by the firmware. Channel raw values 172..1811 convert to
+`us = 988 + (raw - 172) * 1024 / 1639` (Betaflight/INAV `crsfReadRawRC`) and the range is active when
+`start_step*25 + 900 <= us < end_step*25 + 900` (start step 0 and end step 48
+are always inside the CRSF range). `MSP_BOXNAMES`/`MSP_BOXIDS` responses are
+chunk-reassembled and BF 4.5+ box paging (`page` argument byte) is handled.
+On INAV the helper skips `MSP_BOXIDS`/`MSP_BOXNAMES` entirely and resolves names
+from the INAV permanent box IDs locally, because INAV has no box paging and its
+MSP-over-telemetry response buffer (256 bytes union, 255-byte MSPv1 size field)
+often cannot hold the full BOXNAMES reply.
+
 ### 0xE0 Telemetry event (notify on Telemetry characteristic)
 
 `seq` is 0; no request. Sent at ~5 Hz while the phone has notifications enabled
@@ -322,3 +411,26 @@ iOS). Alert rules and cooldowns live in the app; the board only sends telemetry.
 | `telemetry_lost` | `raw/telemetry_lost.wav` | no telemetry notify for > 2 s while connected |
 
 Clips are fixed recorded/generated audio; the app never uses Android TTS.
+
+### FC mode announcement clips
+
+The app also bundles per-mode mode-only and on/off clips in Chinese and English
+for the channel-mode feature (`raw/mode_<zh|en>_<key>.wav` mode name without
+on/off suffix, `raw/mode_<zh|en>_<key>_<on|off>.wav`, plus generic
+`raw/mode_<zh|en>_<on|off>.wav`; 160 files). They are derived offline from the
+EdgeTX v2.12.3 SD-card sound packs (`EdgeTX/edgetx-sdcard-sounds`, GPL-2.0;
+source clips are 16 kHz mono 16-bit WAV). For most modes the mode-only clip is
+the base mode clip and the on/off clips concatenate it with an 80 ms gap and the
+pack's `on`/`off` clip. ARM uses `armed`/`disarm` for on/off and `armed` for
+mode-only; TURTLE uses `turton`/`turtof` for on/off, with mode-only
+`SCRIPTS/YAAPU/turtle` (English) / `crfact` (Chinese). Mode names not in the
+catalog fall back to the generic on/off clips (and to no audio for the mode-only
+preset) and can be remapped by the user. Generator:
+`tools/audio/build_mode_clips.py`. The app lets the user choose the voice
+language (中文/English), pick each mode's alert modality (语音 / 振动) and timing
+preset (1x..5x repeat count or 1s..5s duration window) inline without locking the
+configuration, drag the orange range bar endpoints or whole segment (25 µs snap,
+900..2100 µs; edits are stored locally and not written back to the FC, while a
+new FC read refreshes the ranges and keeps per-mode alert settings), or use the
+two quick preset buttons (“仅模式” / “模式开/关”) to batch-set only the clip
+choices without locking per-mode selectors.

@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -17,7 +18,11 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputFilter
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -34,6 +39,12 @@ import android.widget.TextView
 import android.widget.Toast
 import com.elrshelper.remote.alert.AlertEngine
 import com.elrshelper.remote.alert.AlertIds
+import com.elrshelper.remote.alert.FcAlertKind
+import com.elrshelper.remote.alert.FcAlertTiming
+import com.elrshelper.remote.alert.FcModeRange
+import com.elrshelper.remote.alert.FcModeAlertEngine
+import com.elrshelper.remote.alert.FcModeAudioPreset
+import com.elrshelper.remote.alert.FcModeRule
 import com.elrshelper.remote.ble.BleClient
 import com.elrshelper.remote.ble.BleState
 import com.elrshelper.remote.ble.ScanEntry
@@ -41,6 +52,14 @@ import com.elrshelper.remote.protocol.AuthStatus
 import com.elrshelper.remote.protocol.Cancellable
 import com.elrshelper.remote.protocol.EnterConfigStatus
 import com.elrshelper.remote.protocol.ExitConfigStatus
+import com.elrshelper.remote.protocol.FcFetchError
+import com.elrshelper.remote.protocol.FcFetchInfo
+import com.elrshelper.remote.protocol.FcFetchState
+import com.elrshelper.remote.protocol.FcFetchStatusCodec
+import com.elrshelper.remote.protocol.FcModeCodec
+import com.elrshelper.remote.protocol.FcModeInfo
+import com.elrshelper.remote.protocol.FcRequests
+import com.elrshelper.remote.protocol.FcStatus
 import com.elrshelper.remote.protocol.FrameCodec
 import com.elrshelper.remote.protocol.FrameTransport
 import com.elrshelper.remote.protocol.Opcodes
@@ -65,10 +84,15 @@ import com.elrshelper.remote.protocol.Telemetry
 import com.elrshelper.remote.protocol.TelemetryCodec
 import com.elrshelper.remote.protocol.WriteStatus
 import com.elrshelper.remote.settings.AlertPrefs
+import com.elrshelper.remote.settings.FcConfigMeta
+import com.elrshelper.remote.settings.FcModePrefs
 import com.elrshelper.remote.ui.ChannelBarsView
+import com.elrshelper.remote.ui.ModeRangeBarView
 import com.elrshelper.remote.ui.SettingsDialog
 import com.elrshelper.remote.ui.Ui
+import com.elrshelper.remote.vibration.VibrationPlayer
 import com.elrshelper.remote.voice.VoiceClip
+import com.elrshelper.remote.voice.VoiceLanguage
 import com.elrshelper.remote.voice.VoicePlayer
 import java.util.Locale
 import java.util.TreeMap
@@ -92,6 +116,22 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val actionButton: Button?
     ) {
         var spinnerShownIndex: Int = -1
+    }
+
+    private class FcModeRowHolder(
+        var rule: FcModeRule,
+        val info: LinearLayout,
+        val name: TextView,
+        val state: TextView,
+        val kindSpinner: Spinner,
+        val timingSpinner: Spinner,
+        val rangeBar: ModeRangeBarView,
+        val minView: TextView,
+        val maxView: TextView
+    ) {
+        var lastLive: Boolean = false
+        var lastActive: Boolean? = null
+        var lastEnabled: Boolean? = null
     }
 
     // ---- views: header ----
@@ -166,12 +206,28 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private lateinit var paramsContainer: LinearLayout
     private lateinit var tvParamsEmpty: TextView
 
+    // ---- views: FC channel mode announcements ----
+    private lateinit var tvFcChip: TextView
+    private lateinit var tvFcHint: TextView
+    private lateinit var spinnerFcLang: Spinner
+    private lateinit var btnFcFetch: Button
+    private lateinit var btnFcModeOnly: Button
+    private lateinit var btnFcModeOnOff: Button
+    private lateinit var pbFc: ProgressBar
+    private lateinit var tvFcStatus: TextView
+    private lateinit var tvFcSummary: TextView
+    private lateinit var fcModesContainer: LinearLayout
+    private lateinit var tvFcEmpty: TextView
+
     // ---- core ----
     private lateinit var ble: BleClient
     private lateinit var controller: ProtocolController
     private lateinit var voice: VoicePlayer
+    private lateinit var vibration: VibrationPlayer
     private lateinit var prefs: AlertPrefs
+    private lateinit var fcPrefs: FcModePrefs
     private lateinit var engine: AlertEngine
+    private val modeEngine = FcModeAlertEngine()
     private val handler = Handler(Looper.getMainLooper())
     private val scheduler = object : ProtocolScheduler {
         override fun postDelayed(delayMs: Long, task: () -> Unit): Cancellable {
@@ -251,6 +307,29 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var everFlightModeValid = false
     private var everChannelsValid = false
 
+    // ---- FC channel mode announcements ----
+    private var fcLanguage = VoiceLanguage.ZH
+    private var fcMeta: FcConfigMeta? = null
+    private var fcRules: List<FcModeRule> = emptyList()
+    private var fcFetching = false
+    private var fcDownloading = false
+    private var fcDownloadIndex = 0
+    private var fcDownloadTotal = 0
+    private var fcDownloadCollected = ArrayList<FcModeInfo>()
+    private var fcSessionInfo: FcFetchInfo? = null
+    private var fcErrorText: String? = null
+    private var fcFetchToken = 0
+    private var fcPolling = false
+    private var modeBaselineArmed = false
+    private val fcModeRows = ArrayList<FcModeRowHolder>()
+
+    private val fcPollRunnable = object : Runnable {
+        override fun run() {
+            fcPolling = false
+            pollFcFetchStatus(fcFetchToken)
+        }
+    }
+
     private val pollRunnable = object : Runnable {
         override fun run() {
             polling = false
@@ -272,6 +351,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             val now = now()
             handleAlerts(engine.tick(now))
             val stale = lastTelemetry != null && now - lastTelemetryAtMs > TELEMETRY_STALE_MS
+            if (stale && modeBaselineArmed) {
+                modeEngine.resetBaseline()
+                modeBaselineArmed = false
+            }
+            if (stale) applyFcModeLiveChannels(null)
             if (lastTelemetry != null && stale != lastRenderedStale) {
                 renderTelemetryFull(stale, now)
             } else {
@@ -295,10 +379,17 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         prefs = AlertPrefs(this)
         engine = AlertEngine(prefs.loadThresholds())
         muted = prefs.muted
+        fcPrefs = FcModePrefs(this)
+        fcLanguage = fcPrefs.loadLanguage()
+        fcMeta = fcPrefs.loadMeta()
+        fcRules = fcPrefs.loadRules()
 
         voice = VoicePlayer(this)
         voice.shouldPlayAlert = { alertId -> engine.isConditionActive(alertId) }
+        voice.preloadLanguage(fcLanguage)
         voice.setMuted(muted)
+        vibration = VibrationPlayer(this)
+        vibration.setEnabled(!muted)
 
         ble = BleClient(this, this)
         controller = ProtocolController(
@@ -310,8 +401,12 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         setupConnectionViews()
         setupConfigViews()
         setupParamsViews()
+        setupFcModeViews()
 
         resetProtocolSession()
+        modeEngine.setRules(fcRules, null)
+        modeBaselineArmed = false
+        renderFcModeRows()
         engine.setBleConnected(now(), false)
         updateMuteUi()
         updateScanResults(emptyList(), false)
@@ -394,6 +489,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
         try {
             voice.release()
+        } catch (_: Exception) {
+        }
+        try {
+            vibration.release()
         } catch (_: Exception) {
         }
         super.onDestroy()
@@ -503,6 +602,18 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         tvParamStatus = findViewById(R.id.tvParamStatus)
         paramsContainer = findViewById(R.id.paramsContainer)
         tvParamsEmpty = findViewById(R.id.tvParamsEmpty)
+
+        tvFcChip = findViewById(R.id.tvFcChip)
+        tvFcHint = findViewById(R.id.tvFcHint)
+        spinnerFcLang = findViewById(R.id.spinnerFcLang)
+        btnFcFetch = findViewById(R.id.btnFcFetch)
+        btnFcModeOnly = findViewById(R.id.btnFcModeOnly)
+        btnFcModeOnOff = findViewById(R.id.btnFcModeOnOff)
+        pbFc = findViewById(R.id.pbFc)
+        tvFcStatus = findViewById(R.id.tvFcStatus)
+        tvFcSummary = findViewById(R.id.tvFcSummary)
+        fcModesContainer = findViewById(R.id.fcModesContainer)
+        tvFcEmpty = findViewById(R.id.tvFcEmpty)
     }
 
     private fun setupHeader() {
@@ -510,9 +621,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             muted = !muted
             prefs.muted = muted
             voice.setMuted(muted)
+            vibration.setEnabled(!muted)
             updateMuteUi()
             updateAlertLine()
-            toast(if (muted) "语音告警已静音" else "语音告警已开启")
+            toast(if (muted) "语音与振动告警已静音" else "语音与振动告警已开启")
         }
         btnSettings.setOnClickListener {
             SettingsDialog.show(this, engine.thresholds) { updated ->
@@ -592,6 +704,30 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun setupParamsViews() {
         btnReloadParams.setOnClickListener { reloadParams() }
+    }
+
+    private fun setupFcModeViews() {
+        val langLabels = VoiceLanguage.entries.map { it.label }
+        val adapter = ArrayAdapter(this, R.layout.item_spinner_selected, android.R.id.text1, langLabels)
+        adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
+        spinnerFcLang.adapter = adapter
+        val initialIndex = VoiceLanguage.entries.indexOf(fcLanguage).coerceAtLeast(0)
+        spinnerFcLang.setSelection(initialIndex, false)
+        spinnerFcLang.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val selected = VoiceLanguage.entries.getOrNull(position) ?: return
+                if (selected == fcLanguage) return
+                fcLanguage = selected
+                fcPrefs.saveLanguage(selected)
+                voice.preloadLanguage(selected)
+                updateFcUi()
+                toast("播报语言：${selected.label}")
+            }
+        }
+        btnFcFetch.setOnClickListener { startFcFetch() }
+        btnFcModeOnly.setOnClickListener { applyFcModePreset(FcModeAudioPreset.MODE_ONLY) }
+        btnFcModeOnOff.setOnClickListener { applyFcModePreset(FcModeAudioPreset.ON_OFF) }
     }
 
     // =============================================================================================
@@ -754,6 +890,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         resetProtocolSession()
         engine.setBleConnected(now(), false)
         voice.stopAll()
+        vibration.stopAll()
         cancelAutoConnect()
         val configNote = if (wasConfig) "固件已自动退出配置模式，RC 转发已恢复。" else ""
         tvConnMessage.text = when {
@@ -844,6 +981,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         rowHolders.clear()
         paramsContainer.removeAllViews()
         resetTelemetryUi()
+        resetFcFetchRuntime()
         updateConnectionUi()
         updateConfigUi()
         updateParamsStatusUi()
@@ -909,6 +1047,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val prevMode = currentMode
         lastStatus = status
         currentMode = status.mode
+        if (status.isConfigMode && fcFetching) {
+            abortFcFetch("已进入配置模式，FC 功能读取已取消。")
+        }
         paramCount = status.paramCount.coerceIn(0, MAX_PARAMS)
         deviceId = status.deviceId
         paramsRevision = status.paramsRevision
@@ -1888,6 +2029,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         lastRenderedStale = false
         renderTelemetryFull(false, now)
         handleAlerts(engine.feed(now, telemetry))
+        handleFcModeTelemetry(telemetry)
+        updateFcModeLiveIndicators(telemetry)
     }
 
     private fun resetTelemetryUi() {
@@ -1903,6 +2046,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         everFlightModeValid = false
         everChannelsValid = false
         channelBars.setChannels(null)
+        applyFcModeLiveChannels(null)
         renderTelemetryFull(false, now())
         updateTelemetryAgeChip(now(), false)
     }
@@ -2076,6 +2220,651 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     // =============================================================================================
+    // FC channel mode fetch + announcements
+    // =============================================================================================
+
+    private fun handleFcModeTelemetry(t: Telemetry) {
+        val ready = t.channelsValid && !t.isConfigMode && t.elrsValid && t.elrsConnected
+        if (!ready) {
+            if (modeBaselineArmed) {
+                modeEngine.resetBaseline()
+                modeBaselineArmed = false
+            }
+            return
+        }
+        if (!modeBaselineArmed) {
+            modeEngine.resetBaseline(t.channels)
+            modeBaselineArmed = true
+            return
+        }
+        val events = modeEngine.onChannels(t.channels)
+        if (events.isEmpty()) return
+        for (event in events) {
+            if (muted) continue
+            val rule = event.rule
+            when (rule.alertKind) {
+                FcAlertKind.VOICE -> {
+                    val clipId = if (event.turningOn) rule.onClipId else rule.offClipId
+                    voice.playAnnouncement(
+                        clipId,
+                        fcLanguage,
+                        rule.voiceRepeatCount(),
+                        rule.voiceWindowMs()
+                    )
+                }
+                FcAlertKind.VIBRATE -> {
+                    vibration.play(rule.vibrationRepeatCount(), rule.vibrationWindowMs())
+                }
+            }
+        }
+    }
+
+    private fun currentChannelsForBaseline(): List<Int>? {
+        val t = lastTelemetry ?: return null
+        if (now() - lastTelemetryAtMs > TELEMETRY_STALE_MS) return null
+        if (!t.channelsValid || t.isConfigMode || !t.elrsValid || !t.elrsConnected) return null
+        return t.channels
+    }
+
+    private fun applyFcRulesToEngine() {
+        // Defer the baseline to the next fresh telemetry frame so reading/editing rules
+        // never announces whatever state is already on the sticks; only a later edge fires.
+        modeEngine.setRules(fcRules, null)
+        modeBaselineArmed = false
+    }
+
+    private fun resetFcFetchRuntime() {
+        fcFetchToken++
+        handler.removeCallbacks(fcPollRunnable)
+        fcPolling = false
+        fcFetching = false
+        fcDownloading = false
+        fcDownloadCollected.clear()
+        fcSessionInfo = null
+        fcErrorText = null
+        modeEngine.resetBaseline()
+        modeBaselineArmed = false
+        updateFcUi()
+    }
+
+    private fun abortFcFetch(message: String?) {
+        fcFetchToken++
+        handler.removeCallbacks(fcPollRunnable)
+        fcPolling = false
+        fcFetching = false
+        fcDownloading = false
+        fcDownloadCollected.clear()
+        fcSessionInfo = null
+        fcErrorText = message
+        updateFcUi()
+    }
+
+    private fun failFcFetch(message: String) {
+        fcFetchToken++
+        handler.removeCallbacks(fcPollRunnable)
+        fcPolling = false
+        fcFetching = false
+        fcDownloading = false
+        fcDownloadCollected.clear()
+        fcSessionInfo = fcSessionInfo?.copy(state = FcFetchState.FAILED)
+        fcErrorText = message
+        updateFcUi()
+        toast(message)
+    }
+
+    private fun startFcFetch() {
+        if (bleState != BleState.READY) {
+            toast("请先连接设备")
+            return
+        }
+        if (!authenticated) {
+            toast("需要先完成 PIN 认证")
+            return
+        }
+        if (currentMode == 1) {
+            toast("配置模式下 RC 转发暂停，请先退出配置模式")
+            return
+        }
+        if (pong?.supportsFcModes != true) {
+            toast("Helper 固件不支持 FC 功能读取，请更新模块固件")
+            return
+        }
+        if (fcFetching) return
+
+        val token = ++fcFetchToken
+        fcFetching = true
+        fcDownloading = false
+        fcDownloadCollected.clear()
+        fcErrorText = null
+        fcSessionInfo = FcFetchInfo(status = FcStatus.OK, state = FcFetchState.RUNNING, progress = 0)
+        updateFcUi()
+
+        controller.request(Opcodes.FC_FETCH_START, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || token != fcFetchToken || bleState != BleState.READY) return@request
+            when (outcome) {
+                is RequestOutcome.Success -> {
+                    val raw = StatusByteCodec.firstByte(outcome.payload)
+                    val status = raw?.let { FcStatus.fromCode(it) }
+                    if (status == FcStatus.OK) {
+                        scheduleFcPoll(token, 300L)
+                    } else {
+                        failFcFetch(fcStatusText(status, raw))
+                    }
+                }
+                is RequestOutcome.Failure -> failFcFetch("启动 FC 读取失败：${failureText(outcome.reason)}")
+            }
+        }
+    }
+
+    private fun scheduleFcPoll(token: Int, delayMs: Long) {
+        handler.removeCallbacks(fcPollRunnable)
+        if (destroyed || token != fcFetchToken || !fcFetching) return
+        fcPolling = true
+        handler.postDelayed(fcPollRunnable, delayMs)
+    }
+
+    private fun pollFcFetchStatus(token: Int) {
+        if (destroyed || token != fcFetchToken || !fcFetching || bleState != BleState.READY) return
+        controller.request(Opcodes.FC_FETCH_STATUS, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || token != fcFetchToken || !fcFetching || bleState != BleState.READY) return@request
+            when (outcome) {
+                is RequestOutcome.Failure -> failFcFetch("读取 FC 状态失败：${failureText(outcome.reason)}")
+                is RequestOutcome.Success -> {
+                    val info = FcFetchStatusCodec.decode(outcome.payload)
+                    if (info == null) {
+                        failFcFetch("FC 状态响应格式错误")
+                        return@request
+                    }
+                    if (info.status != FcStatus.OK) {
+                        failFcFetch(fcStatusText(info.status, info.status.code))
+                        return@request
+                    }
+                    fcSessionInfo = info
+                    when (info.state) {
+                        FcFetchState.RUNNING -> {
+                            updateFcUi()
+                            scheduleFcPoll(token, 350L)
+                        }
+                        FcFetchState.DONE -> {
+                            updateFcUi()
+                            startFcModeDownload(token, info)
+                        }
+                        FcFetchState.FAILED -> {
+                            failFcFetch("FC 读取失败：${fcFetchErrorLabel(info.error)}")
+                        }
+                        FcFetchState.IDLE -> {
+                            failFcFetch("FC 读取未启动")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startFcModeDownload(token: Int, info: FcFetchInfo) {
+        if (destroyed || token != fcFetchToken) return
+        fcDownloading = true
+        fcDownloadIndex = 0
+        fcDownloadTotal = info.modeCount.coerceIn(0, 40)
+        fcDownloadCollected.clear()
+        updateFcUi()
+        downloadNextFcMode(token)
+    }
+
+    private fun downloadNextFcMode(token: Int) {
+        if (destroyed || token != fcFetchToken || !fcDownloading) return
+        if (fcDownloadIndex >= fcDownloadTotal) {
+            finishFcDownload(token)
+            return
+        }
+        updateFcUi()
+        val index = fcDownloadIndex
+        controller.request(Opcodes.FC_GET_MODE, FcRequests.getMode(index)) { outcome ->
+            if (destroyed || token != fcFetchToken || !fcDownloading) return@request
+            when (outcome) {
+                is RequestOutcome.Failure ->
+                    failFcFetch("读取模式 ${index + 1}/$fcDownloadTotal 失败：${failureText(outcome.reason)}")
+                is RequestOutcome.Success -> {
+                    val decoded = FcModeCodec.decode(outcome.payload)
+                    if (decoded == null) {
+                        failFcFetch("读取模式 ${index + 1}/$fcDownloadTotal 失败：响应格式错误")
+                    } else if (decoded.status != FcStatus.OK || decoded.mode == null) {
+                        failFcFetch(
+                            "读取模式 ${index + 1}/$fcDownloadTotal 失败：" +
+                                fcStatusText(decoded.status, decoded.status.code)
+                        )
+                    } else {
+                        fcDownloadCollected.add(decoded.mode)
+                        fcDownloadIndex++
+                        downloadNextFcMode(token)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun finishFcDownload(token: Int) {
+        if (destroyed || token != fcFetchToken) return
+        val info = fcSessionInfo
+        val collected = fcDownloadCollected.toList()
+        fcRules = FcModeRule.mergeFetched(collected, fcRules)
+        val meta = FcConfigMeta(
+            variant = info?.variant ?: "",
+            fwVersion = info?.fwVersion ?: "",
+            apiVersion = info?.apiVersion ?: "",
+            rxMap = info?.rxMap ?: ""
+        )
+        fcMeta = meta
+        fcPrefs.saveMeta(meta)
+        fcPrefs.saveRules(fcRules)
+        fcFetching = false
+        fcDownloading = false
+        fcDownloadCollected.clear()
+        fcErrorText = null
+        applyFcRulesToEngine()
+        renderFcModeRows()
+        updateFcUi()
+        toast("已读取 ${fcRules.size} 个通道功能")
+    }
+
+    private fun fcStatusText(status: FcStatus?, rawCode: Int?): String = when (status) {
+        FcStatus.OK -> "成功"
+        FcStatus.AUTH_REQUIRED -> "需要先完成 PIN 认证"
+        FcStatus.BAD_ARGS -> "请求参数错误"
+        FcStatus.NOT_MONITOR -> "需处于监控模式（RC 转发），且未在配置或 OTA 中"
+        FcStatus.NO_MODULE -> "模块未连接"
+        FcStatus.NO_LINK -> "ELRS 接收机未连接，请确认接收机已上电并连接"
+        FcStatus.BUSY -> "正在读取中，请稍候"
+        FcStatus.NOT_READY -> "FC 配置尚未读取完成"
+        FcStatus.BAD_INDEX -> "模式索引无效"
+        FcStatus.FAILED -> "固件启动读取失败"
+        null -> "未知状态码 ${rawCode ?: -1}"
+    }
+
+    private fun fcFetchErrorLabel(error: FcFetchError): String = when (error) {
+        FcFetchError.NONE -> "未知错误"
+        FcFetchError.TIMEOUT -> "FC 无响应（超时）"
+        FcFetchError.BAD_RESPONSE -> "FC 响应异常"
+        FcFetchError.CANCELLED -> "读取被取消"
+        FcFetchError.LINK_LOST -> "链路断开"
+    }
+
+    private fun fcVariantLabel(variant: String): String = when (variant.uppercase(Locale.US)) {
+        "BTFL" -> "Betaflight"
+        "INAV" -> "INAV"
+        "" -> "FC"
+        else -> variant
+    }
+
+    private fun updateFcUi() {
+        if (!::tvFcChip.isInitialized) return
+        val progress = fcSessionInfo?.progress?.coerceIn(0, 100) ?: 0
+        val hasCache = fcMeta != null && fcRules.isNotEmpty()
+        when {
+            fcFetching && fcDownloading -> Ui.applyChip(tvFcChip, "读取模式", Ui.Tone.INFO)
+            fcFetching -> Ui.applyChip(tvFcChip, "读取中 $progress%", Ui.Tone.INFO)
+            fcErrorText != null -> Ui.applyChip(tvFcChip, "读取失败", Ui.Tone.DANGER)
+            fcMeta != null && fcRules.isEmpty() -> Ui.applyChip(tvFcChip, "无模式", Ui.Tone.WARN)
+            fcMeta != null -> Ui.applyChip(tvFcChip, "已读取", Ui.Tone.OK)
+            else -> Ui.applyChip(tvFcChip, "未读取", Ui.Tone.NEUTRAL)
+        }
+        pbFc.visibility = if (fcFetching) View.VISIBLE else View.GONE
+
+        val statusText = when {
+            fcFetching && fcDownloading ->
+                "正在读取模式列表 ${fcDownloadIndex.coerceAtMost(fcDownloadTotal)}/${fcDownloadTotal.coerceAtLeast(1)}…"
+            fcFetching -> "正在读取 FC 信息… $progress%"
+            fcErrorText != null -> fcErrorText!!
+            bleState != BleState.READY ->
+                if (hasCache) "未连接；显示上次读取的配置。" else "连接设备并完成认证后读取 FC 通道功能。"
+            !authenticated ->
+                if (hasCache) "已保存上次读取的配置；认证后可重新读取。" else "需要先完成 PIN 认证。"
+            currentMode == 1 -> "配置模式下 RC 转发暂停；请退出配置模式后读取。"
+            pong?.supportsFcModes != true -> "Helper 固件不支持 FC 功能读取，请更新模块固件。"
+            hasCache -> "已保存读取结果；接收机在线时可重新读取更新。"
+            else -> "连接接收机并保持 ELRS 链路后，点击“读取 FC 功能”。"
+        }
+        tvFcStatus.text = statusText
+        tvFcStatus.setTextColor(
+            if (fcErrorText != null) getColor(R.color.danger) else getColor(R.color.text_secondary)
+        )
+
+        val meta = fcMeta
+        tvFcSummary.text = if (meta == null) {
+            "尚未读取 FC 功能配置"
+        } else {
+            "${fcVariantLabel(meta.variant)} ${meta.fwVersion.ifEmpty { "—" }} · API ${
+                meta.apiVersion.ifEmpty { "—" }
+            } · 通道映射 ${meta.rxMap.ifEmpty { "—" }} · ${fcRules.size} 个模式"
+        }
+        btnFcFetch.isEnabled = bleState == BleState.READY && authenticated && currentMode == 0 &&
+            !fcFetching && pong?.supportsFcModes == true
+
+        val hasRows = fcRules.isNotEmpty()
+        btnFcModeOnly.isEnabled = hasRows
+        btnFcModeOnOff.isEnabled = hasRows
+        tvFcEmpty.visibility = if (hasRows) View.GONE else View.VISIBLE
+        if (!hasRows) {
+            tvFcEmpty.text = when {
+                fcFetching -> "正在读取…"
+                fcMeta != null -> "FC 未返回已分配到通道的模式。"
+                else -> "尚未读取到通道功能。"
+            }
+        }
+    }
+
+    /**
+     * Renders fetched FC modes like the Betaflight/INAV Configurator Modes/Auxiliary tab:
+     * a state-colored mode info block (name + ON/OFF + inline alert selectors) above the
+     * AUX channel / Min-Max / range slider body, adapted for narrow phone widths.
+     */
+    private fun renderFcModeRows() {
+        if (!::fcModesContainer.isInitialized) return
+        fcModesContainer.removeAllViews()
+        fcModeRows.clear()
+        val channels = currentChannelsForBaseline()
+        for (rule in fcRules) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_inner)
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+
+            // BF/INAV configurator info block: mode name + state, then inline alert selectors.
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(7), dp(8), dp(7))
+            }
+            val infoText = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val nameView = TextView(this).apply {
+                text = rule.name
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+            }
+            val stateView = TextView(this).apply {
+                textSize = 10f
+                typeface = Typeface.DEFAULT_BOLD
+                letterSpacing = 0.06f
+                includeFontPadding = false
+            }
+            infoText.addView(nameView)
+            infoText.addView(stateView, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) })
+            val kindSpinner = fcAlertSpinner(
+                FcAlertKind.entries.map { it.label },
+                rule.alertKind.ordinal,
+                widthDp = 64
+            )
+            val timingSpinner = fcAlertSpinner(
+                FcAlertTiming.entries.map { it.label },
+                rule.alertTiming.ordinal,
+                widthDp = 54
+            )
+            info.addView(infoText)
+            info.addView(kindSpinner)
+            info.addView(timingSpinner)
+            card.addView(info)
+
+            // Range body: AUX select box, Min/Max, BF-style slider and pips.
+            val body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+            }
+            val meta = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val auxBox = TextView(this).apply {
+                text = "AUX ${rule.auxIndex + 1}"
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(getColor(R.color.text_primary))
+                includeFontPadding = false
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = roundedBg(getColor(R.color.bg_input), dp(6).toFloat(), getColor(R.color.border))
+            }
+            meta.addView(auxBox)
+            meta.addView(TextView(this).apply {
+                text = "CH${rule.channel}"
+                textSize = 10f
+                setTextColor(getColor(R.color.text_muted))
+                includeFontPadding = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(5) }
+            })
+            meta.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            val minView = limitText("Min: ", rule.startUs)
+            val maxView = limitText("Max: ", rule.endUs).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(9) }
+            }
+            meta.addView(minView)
+            meta.addView(maxView)
+            body.addView(meta)
+
+            val rangeBar = ModeRangeBarView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+                setRange(rule.startUs, rule.endUs)
+                contentDescription = "${rule.name} ${rule.rangeText}"
+            }
+            body.addView(rangeBar)
+            card.addView(body)
+            fcModesContainer.addView(card)
+
+            val holder = FcModeRowHolder(
+                rule, info, nameView, stateView, kindSpinner, timingSpinner, rangeBar, minView, maxView
+            )
+            kindSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val kind = FcAlertKind.entries.getOrNull(position) ?: return
+                    if (kind == holder.rule.alertKind) return
+                    applyFcRuleControls(holder, kind = kind, timing = holder.rule.alertTiming)
+                }
+            }
+            timingSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val timing = FcAlertTiming.entries.getOrNull(position) ?: return
+                    if (timing == holder.rule.alertTiming) return
+                    applyFcRuleControls(holder, kind = holder.rule.alertKind, timing = timing)
+                }
+            }
+            rangeBar.onRangeChangeListener = object : ModeRangeBarView.OnRangeChangeListener {
+                override fun onRangeChanged(startUs: Int, endUs: Int, finished: Boolean) {
+                    applyFcRuleRange(holder, startUs, endUs, finished)
+                }
+            }
+            applyFcModeRowState(holder, channels, force = true)
+            fcModeRows.add(holder)
+        }
+    }
+
+    private fun fcAlertSpinner(labels: List<String>, selected: Int, widthDp: Int): Spinner {
+        val adapter = ArrayAdapter(this, R.layout.item_spinner_compact, android.R.id.text1, labels)
+        adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
+        return Spinner(this).apply {
+            this.adapter = adapter
+            background = getDrawable(R.drawable.bg_input)
+            setPopupBackgroundDrawable(android.graphics.drawable.ColorDrawable(getColor(R.color.bg_card)))
+            setGravity(Gravity.CENTER_VERTICAL)
+            layoutParams = LinearLayout.LayoutParams(dp(widthDp), dp(32)).apply { marginStart = dp(6) }
+            setSelection(selected, false)
+        }
+    }
+
+    /** Inline selector change: keep the row in place and reset the alert baseline silently. */
+    private fun applyFcRuleControls(holder: FcModeRowHolder, kind: FcAlertKind, timing: FcAlertTiming) {
+        val old = holder.rule
+        val updated = old.copy(alertKind = kind, alertTiming = timing, enabled = true)
+        if (updated == old) return
+        holder.rule = updated
+        fcRules = fcRules.map { rule -> if (sameFcRule(rule, old)) updated else rule }
+        fcPrefs.saveRules(fcRules)
+        applyFcRulesToEngine()
+        applyFcModeRowState(holder, currentChannelsForBaseline(), force = true)
+    }
+
+    /**
+     * Orange range bar was dragged: update the local rule immediately, refresh Min/Max
+     * and state highlights, and persist/rebaseline once the gesture ends.
+     */
+    private fun applyFcRuleRange(holder: FcModeRowHolder, startUs: Int, endUs: Int, finished: Boolean) {
+        val old = holder.rule
+        val updated = old.copy(
+            startStep = FcModeRange.toStep(startUs),
+            endStep = FcModeRange.toStep(endUs)
+        )
+        if (updated != old) {
+            holder.rule = updated
+            fcRules = fcRules.map { rule -> if (sameFcRule(rule, old)) updated else rule }
+            setLimitText(holder.minView, "Min: ", updated.startUs)
+            setLimitText(holder.maxView, "Max: ", updated.endUs)
+            holder.rangeBar.contentDescription = "${updated.name} ${updated.rangeText}"
+            applyFcModeRowState(holder, currentChannelsForBaseline(), force = true)
+        }
+        if (finished) {
+            fcPrefs.saveRules(fcRules)
+            applyFcRulesToEngine()
+        }
+    }
+
+    private fun sameFcRule(a: FcModeRule, b: FcModeRule): Boolean =
+        a.index == b.index && a.permanentId == b.permanentId && a.name == b.name
+
+    private fun roundedBg(fill: Int, radius: Float, strokeColor: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(fill)
+            if (strokeColor != null) setStroke(dp(1), strokeColor)
+        }
+
+    private fun roundedTopBg(fill: Int, radius: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
+            setColor(fill)
+        }
+
+    private fun buildLimitText(prefix: String, value: Int): CharSequence =
+        SpannableStringBuilder().apply {
+            append(prefix)
+            val start = length
+            append(value.toString())
+            setSpan(ForegroundColorSpan(getColor(R.color.text_primary)), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(StyleSpan(Typeface.BOLD), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+
+    private fun setLimitText(view: TextView, prefix: String, value: Int) {
+        view.text = buildLimitText(prefix, value)
+    }
+
+    private fun limitText(prefix: String, value: Int): TextView = TextView(this).apply {
+        text = buildLimitText(prefix, value)
+        textSize = 11f
+        setTextColor(getColor(R.color.text_secondary))
+        includeFontPadding = false
+    }
+
+    private fun updateFcModeLiveIndicators(t: Telemetry) {
+        if (fcModeRows.isEmpty()) return
+        val ready = t.channelsValid && !t.isConfigMode && t.elrsValid && t.elrsConnected
+        applyFcModeLiveChannels(if (ready) t.channels else null)
+    }
+
+    private fun applyFcModeLiveChannels(channels: List<Int>?) {
+        if (fcModeRows.isEmpty()) return
+        for (holder in fcModeRows) applyFcModeRowState(holder, channels)
+    }
+
+    private fun applyFcModeRowState(holder: FcModeRowHolder, channels: List<Int>?, force: Boolean = false) {
+        val active: Boolean? = channels?.let { holder.rule.isActive(it) }
+        val live = channels != null
+        val enabled = holder.rule.enabled
+        val channelUs = channels?.let { holder.rule.channelUs(it) }
+        if (!force && holder.lastLive == live && holder.lastActive == active && holder.lastEnabled == enabled) {
+            holder.rangeBar.setChannelUs(channelUs)
+            return
+        }
+        holder.lastLive = live
+        holder.lastActive = active
+        holder.lastEnabled = enabled
+        holder.rangeBar.setChannelUs(channelUs)
+
+        val infoBg: Int
+        val nameColor: Int
+        val stateColor: Int
+        val stateText: String
+        when {
+            !enabled -> {
+                infoBg = Color.parseColor("#FF3A1E23")
+                nameColor = getColor(R.color.text_primary)
+                stateColor = Color.parseColor("#FFFF9EA2")
+                stateText = when (active) {
+                    true -> "ON · 播报关闭"
+                    false -> "OFF · 播报关闭"
+                    null -> "播报关闭"
+                }
+            }
+            active == true -> {
+                infoBg = getColor(R.color.accent)
+                nameColor = getColor(R.color.on_accent)
+                stateColor = Color.parseColor("#FF2B1200")
+                stateText = "ON"
+            }
+            else -> {
+                infoBg = Color.parseColor("#FF1B2A3B")
+                nameColor = getColor(R.color.text_primary)
+                stateColor = getColor(R.color.text_secondary)
+                stateText = if (active == false) "OFF" else "—"
+            }
+        }
+        holder.info.background = roundedTopBg(infoBg, dp(10).toFloat())
+        holder.name.setTextColor(nameColor)
+        holder.state.text = stateText
+        holder.state.setTextColor(stateColor)
+    }
+
+    /** Quick audio preset: rewrites every rule's on/off clip IDs only; editing stays unlocked. */
+    private fun applyFcModePreset(preset: FcModeAudioPreset) {
+        if (fcRules.isEmpty()) {
+            toast("请先读取 FC 功能")
+            return
+        }
+        fcRules = FcModeRule.applyAudioPreset(fcRules, preset)
+        fcPrefs.saveRules(fcRules)
+        applyFcRulesToEngine()
+        renderFcModeRows()
+        updateFcUi()
+        val label = when (preset) {
+            FcModeAudioPreset.MODE_ONLY -> "仅模式"
+            FcModeAudioPreset.ON_OFF -> "模式开/关"
+        }
+        toast("已批量设置为“$label”，仍可逐个编辑")
+    }
+
+    // =============================================================================================
     // Voice alerts
     // =============================================================================================
 
@@ -2195,8 +2984,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         tvCapabilities.text = if (p == null) {
             "—"
         } else {
-            "遥测${mark(p.supportsTelemetry)} · 读参${mark(p.supportsParamRead)} · 写参${mark(p.supportsParamWrite)} · 配置${mark(p.supportsConfigMode)} · 重载${mark(p.supportsReloadParams)}"
+            "遥测${mark(p.supportsTelemetry)} · 读参${mark(p.supportsParamRead)} · 写参${mark(p.supportsParamWrite)} · 配置${mark(p.supportsConfigMode)} · 重载${mark(p.supportsReloadParams)} · FC${mark(p.supportsFcModes)}"
         }
+        updateFcUi()
     }
 
     private fun mark(supported: Boolean): String = if (supported) "✓" else "✗"

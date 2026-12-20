@@ -4,6 +4,7 @@ idf_component_register(SRCS
                             "crsf_driver.c"
                             "crsf_params.c"
                             "ble_protocol.c"
+                            "fc_msp.c"
                             "ble_app.c"
                             "halfduplex_uart.c"
                             "ota_wifi.c"

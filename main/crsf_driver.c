@@ -12,6 +12,7 @@
 #include "halfduplex_uart.h"
 #include "user_config.h"
 #include "crsf_params.h"
+#include "fc_msp.h"
 
 static const char *TAG = "crsf_tx";
 
@@ -20,6 +21,7 @@ static const char *TAG = "crsf_tx";
 #define CRSF_SETTINGS_PERIOD_MS 2
 
 #define CRSF_ADDRESS_SOURCE_RADIO 0xEA
+#define CRSF_ADDRESS_FC           0xC8
 #define CRSF_ADDRESS_DEST_MODULE  0xEE
 #define CRSF_ADDRESS_BROADCAST    0x00
 #define CRSF_UART_SYNC            0xC8
@@ -143,6 +145,11 @@ static void crsf_push_event(crsf_event_type_t type, uint8_t data_u8)
 static void crsf_runtime_refresh_model_id_frame(void)
 {
 	g_runtime.model_id_len = crsf_build_model_id_frame(g_runtime.model_id, g_runtime.model_id_frame);
+}
+
+static uint32_t crsf_now_ms(void)
+{
+	return (uint32_t)((uint64_t)xTaskGetTickCount() * (uint64_t)portTICK_PERIOD_MS);
 }
 
 static uint8_t crsf_crc8(const uint8_t *data, uint32_t len)
@@ -426,7 +433,17 @@ static void crsf_parse_elrs_status(const uint8_t *frame, size_t frame_len)
 
 static void crsf_parse_msp_resp(const uint8_t *frame, size_t frame_len)
 {
+	// FC replies to the helper's MSP-over-CRSF tunnel: dest 0xEA, origin
+	// 0xC8 (flight controller). The fc_msp state machine reassembles chunks.
+	if (frame_len >= 7 && frame[3] == CRSF_ADDRESS_SOURCE_RADIO &&
+	    frame[4] == CRSF_ADDRESS_FC) {
+		portENTER_CRITICAL(&g_status_lock);
+		fc_msp_handle_response_frame(frame, frame_len, crsf_now_ms());
+		portEXIT_CRITICAL(&g_status_lock);
+		return;
+	}
 	// [0xC8][len][0x7B][origin][dest][0x30][size][0x2D][subcmd][data...][crc]
+	// ELRS 4.1+ receiver RXTX endpoint reply (module origin 0xEE).
 	if (frame_len < 16 || frame[5] != 0x30 || frame[7] != CRSF_MSP_ELRS_RXTX ||
 	    frame[8] != CRSF_MSP_SUBCMD_UID) {
 		return;
@@ -908,6 +925,7 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 		if (g_runtime.module_alive) {
 			g_runtime.module_alive = false;
 			portENTER_CRITICAL(&g_status_lock);
+			fc_msp_cancel(FC_MSP_ERR_LINK_LOST);
 			g_status.connected = false;
 			g_status.query_completed = false;
 			g_status.device_info_ready = false;
@@ -1515,6 +1533,11 @@ bool crsf_driver_bridge_send_elrs_status_request(void)
 
 void crsf_driver_set_bridge_settings_mode(bool enable)
 {
+	if (enable) {
+		portENTER_CRITICAL(&g_status_lock);
+		fc_msp_cancel(FC_MSP_ERR_CANCELLED);
+		portEXIT_CRITICAL(&g_status_lock);
+	}
 	portENTER_CRITICAL(&g_runtime_lock);
 	g_runtime.settings_mode = enable;
 	g_runtime.model_id_pending = false;
@@ -1533,4 +1556,93 @@ void crsf_driver_set_bridge_settings_mode(bool enable)
 		g_runtime.initial_query_initialized = false;
 		portEXIT_CRITICAL(&g_runtime_lock);
 	}
+}
+
+
+// ---- FC mode fetch over CRSF MSP (bridge forwarding mode) ----
+
+bool crsf_driver_fc_msp_start(void)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	if (g_runtime.settings_mode) {
+		portEXIT_CRITICAL(&g_status_lock);
+		return false;
+	}
+	const bool ok = fc_msp_begin(crsf_now_ms());
+	portEXIT_CRITICAL(&g_status_lock);
+	return ok;
+}
+
+void crsf_driver_fc_msp_cancel(uint8_t error)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	fc_msp_cancel(error);
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+bool crsf_driver_fc_msp_active(void)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	fc_msp_status_t st;
+	fc_msp_get_status(&st);
+	portEXIT_CRITICAL(&g_status_lock);
+	return st.state == FC_MSP_STATE_RUNNING;
+}
+
+void crsf_driver_bridge_fc_msp_tick(void)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	fc_msp_tick(crsf_now_ms());
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+bool crsf_driver_bridge_fc_msp_wants_request(void)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	const bool wants = !g_runtime.settings_mode && fc_msp_wants_request();
+	portEXIT_CRITICAL(&g_status_lock);
+	return wants;
+}
+
+bool crsf_driver_bridge_fc_msp_send_request(void)
+{
+	uint8_t frame[FC_MSP_REQUEST_MAX];
+	size_t len = 0;
+
+	portENTER_CRITICAL(&g_status_lock);
+	const bool ready = !g_runtime.settings_mode && fc_msp_wants_request() &&
+	                   fc_msp_build_request(frame, sizeof(frame), &len);
+	portEXIT_CRITICAL(&g_status_lock);
+	if (!ready) {
+		return false;
+	}
+
+	const int written = halfduplex_uart_send_blocking(frame, len);
+	portENTER_CRITICAL(&g_status_lock);
+	/* Even a short/failed write enters the in-flight state so the normal
+	 * timeout/retry path drives the next attempt instead of hammering UART. */
+	fc_msp_mark_request_sent(crsf_now_ms());
+	portEXIT_CRITICAL(&g_status_lock);
+	return written == (int)len;
+}
+
+void crsf_driver_get_fc_msp_status_snapshot(fc_msp_status_t *out)
+{
+	if (!out) {
+		return;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	fc_msp_get_status(out);
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+bool crsf_driver_get_fc_msp_mode_snapshot(uint8_t index, fc_msp_mode_t *out)
+{
+	if (!out) {
+		return false;
+	}
+	portENTER_CRITICAL(&g_status_lock);
+	const bool ok = fc_msp_get_mode(index, out);
+	portEXIT_CRITICAL(&g_status_lock);
+	return ok;
 }
