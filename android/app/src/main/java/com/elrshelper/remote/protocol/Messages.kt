@@ -17,6 +17,8 @@ data class Pong(
     val supportsConfigMode: Boolean get() = (capabilities and Capabilities.CONFIG_MODE) != 0
     val supportsReloadParams: Boolean get() = (capabilities and Capabilities.RELOAD_PARAMS) != 0
     val supportsFcModes: Boolean get() = (capabilities and Capabilities.FC_MODES) != 0
+    val supportsLargeChunks: Boolean get() = (capabilities and Capabilities.LARGE_CHUNKS) != 0
+    val supportsModelIdWrite: Boolean get() = (capabilities and Capabilities.MODEL_ID_WRITE) != 0
 }
 
 object PongCodec {
@@ -169,6 +171,27 @@ object BindingCodec {
         val hex = (2..7).joinToString("") { String.format("%02X", Le.u8(payload, it)) }
         return status to BindingUidInfo(Le.u8(payload, 1) != 0, hex)
     }
+}
+
+/** Model ID select response (0xA5); ELRS Model Match uses IDs 0..63. */
+enum class ModelIdStatus(val code: Int) {
+    OK(0), AUTH_REQUIRED(1), NOT_CONFIG(2), BAD_ARGS(3), FAILED(4);
+
+    companion object {
+        fun fromCode(code: Int): ModelIdStatus? = entries.firstOrNull { it.code == code }
+    }
+}
+
+object ModelIdCodec {
+    const val MAX_MODEL_ID = 63
+
+    fun encodeModelId(value: Int): ByteArray {
+        require(value in 0..MAX_MODEL_ID) { "Model ID 必须在 0–$MAX_MODEL_ID 之间" }
+        return byteArrayOf(value.toByte())
+    }
+
+    fun parseSetStatus(payload: ByteArray): ModelIdStatus? =
+        StatusByteCodec.firstByte(payload)?.let { ModelIdStatus.fromCode(it) }
 }
 
 /** Single-status-byte response decoders shared by AUTH/CONFIG/WRITE/RELOAD responses. */

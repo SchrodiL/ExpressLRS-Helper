@@ -83,12 +83,14 @@ class AlertEngineTest {
         val d = AlertThresholds()
         assertEquals(70, d.lowLq)
         assertEquals(90, d.lowRssi)
-        assertEquals(25, d.lowBatteryPct)
-        assertEquals(10, d.criticalBatteryPct)
         assertEquals(3500, d.lowBatteryCellMv)
         assertEquals(3300, d.criticalBatteryCellMv)
+        assertEquals(AlertRepeatMode.CONTINUOUS, d.alertRepeatMode)
         assertEquals(10_000L, d.cooldownMs)
+        assertEquals(1, d.alertRepeatCount)
+        assertEquals(AlertRepeatMode.CONTINUOUS, d.criticalRepeatMode)
         assertEquals(15_000L, d.criticalCooldownMs)
+        assertEquals(1, d.criticalRepeatCount)
         assertEquals(2_000L, d.telemetryLostMs)
         assertEquals(3_000L, d.telemetryStartupGraceMs)
         assertEquals(2_000L, d.gpsLostMs)
@@ -118,10 +120,58 @@ class AlertEngineTest {
         engine.setBleConnected(0, true)
         engine.setBleConnected(4_000, false)
         assertTrue(engine.tick(10_000).isEmpty())
-        assertTrue(engine.feed(10_001, telemetry(remainingPct = 1)).isEmpty())
+        assertTrue(engine.feed(10_001, telemetry(voltageDv = 130, cellCount = 4)).isEmpty())
         assertTrue(engine.feedStatus(10_002, false).isEmpty())
         assertTrue(engine.tick(20_000).isEmpty())
         assertTrue(engine.activeAlertIds().isEmpty())
+    }
+
+    // --- config mode ---
+
+    @Test
+    fun configModePausesTelemetryAlertsAndResumesOnExit() {
+        val engine = connectedEngine()
+        assertTrue(engine.feed(100, telemetry()).isEmpty())
+
+        engine.setConfigMode(500, true)
+        // Firmware suppresses telemetry notifications while BLE owns config mode.
+        assertTrue(engine.tick(5_000).isEmpty())
+        assertTrue(engine.activeAlertIds().isEmpty())
+        assertFalse(engine.isTelemetryLost(5_000))
+        assertFalse(engine.isConditionActive("telemetry_lost"))
+        // Even telemetry-derived conditions stay quiet while paused.
+        assertTrue(engine.feed(5_100, telemetry(lq = 0, elrsConnected = false, voltageDv = 130, cellCount = 4)).isEmpty())
+        assertTrue(engine.activeAlertIds().isEmpty())
+
+        // Leaving config re-baselines the timeout; the deliberate quiet window is not telemetry_lost.
+        engine.setConfigMode(6_000, false)
+        assertTrue(engine.tick(8_000).isEmpty())
+        assertEquals(listOf("telemetry_lost"), engine.tick(8_001))
+
+        // Fresh telemetry after exiting restores normal evaluation.
+        assertTrue(engine.feed(8_100, telemetry()).isEmpty())
+        assertTrue(engine.activeAlertIds().isEmpty())
+    }
+
+    @Test
+    fun configModeStillReportsModuleLostFromStatus() {
+        val engine = connectedEngine()
+        assertTrue(engine.feed(100, telemetry(moduleConnected = true)).isEmpty())
+        engine.setConfigMode(200, true)
+        assertEquals(listOf("module_lost"), engine.feedStatus(300, false))
+        assertEquals(listOf("module_lost"), engine.activeAlertIds())
+        assertTrue(engine.feedStatus(400, true).isEmpty())
+        assertTrue(engine.activeAlertIds().isEmpty())
+    }
+
+    @Test
+    fun reconnectClearsConfigModePause() {
+        val engine = connectedEngine()
+        engine.setConfigMode(200, true)
+        engine.setBleConnected(300, false)
+        engine.setBleConnected(400, true)
+        assertTrue(engine.feed(500, telemetry()).isEmpty())
+        assertEquals(listOf("critical_battery"), engine.feed(600, telemetry(voltageDv = 130, cellCount = 4)))
     }
 
     // --- telemetry_lost ---
@@ -318,14 +368,14 @@ class AlertEngineTest {
     // --- battery ---
 
     @Test
-    fun lowBatteryByRemainingPercentBoundary() {
+    fun batteryPercentAloneDoesNotTriggerAlerts() {
+        // Thresholds now use per-cell voltage only; remaining percentage is ignored.
         val a = connectedEngine()
-        assertEquals(listOf("low_battery"), a.feed(100, telemetry(remainingPct = 25, voltageDv = 168, cellCount = 4)))
-        assertTrue(a.feed(200, telemetry(remainingPct = 26, voltageDv = 168, cellCount = 4)).isEmpty())
+        assertTrue(a.feed(100, telemetry(remainingPct = 1, voltageDv = 168, cellCount = 4)).isEmpty())
         assertTrue(a.activeAlertIds().isEmpty())
-
         val b = connectedEngine()
-        assertTrue(b.feed(100, telemetry(remainingPct = 26, voltageDv = 168, cellCount = 4)).isEmpty())
+        assertTrue(b.feed(100, telemetry(remainingPct = 5, voltageDv = 168, cellCount = 0)).isEmpty())
+        assertTrue(b.activeAlertIds().isEmpty())
     }
 
     @Test
@@ -349,68 +399,107 @@ class AlertEngineTest {
 
         // batteryValid flag clear: never fires
         val d = connectedEngine()
-        assertTrue(d.feed(100, telemetry(batteryValid = false, remainingPct = 5, voltageDv = 99, cellCount = 3)).isEmpty())
+        assertTrue(d.feed(100, telemetry(batteryValid = false, voltageDv = 99, cellCount = 3)).isEmpty())
         assertTrue(d.activeAlertIds().isEmpty())
     }
 
     @Test
     fun criticalBatteryTriggersAndSuppressesLowBattery() {
-        // remaining <= 10%
+        // 4 cells at 3.30 V/cell (13.2 V) -> critical
         val a = connectedEngine()
-        assertEquals(listOf("critical_battery"), a.feed(100, telemetry(remainingPct = 10, voltageDv = 168, cellCount = 4)))
+        assertEquals(listOf("critical_battery"), a.feed(100, telemetry(voltageDv = 132, cellCount = 4)))
         assertEquals(listOf("critical_battery"), a.activeAlertIds())
         assertFalse(a.isConditionActive("low_battery"))
 
         val b = connectedEngine()
-        assertEquals(listOf("critical_battery"), b.feed(100, telemetry(remainingPct = 9, voltageDv = 168, cellCount = 4)))
+        assertEquals(listOf("critical_battery"), b.feed(100, telemetry(voltageDv = 131, cellCount = 4)))
 
         // per-cell 3.3 V/cell with 3 cells -> 9.9 V -> critical
         val c = connectedEngine()
-        assertEquals(listOf("critical_battery"), c.feed(100, telemetry(remainingPct = 80, voltageDv = 99, cellCount = 3)))
+        assertEquals(listOf("critical_battery"), c.feed(100, telemetry(voltageDv = 99, cellCount = 3)))
         assertFalse(c.isConditionActive("low_battery"))
 
         // 10.0 V / 3 cells = 3.333 V/cell -> low but not critical
         val d = connectedEngine()
-        assertEquals(listOf("low_battery"), d.feed(100, telemetry(remainingPct = 80, voltageDv = 100, cellCount = 3)))
+        assertEquals(listOf("low_battery"), d.feed(100, telemetry(voltageDv = 100, cellCount = 3)))
         assertEquals(listOf("low_battery"), d.activeAlertIds())
 
-        // boundary: remaining 11% with healthy voltage -> low_battery (below 25%) but not critical
+        // boundary: 3.50 V/cell -> low_battery but not critical
         val e = connectedEngine()
-        assertEquals(listOf("low_battery"), e.feed(100, telemetry(remainingPct = 11, voltageDv = 168, cellCount = 4)))
+        assertEquals(listOf("low_battery"), e.feed(100, telemetry(voltageDv = 140, cellCount = 4)))
         assertFalse(e.isConditionActive("critical_battery"))
 
-        // healthy: remaining 30%, 4.2 V/cell -> nothing
+        // healthy: 4.2 V/cell -> nothing, even with a low remaining percentage
         val e2 = connectedEngine()
-        assertTrue(e2.feed(100, telemetry(remainingPct = 30, voltageDv = 168, cellCount = 4)).isEmpty())
+        assertTrue(e2.feed(100, telemetry(remainingPct = 1, voltageDv = 168, cellCount = 4)).isEmpty())
 
         // critical not triggered with batteryValid false
         val f = connectedEngine()
-        assertTrue(f.feed(100, telemetry(batteryValid = false, remainingPct = 1, voltageDv = 90, cellCount = 3)).isEmpty())
+        assertTrue(f.feed(100, telemetry(batteryValid = false, voltageDv = 90, cellCount = 3)).isEmpty())
     }
 
     @Test
     fun criticalBatteryUsesFifteenSecondCooldownLowBatteryTenSeconds() {
-        // critical: 15 s cooldown
+        // critical: 15 s cooldown (4 cells at 13.2 V)
         val critical = connectedEngine()
-        assertEquals(listOf("critical_battery"), critical.feed(100, telemetry(remainingPct = 10)))
+        assertEquals(listOf("critical_battery"), critical.feed(100, telemetry(voltageDv = 132, cellCount = 4)))
         var t = 1_600L
         while (t < 15_100L) {
-            assertTrue("unexpected alert at $t", critical.feed(t, telemetry(remainingPct = 10)).isEmpty())
+            assertTrue("unexpected alert at $t", critical.feed(t, telemetry(voltageDv = 132, cellCount = 4)).isEmpty())
             t += 1_500L
         }
         // t is now 15_100 -> 15.0 s after the first alert
-        assertEquals(listOf("critical_battery"), critical.feed(15_100, telemetry(remainingPct = 10)))
+        assertEquals(listOf("critical_battery"), critical.feed(15_100, telemetry(voltageDv = 132, cellCount = 4)))
 
-        // low_battery: 10 s cooldown (critical stays inactive)
+        // low_battery: 10 s cooldown (4 cells at 14.0 V; critical stays inactive)
         val low = connectedEngine()
-        assertEquals(listOf("low_battery"), low.feed(100, telemetry(remainingPct = 20)))
+        assertEquals(listOf("low_battery"), low.feed(100, telemetry(voltageDv = 140, cellCount = 4)))
         t = 1_600L
         while (t < 10_600L) {
-            assertTrue("unexpected alert at $t", low.feed(t, telemetry(remainingPct = 20)).isEmpty())
+            assertTrue("unexpected alert at $t", low.feed(t, telemetry(voltageDv = 140, cellCount = 4)).isEmpty())
             t += 1_500L
         }
         // t values: 1600, 3100, ..., 9100 -> next is 10600 -> 10.5 s after first alert
-        assertEquals(listOf("low_battery"), low.feed(10_600, telemetry(remainingPct = 20)))
+        assertEquals(listOf("low_battery"), low.feed(10_600, telemetry(voltageDv = 140, cellCount = 4)))
+    }
+
+    @Test
+    fun singleModeFiresConfiguredCountOncePerEpisode() {
+        val engine = connectedEngine(
+            AlertThresholds(alertRepeatMode = AlertRepeatMode.SINGLE, alertRepeatCount = 3)
+        )
+        assertEquals(listOf("low_lq"), engine.feed(100, telemetry(lq = 50)))
+        assertEquals(3, engine.repeatCountFor("low_lq"))
+        assertEquals(1, engine.repeatCountFor("critical_battery"))
+        // Still active: SINGLE mode must not re-fire even long after the interval.
+        assertTrue(engine.feed(20_000, telemetry(lq = 50)).isEmpty())
+        assertTrue(engine.feed(120_000, telemetry(lq = 50)).isEmpty())
+        // Recovery re-arms the next trigger.
+        assertTrue(engine.feed(121_000, telemetry(lq = 95)).isEmpty())
+        assertEquals(listOf("low_lq"), engine.feed(122_000, telemetry(lq = 50)))
+    }
+
+    @Test
+    fun criticalModeIsIndependentFromGeneralAlerts() {
+        val engine = connectedEngine(
+            AlertThresholds(
+                alertRepeatMode = AlertRepeatMode.CONTINUOUS,
+                alertRepeatCount = 1,
+                criticalRepeatMode = AlertRepeatMode.SINGLE,
+                criticalRepeatCount = 2
+            )
+        )
+        assertEquals(1, engine.repeatCountFor("low_lq"))
+        assertEquals(2, engine.repeatCountFor("critical_battery"))
+        val criticalT = telemetry(voltageDv = 132, cellCount = 4)
+        assertEquals(listOf("critical_battery"), engine.feed(100, criticalT))
+        assertTrue(engine.feed(20_000, criticalT).isEmpty())
+        assertTrue(engine.feed(200_000, criticalT).isEmpty())
+        // A non-critical alert still follows its continuous interval.
+        val lowLq = telemetry(lq = 50, voltageDv = 168, cellCount = 4)
+        assertEquals(listOf("low_lq"), engine.feed(200_100, lowLq))
+        assertTrue(engine.feed(209_000, lowLq).isEmpty())
+        assertEquals(listOf("low_lq"), engine.feed(210_100, lowLq))
     }
 
     // --- gps_lost ---
@@ -476,7 +565,7 @@ class AlertEngineTest {
     @Test
     fun staleTelemetryClearsDerivedAlertsAndOnlyTelemetryLostFires() {
         val engine = connectedEngine()
-        val bad = telemetry(lq = 50, rssi1 = 95, remainingPct = 20)
+        val bad = telemetry(lq = 50, rssi1 = 95, voltageDv = 140, cellCount = 4)
         assertEquals(listOf("low_battery", "low_rssi", "low_lq"), engine.feed(100, bad))
         assertEquals(listOf("low_battery", "low_rssi", "low_lq"), engine.activeAlertIds())
 
@@ -501,7 +590,8 @@ class AlertEngineTest {
             elrsConnected = false,
             lq = 0,
             rssi1 = 5,
-            remainingPct = 8
+            voltageDv = 130,
+            cellCount = 4
         )
         val fired = engine.feed(100, bad)
         assertEquals(listOf("module_lost", "critical_battery", "link_lost"), fired)
@@ -514,7 +604,7 @@ class AlertEngineTest {
     @Test
     fun priorityOrderingCriticalThenLowRssiThenLowLq() {
         val engine = connectedEngine()
-        val fired = engine.feed(100, telemetry(lq = 50, rssi1 = 95, remainingPct = 10))
+        val fired = engine.feed(100, telemetry(lq = 50, rssi1 = 95, voltageDv = 130, cellCount = 4))
         assertEquals(listOf("critical_battery", "low_rssi", "low_lq"), fired)
         assertFalse(engine.isConditionActive("low_battery"))
     }
@@ -528,24 +618,22 @@ class AlertEngineTest {
             AlertThresholds(
                 lowLq = 90,
                 lowRssi = 40,
-                lowBatteryPct = 30,
-                criticalBatteryPct = 15,
                 lowBatteryCellMv = 3600,
                 criticalBatteryCellMv = 3400,
                 cooldownMs = 1_000L,
                 criticalCooldownMs = 1_500L
             )
         )
-        val t = telemetry(lq = 85, rssi1 = 45, remainingPct = 28, voltageDv = 168, cellCount = 4)
+        val t = telemetry(lq = 85, rssi1 = 45, voltageDv = 144, cellCount = 4)
         assertEquals(listOf("low_battery", "low_rssi", "low_lq"), engine.feed(100, t))
         // custom cooldown 1_000 ms
         assertTrue(engine.feed(600, t).isEmpty())
         assertEquals(listOf("low_battery", "low_rssi", "low_lq"), engine.feed(1_100, t))
 
-        // Raising the critical cell threshold makes 4.2 V/cell critical and suppresses low_battery.
+        // Raising the critical cell threshold makes 3.6 V/cell critical and suppresses low_battery.
         engine.updateThresholds(
             AlertThresholds(
-                lowLq = 90, lowRssi = 40, lowBatteryPct = 30, criticalBatteryPct = 15,
+                lowLq = 90, lowRssi = 40,
                 lowBatteryCellMv = 3600, criticalBatteryCellMv = 4300,
                 cooldownMs = 1_000L, criticalCooldownMs = 1_500L
             )
@@ -560,15 +648,15 @@ class AlertEngineTest {
     @Test
     fun reconnectResetsStateAndCooldownMemory() {
         val engine = connectedEngine()
-        assertEquals(listOf("low_battery"), engine.feed(100, telemetry(remainingPct = 20)))
+        assertEquals(listOf("low_battery"), engine.feed(100, telemetry(voltageDv = 140, cellCount = 4)))
         engine.setBleConnected(200, false)
         assertTrue(engine.activeAlertIds().isEmpty())
         assertTrue(engine.tick(300).isEmpty())
 
         engine.setBleConnected(400, true)
-        assertEquals(listOf("low_battery"), engine.feed(500, telemetry(remainingPct = 20)))
+        assertEquals(listOf("low_battery"), engine.feed(500, telemetry(voltageDv = 140, cellCount = 4)))
         // Calling setBleConnected(true) again while connected must not reset cooldown state.
         engine.setBleConnected(600, true)
-        assertTrue(engine.feed(700, telemetry(remainingPct = 20)).isEmpty())
+        assertTrue(engine.feed(700, telemetry(voltageDv = 140, cellCount = 4)).isEmpty())
     }
 }

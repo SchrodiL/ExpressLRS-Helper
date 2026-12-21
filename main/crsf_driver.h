@@ -241,39 +241,50 @@ size_t crsf_build_model_id_frame(uint8_t model_id, uint8_t out[10]);
 size_t crsf_build_ping_frame(uint8_t out[6]);
 
 uint8_t crsf_driver_get_model_id(void);
-// Update the model ID and send the 0x32 model frame on the next TX slot.
-void crsf_driver_send_model_id(uint8_t model_id);
+// Validate (0..63), persist to NVS and queue the CRSF model-select command
+// (0x32/0x10/0x05, EdgeTX createCrossfireModelIDFrame framing). The bridge
+// gap scheduler sends it in either monitor or CONFIG mode.
+bool crsf_driver_send_model_id(uint8_t model_id);
 
 int crsf_driver_send_frame_blocking(const uint8_t *buf, size_t len);
 
-void crsf_driver_run_tx_step(TickType_t now);
-const crsf_status_t *crsf_driver_poll_and_process_replies(TickType_t now_after_tx);
-
-// True while a parameter-tree load is already running (settings mode only).
+// True while a parameter-tree load is already running (CONFIG session).
 // BLE reload handling uses this to coalesce duplicate requests instead of
 // reporting FAILED while the in-flight load still refreshes the tree.
 bool crsf_driver_param_load_active(void);
 bool crsf_driver_trigger_param_load(void);
 
-// Bridge mode: the helper never originates CRSF frames on the module UART
-// while forwarding; the bridge task forwards radio <-> module and feeds
-// complete frames here for the passive monitor/telemetry snapshots.
+// Bridge mode: the bridge task forwards radio <-> module frames and feeds
+// complete frames here for the passive monitor/telemetry snapshots. Helper
+// frames are scheduled by the bridge in free gaps of the module UART; the
+// traffic can include device ping/model ID, ELRS status query, FC MSP tunnel
+// and, during CONFIG, parameter reads/writes, UID/bind phrase MSP and RX
+// Model ID lookup. RC forwarding is never paused for any of them.
 // from_radio=true: frame captured from the radio side (0xEE ... unchanged).
 // from_radio=false: frame captured from the module side (0xC8 ...).
 void crsf_driver_bridge_feed_frame(const uint8_t *frame, size_t len, bool from_radio);
-// Call periodically from the bridge task to run the module alive timeout.
+// Call periodically from the bridge task: runs the module alive timeout and,
+// during CONFIG, consumes parameter-load requests/auto-retries/timeouts.
 void crsf_driver_bridge_poll(void);
-// Bridge forwarding mode only: send the device-ping frame (0x28) on the
-// module UART. The bridge task calls this from an idle gap on the bus.
+// During a CONFIG session: send the next queued helper frame (UID/bind MSP,
+// parameter write, parameter read request or RX Model ID lookup) on the
+// module UART. The bridge calls this only when the line has a free gap.
+bool crsf_driver_bridge_send_pending(TickType_t now);
+// Send the device-ping frame (0x28) on the module UART from an idle gap.
 bool crsf_driver_bridge_send_ping(void);
-// Bridge forwarding mode only: send the ELRS status request (param 0 = 0)
-// on the module UART; the module answers with a 0x2E status frame.
+// Send the ELRS status request (param 0 = 0) on the module UART; the module
+// answers with a 0x2E status frame.
 bool crsf_driver_bridge_send_elrs_status_request(void);
+// Tell the module the helper's persisted model ID (CRSF command
+// 0x32/0x10/0x05, no reply). Pending is armed at boot, when the module comes
+// alive and when the ID changes; the bridge sends it in a line gap.
+bool crsf_driver_bridge_model_id_pending(void);
+bool crsf_driver_bridge_send_model_id(void);
 
-// Bridge settings mode: the bridge has closed RC forwarding and lets the
-// helper act as the CRSF master on the module UART (device ping, parameter
-// read/write). The bridge task still drains the UART and feeds complete
-// module frames through crsf_driver_bridge_feed_frame().
+// CONFIG session ownership (local UI or BLE). Entering/leaving only cancels
+// or prepares helper configuration traffic (parameter loader, write/MSP
+// queues, parameter cache); RC forwarding, module liveness and telemetry
+// state are kept running by the bridge scheduler.
 void crsf_driver_set_bridge_settings_mode(bool enable);
 
 // Flight-controller mode fetch over CRSF MSP (forwarding mode only).

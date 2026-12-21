@@ -2,6 +2,7 @@ package com.elrshelper.remote.protocol
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -190,10 +191,37 @@ class ProtocolGoldenTest {
         assertThrows(IllegalArgumentException::class.java) { ChunkCodec.split(ByteArray(513), 1) }
         assertThrows(IllegalArgumentException::class.java) { ChunkCodec.split(ByteArray(8), 0) }
         assertThrows(IllegalArgumentException::class.java) { ChunkCodec.split(ByteArray(8), 256) }
+        assertThrows(IllegalArgumentException::class.java) { ChunkCodec.split(ByteArray(8), 1, 0) }
+        assertThrows(IllegalArgumentException::class.java) { ChunkCodec.split(ByteArray(8), 1, 129) }
         assertEquals(1, ChunkCodec.chunkCount(1))
         assertEquals(1, ChunkCodec.chunkCount(16))
         assertEquals(2, ChunkCodec.chunkCount(17))
         assertEquals(32, ChunkCodec.chunkCount(502))
+        assertEquals(1, ChunkCodec.chunkCount(128, 128))
+        assertEquals(2, ChunkCodec.chunkCount(129, 128))
+        assertEquals(4, ChunkCodec.chunkCount(509, 128))
+        assertThrows(IllegalArgumentException::class.java) { ChunkCodec.chunkCount(100, 1) } // 100 > 32 chunks
+        assertThrows(IllegalArgumentException::class.java) { ChunkCodec.chunkCount(100, 0) }
+        assertThrows(IllegalArgumentException::class.java) { ChunkCodec.chunkCount(100, 129) }
+    }
+
+    @Test
+    fun splitWithLargeChunksProducesValidHeadersAndRoundTripsOutOfOrder() {
+        val frame = ByteArray(300) { i -> (i * 7 + 3).toByte() }
+        val chunks = ChunkCodec.split(frame, 0x2B, 128)
+        assertEquals(3, chunks.size)
+        assertEquals(listOf(132, 132, 48), chunks.map { it.size })
+        for ((i, c) in chunks.withIndex()) {
+            assertEquals(0xA5, c[0].toInt() and 0xFF)
+            assertEquals(0x2B, c[1].toInt() and 0xFF)
+            assertEquals(i, c[2].toInt() and 0xFF)
+            assertEquals(3, c[3].toInt() and 0xFF)
+        }
+        val r = ChunkReassembler()
+        assertNull(r.add(chunks[2]))
+        assertNull(r.add(chunks[0]))
+        assertArrayEquals(frame, r.add(chunks[1]))
+        assertFalse(r.inProgress)
     }
 
     // ---- Chunk reassembly rules ----
@@ -238,7 +266,7 @@ class ProtocolGoldenTest {
         val r = ChunkReassembler()
         assertNull(r.add(byteArrayOf(0x00, 1, 0, 1, 9))) // bad marker
         assertNull(r.add(byteArrayOf(0xA5.toByte(), 1, 0))) // too short
-        assertNull(r.add(ByteArray(21).also { it[0] = 0xA5.toByte(); it[1] = 1; it[2] = 0; it[3] = 1 })) // too long
+        assertNull(r.add(ByteArray(133).also { it[0] = 0xA5.toByte(); it[1] = 1; it[2] = 0; it[3] = 1 })) // > 132 total
         assertNull(r.add(chunk(0, 0, 1, 9))) // msg id 0 invalid
         assertNull(r.add(chunk(1, 0, 0, 9))) // count 0 invalid
         assertNull(r.add(chunk(1, 2, 2, 9))) // index >= count
@@ -251,10 +279,31 @@ class ProtocolGoldenTest {
     @Test
     fun reassemblerAcceptsHeaderOnlyChunkAsEmptyFrame() {
         val r = ChunkReassembler()
-        // A 4-byte chunk (header only) is legal per the 4..20 length rule.
+        // A 4-byte chunk (header only) is legal per the 4..132 length rule.
         val frame = r.add(chunk(9, 0, 1))
         assertNotNull(frame)
         assertEquals(0, frame!!.size)
         assertTrue(!r.inProgress)
+    }
+
+    @Test
+    fun reassemblerAcceptsLargeChunksUpTo132AndRejectsOversizedFrames() {
+        val r = ChunkReassembler()
+        // 132-byte chunk = 4-byte header + 128 data bytes is valid; 133 bytes is not.
+        val data = ByteArray(128) { i -> (i + 1).toByte() }
+        val big = byteArrayOf(0xA5.toByte(), 12, 0, 1) + data
+        assertArrayEquals(data, r.add(big))
+        assertNull(r.add(big + byteArrayOf(0)))
+
+        // 5 chunks x 128 data bytes = 640 > 512: rejected and state reset.
+        val r2 = ChunkReassembler()
+        for (i in 0 until 4) {
+            assertNull(r2.add(byteArrayOf(0xA5.toByte(), 13, i.toByte(), 5) + ByteArray(128)))
+        }
+        assertNull(r2.add(byteArrayOf(0xA5.toByte(), 13, 4, 5) + ByteArray(128)))
+        assertTrue(!r2.inProgress)
+        // A 21-byte chunk (17 data bytes) is accepted after negotiation.
+        val legacyOversize = byteArrayOf(0xA5.toByte(), 14, 0, 1) + ByteArray(17) { 0x33 }
+        assertArrayEquals(ByteArray(17) { 0x33 }, r.add(legacyOversize))
     }
 }

@@ -1292,6 +1292,29 @@ static uint8_t scene_dim_placeholder(const scene_t scene)
 }
 
 /*
+ * Release the heap-backed background frame. The OTA hotspot runs while BLE is
+ * stopped and needs every free byte for WiFi, lwIP, HTTP and DNS; the OTA page
+ * itself is drawn edge to edge without a scene background. paint_background()
+ * allocates and decodes the frame again on demand once another scene needs it.
+ */
+static void release_background_buffer(void)
+{
+    if (s_bg_indices != NULL) {
+        heap_caps_free(s_bg_indices);
+        s_bg_indices = NULL;
+    }
+    s_bg_entry = -1;
+    s_bg_frame = -1;
+    s_bg_active = false;
+    s_bg_animating = false;
+}
+
+void v2_ui_release_background(void)
+{
+    release_background_buffer();
+}
+
+/*
  * Decode and paint the current frame of an animation entry into the shared
  * background buffer. The decode is skipped while the computed frame index is
  * still the one in the buffer, and a failed decode latches s_bg_bad so a
@@ -1372,6 +1395,13 @@ static void paint_background(void)
     if (s_bg_scene != (int16_t)s.scene) {
         s_bg_scene = (int16_t)s.scene;
         s_bg_t0 = now_ms();
+    }
+
+    // The OTA page never paints a scene background and must not re-allocate the
+    // 32.4 KB frame while the hotspot owns that heap.
+    if (s.scene == SC_OTA_WIFI) {
+        release_background_buffer();
+        return;
     }
 
     const uint8_t value = scene_bg_placeholder(s.scene);
@@ -9031,8 +9061,11 @@ static void ota_scene_enter_from_confirm(void)
 
 static void ota_scene_leave(void)
 {
-    ota_wifi_stop();
+    // Release the bridge claim before the hotspot shuts down: ota_wifi_stop()
+    // restarts BLE, and BLE config entry must be accepted as soon as it
+    // advertises again.
     v2_bridge_ota_exit();
+    ota_wifi_stop();
     s.ota_restart_ms = 0;
     particle_capture();
     scene_t back = s.ota_return_scene;
@@ -9073,13 +9106,8 @@ static bool enter_settings_mode(void)
     }
     s.model_edit = false;
     s.id_model_match = -1;
-    s.prev_connected = false;
-    s.status.connected = false;
-    s.status.query_completed = false;
-    s.status.device_info_ready = false;
-    s.status.device_name[0] = '\0';
-    s.elrs.valid = false;
-    s.rx_connected = false;
+    // The bridge keeps forwarding and the driver keeps its link/device-info
+    // state; request an immediate status refresh for the setup pages.
     s.next_rx_req_ms = 0;
     s.rf_refresh_ms = 0;
     s.scene = SC_DEVICE;
@@ -9087,7 +9115,7 @@ static bool enter_settings_mode(void)
     s.last_poll_ms = now_ms() - 100;
     s.last_input_ms = now_ms();
     s.toast[0] = '\0';
-    ESP_LOGI(TAG, "settings mode ON (RC forwarding closed)");
+    ESP_LOGI(TAG, "settings mode ON (RC forwarding continues)");
     return true;
 }
 
@@ -9105,7 +9133,7 @@ static void leave_settings_mode(void)
     s.scene_ms = now_ms();
     s.last_input_ms = now_ms();
     s.toast[0] = '\0';
-    ESP_LOGI(TAG, "settings mode OFF (RC forwarding resumed)");
+    ESP_LOGI(TAG, "settings mode OFF (RC forwarding continues)");
 }
 
 static void mode_confirm_open(mode_confirm_kind_t kind)
@@ -9882,9 +9910,12 @@ static void poll_crsf(uint32_t now)
 
     if (s.status.connected && s.status.device_info_ready && !s.load_requested &&
         !crsf_params_is_loaded(MODULE_ID)) {
-        crsf_driver_trigger_param_load();
-        s.load_requested = true;
-        toast("LOADING PARAMS");
+        if (crsf_driver_trigger_param_load()) {
+            s.load_requested = true;
+            toast("LOADING PARAMS");
+        } else if (crsf_driver_param_load_active()) {
+            s.load_requested = true;
+        }
     }
 }
 
@@ -9953,8 +9984,8 @@ void v2_ui_task(void *arg)
         // A module connection closes it, unless an upload is running; an
         // upload locks the page until it completes and the device reboots.
         if (s.scene != SC_OTA_WIFI && ota_wifi_running()) {
-            ota_wifi_stop();
             v2_bridge_ota_exit();
+            ota_wifi_stop();
         }
         if (s.scene == SC_OTA_WIFI) {
             if (ota_wifi_take_failed()) {

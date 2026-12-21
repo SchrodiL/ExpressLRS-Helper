@@ -25,9 +25,10 @@ object ProtocolConstants {
 
     const val CHUNK_MARKER = 0xA5
     const val CHUNK_HEADER_SIZE = 4
-    const val CHUNK_MAX_DATA = 16
+    const val CHUNK_MAX_DATA = 16 // default / legacy chunk payload
+    const val CHUNK_MAX_DATA_LARGE = 128 // negotiated large-chunk upper bound
     const val CHUNK_MIN_TOTAL = 4
-    const val CHUNK_MAX_TOTAL = 20
+    const val CHUNK_MAX_TOTAL = CHUNK_HEADER_SIZE + CHUNK_MAX_DATA_LARGE // 132
     const val MAX_CHUNKS = MAX_FRAME_SIZE / CHUNK_MAX_DATA // 32
     const val MAX_MSG_ID = 255
 
@@ -55,6 +56,7 @@ object Opcodes {
     const val RELOAD_PARAMS = 0x22
     const val GET_UID = 0x23
     const val SET_BIND_PHRASE = 0x24
+    const val SET_MODEL_ID = 0x25
 
     const val FC_FETCH_START = 0x30
     const val FC_FETCH_STATUS = 0x31
@@ -72,6 +74,7 @@ object Opcodes {
     const val RELOAD_RESP = RELOAD_PARAMS or 0x80
     const val GET_UID_RESP = GET_UID or 0x80
     const val SET_BIND_PHRASE_RESP = SET_BIND_PHRASE or 0x80
+    const val SET_MODEL_ID_RESP = SET_MODEL_ID or 0x80
     const val FC_FETCH_START_RESP = FC_FETCH_START or 0x80
     const val FC_FETCH_STATUS_RESP = FC_FETCH_STATUS or 0x80
     const val FC_GET_MODE_RESP = FC_GET_MODE or 0x80
@@ -88,4 +91,6 @@ object Capabilities {
     const val CONFIG_MODE = 0x08
     const val RELOAD_PARAMS = 0x10
     const val FC_MODES = 0x20
+    const val LARGE_CHUNKS = 0x40
+    const val MODEL_ID_WRITE = 0x80
 }

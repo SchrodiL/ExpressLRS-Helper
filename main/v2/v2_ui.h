@@ -37,6 +37,14 @@ uint8_t v2_ui_monitor_mode(void);
 uint8_t v2_ui_ota_active(void);
 
 /*
+ * Free the heap-backed scene background frame (240x135 palette indices,
+ * 32.4 KB) until a later paint needs it again. Called by the OTA Wi-Fi module
+ * before starting the hotspot, where that memory is needed for WiFi/HTTP.
+ * Must be called from the UI task (or while the UI task is blocked).
+ */
+void v2_ui_release_background(void);
+
+/*
  * Called from the BLE task when BLE enters/exits its own config mode. Safe to
  * call from another task: it only records a pending toast that the UI task
  * shows on its next loop ("BLE CONFIG ON" / "BLE CONFIG OFF").

@@ -41,7 +41,8 @@ data class ScanEntry(
  *  - connects with connectGatt(..., TRANSPORT_LE), discovers services by full UUID
  *  - sequentially: request MTU 247 (best effort), enable notifications on Response + Telemetry CCCDs
  *  - serializes every GATT operation (one outstanding op, 2.5 s per-op timeout)
- *  - sends frames as 16-byte chunks with WRITE_TYPE_DEFAULT, waiting for each write callback
+ *  - sends frames as chunks (16-byte default or negotiated large chunks) with
+ *    WRITE_TYPE_DEFAULT, waiting for each write callback
  *  - reassembles incoming Response and Telemetry notifications with separate reassemblers
  *  - retries unexpected disconnects up to 3 times with a 1.5 s backoff
  *

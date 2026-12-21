@@ -84,7 +84,7 @@ class FcModeRulePresetTest {
 
     @Test
     fun unknownModeUsesNoAudioForModeOnlyAndGenericForOnOff() {
-        val unknown = rule(name = "AUTO TUNE", onClipId = "poshold_on", offClipId = "poshold_off")
+        val unknown = rule(name = "CAMSTAB", onClipId = "poshold_on", offClipId = "poshold_off")
         assertNull(ModeVoiceCatalog.modeOnlyClipId(unknown.name))
 
         val modeOnly = unknown.withAudioPreset(FcModeAudioPreset.MODE_ONLY)

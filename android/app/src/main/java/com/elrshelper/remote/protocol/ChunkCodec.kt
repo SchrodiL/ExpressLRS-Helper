@@ -5,22 +5,27 @@ package com.elrshelper.remote.protocol
  *   marker 0xA5 | msg_id (1..255) | chunk index (0-based) | chunk count (1..255) | 0..16 data bytes
  */
 object ChunkCodec {
-    fun chunkCount(frameLength: Int): Int {
+    fun chunkCount(frameLength: Int, maxData: Int = ProtocolConstants.CHUNK_MAX_DATA): Int {
         require(frameLength in 1..ProtocolConstants.MAX_FRAME_SIZE) { "Invalid frame length: $frameLength" }
-        return (frameLength + ProtocolConstants.CHUNK_MAX_DATA - 1) / ProtocolConstants.CHUNK_MAX_DATA
+        require(maxData in 1..ProtocolConstants.CHUNK_MAX_DATA_LARGE) { "Invalid chunk data size: $maxData" }
+        val count = (frameLength + maxData - 1) / maxData
+        require(count <= ProtocolConstants.MAX_CHUNKS) { "Too many chunks: $count" }
+        return count
     }
 
     /**
-     * Split a frame into chunks. Each chunk is 5..20 bytes (4-byte header + up to
-     * 16 data bytes) and fits a default 23-byte ATT MTU.
+     * Split a frame into chunks with up to [maxData] payload bytes each. The
+     * default 16-byte payload (20-byte chunk) fits a default 23-byte ATT MTU;
+     * after large-chunk negotiation the sender may use up to the negotiated
+     * size (at most [ProtocolConstants.CHUNK_MAX_DATA_LARGE]).
      */
-    fun split(frame: ByteArray, msgId: Int): List<ByteArray> {
+    fun split(frame: ByteArray, msgId: Int, maxData: Int = ProtocolConstants.CHUNK_MAX_DATA): List<ByteArray> {
         require(msgId in 1..ProtocolConstants.MAX_MSG_ID) { "msg_id out of range: $msgId" }
-        val count = chunkCount(frame.size)
+        val count = chunkCount(frame.size, maxData)
         val chunks = ArrayList<ByteArray>(count)
         var offset = 0
         for (index in 0 until count) {
-            val len = minOf(ProtocolConstants.CHUNK_MAX_DATA, frame.size - offset)
+            val len = minOf(maxData, frame.size - offset)
             val chunk = ByteArray(ProtocolConstants.CHUNK_HEADER_SIZE + len)
             chunk[0] = ProtocolConstants.CHUNK_MARKER.toByte()
             chunk[1] = msgId.toByte()
@@ -58,7 +63,7 @@ class ChunkReassembler {
      * Feed one ATT notification/write payload. Returns the assembled frame when
      * the final missing chunk arrives, otherwise null.
      *
-     * Invalid chunks (length outside 4..20, marker != 0xA5, msg_id == 0,
+     * Invalid chunks (length outside 4..132, marker != 0xA5, msg_id == 0,
      * count == 0, index >= count, count > 32) are ignored and leave the current
      * partial frame untouched.
      */

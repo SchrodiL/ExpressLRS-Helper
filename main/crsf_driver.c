@@ -9,6 +9,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "nvs.h"
 
 #include "halfduplex_uart.h"
 #include "user_config.h"
@@ -17,9 +18,18 @@
 
 static const char *TAG = "crsf_tx";
 
-// The module link is fixed at the standard ELRS 3.75 Mbaud rate, which the
-// settings-mode CRSF master serves with a 2 ms frame slot.
+// Historical fixed slot period kept for the diagnostic accessor below; the
+// Route A bridge scheduler sends helper frames in real module-bus gaps instead
+// of running a synthetic 2 ms CRSF master.
 #define CRSF_SETTINGS_PERIOD_MS 2
+
+// Short retry windows: ELRS answers a CRSF device ping or parameter request
+// in a few milliseconds. A lost half-duplex frame should cost ~150 ms, not
+// the 500 ms/1 s EdgeTX Lua UI timeouts.
+#define CRSF_PARAM_AUTO_RETRY_MS  150u
+
+#define CRSF_NVS_NAMESPACE        "helper"
+#define CRSF_NVS_KEY_MODEL_ID     "model_id"
 
 #define CRSF_ADDRESS_SOURCE_RADIO 0xEA
 #define CRSF_ADDRESS_FC           0xC8
@@ -93,7 +103,7 @@ typedef struct {
 	bool initial_query_initialized;
 	uint32_t current_baudrate;
 	bool settings_mode;
-	bool model_id_pending;
+	bool model_id_bridge_pending;
 	bool msp_pending;
 	uint8_t msp_frame[32];
 	size_t msp_len;
@@ -119,12 +129,12 @@ typedef struct {
 static crsf_write_req_t g_write_queue[CRSF_WRITE_QUEUE_LEN];
 static uint8_t g_write_head = 0;
 static uint8_t g_write_tail = 0;
-static TickType_t s_bridge_ping_tick = 0;
 static TickType_t s_last_write_tx_tick = 0;
 
 /* Receiver Model ID lookup (CRSF parameter "Model Id" on the RX endpoint,
- * forwarded over the air link by the TX module). Only runs in settings mode
- * where the helper owns the CRSF bus. */
+ * forwarded over the air link by the TX module). Runs during a CONFIG
+ * session; the bridge scheduler interleaves its frames in module-bus gaps
+ * while RC forwarding stays active. */
 #define CRSF_RX_MODEL_PING_TIMEOUT_MS 2500u
 #define CRSF_RX_MODEL_READ_TIMEOUT_MS 3000u
 #define CRSF_RX_MODEL_MAX_ATTEMPTS    3u
@@ -178,6 +188,37 @@ static void crsf_push_event(crsf_event_type_t type, uint8_t data_u8)
 static void crsf_runtime_refresh_model_id_frame(void)
 {
 	g_runtime.model_id_len = crsf_build_model_id_frame(g_runtime.model_id, g_runtime.model_id_frame);
+}
+
+static bool crsf_model_id_nvs_load(uint8_t *out)
+{
+	if (!out) {
+		return false;
+	}
+	nvs_handle_t handle = 0;
+	if (nvs_open(CRSF_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+		return false;
+	}
+	uint8_t value = 0;
+	const esp_err_t err = nvs_get_u8(handle, CRSF_NVS_KEY_MODEL_ID, &value);
+	nvs_close(handle);
+	if (err != ESP_OK || value > CRSF_MODEL_ID_MAX) {
+		return false;
+	}
+	*out = value;
+	return true;
+}
+
+static void crsf_model_id_nvs_save(uint8_t model_id)
+{
+	nvs_handle_t handle = 0;
+	if (nvs_open(CRSF_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+		return;
+	}
+	if (nvs_set_u8(handle, CRSF_NVS_KEY_MODEL_ID, model_id) == ESP_OK) {
+		(void)nvs_commit(handle);
+	}
+	nvs_close(handle);
 }
 
 static uint32_t crsf_now_ms(void)
@@ -1021,46 +1062,6 @@ static void crsf_soft_init_reset(crsf_soft_init_state_t *state)
 	state->ping_sent_tick = 0;
 }
 
-static void crsf_reset_link_runtime_state(void)
-{
-	g_runtime.module_alive = false;
-
-	portENTER_CRITICAL(&g_status_lock);
-	g_status.connected = false;
-	g_status.query_completed = false;
-	g_status.device_info_ready = false;
-	memset(g_status.device_name, 0, sizeof(g_status.device_name));
-	g_status.fw_major = 0;
-	g_status.fw_minor = 0;
-	g_status.fw_revision = 0;
-	memset(g_status.uid, 0, sizeof(g_status.uid));
-	g_status.uid_valid = false;
-	// rx_model_id is a last-known cache: keep it across link/settings
-	// transitions so monitor-mode telemetry can report it on mismatch.
-	g_link_stats.valid = false;
-	g_monitor.channels_valid = false;
-	g_monitor.channels_tick = 0;
-	g_elrs_status.valid = false;
-	memset(&g_telemetry, 0, sizeof(g_telemetry));
-	portEXIT_CRITICAL(&g_status_lock);
-
-	g_last_alive_rx_tick = 0;
-	crsf_soft_init_reset(&g_runtime.soft_init);
-	g_runtime.param_request_field_id = 1;
-	g_runtime.param_request_chunk = 0;
-	g_runtime.param_load_enabled = false;
-	g_runtime.param_load_request = false;
-	g_runtime.param_waiting_response = false;
-	g_runtime.param_retry_count = 0;
-	g_runtime.param_last_request_tick = 0;
-	g_runtime.pending_param_count = 0;
-	g_runtime.param_resp_count = 0;
-	g_runtime.param_retry_due = 0;
-	g_runtime.param_auto_retries = 0;
-	crsf_rx_model_state_reset();
-	crsf_params_init();
-}
-
 static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_t *soft_init)
 {
 	(void)now;
@@ -1098,7 +1099,10 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 			g_runtime.param_retry_count = 0;
 			g_runtime.param_last_request_tick = 0;
 			g_runtime.pending_param_count = 0;
+			g_runtime.param_retry_due = 0;
+			g_runtime.param_auto_retries = 0;
 			g_runtime.initial_query_initialized = false;
+			g_runtime.model_id_bridge_pending = false;
 			crsf_params_end_load();
 			// Drop the cached fields so the next module starts from a clean
 			// slate (a refresh of the same module keeps its cache instead).
@@ -1111,23 +1115,11 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 	if (!g_runtime.module_alive) {
 		// 仅标记 alive，不重置状态机
 		g_runtime.module_alive = true;
+		// The module may have rebooted or been powered up after the last
+		// session: make sure it learns the helper's model ID again, whether
+		// or not a CONFIG session is active.
+		g_runtime.model_id_bridge_pending = true;
 		crsf_push_event(CRSF_EVT_CONNECTED, 0);
-	}
-}
-
-static void crsf_send_query_ping_step(const crsf_status_t *status,
-							   TickType_t now,
-							   const uint8_t *ping_frame,
-							   size_t ping_len,
-							   crsf_soft_init_state_t *soft_init)
-{
-	const int written = crsf_driver_send_frame_blocking(ping_frame, ping_len);
-	if (written == (int)ping_len) {
-		soft_init->ping_waiting_reply = true;
-		soft_init->ping_reply_base = status->rx_valid_frames;
-		soft_init->ping_sent_tick = now;
-	} else {
-		ESP_LOGW(TAG, "send ping: tx failed (%d/%u)", written, (unsigned)ping_len);
 	}
 }
 
@@ -1145,7 +1137,7 @@ static void crsf_param_finish_load(const char *reason, uint8_t code)
 		(g_runtime.param_timeout_count > 0 || g_runtime.param_resp_count == 0) &&
 		g_runtime.param_auto_retries < 3) {
 		g_runtime.param_auto_retries++;
-		g_runtime.param_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+		g_runtime.param_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(CRSF_PARAM_AUTO_RETRY_MS);
 		ESP_LOGI(TAG, "Parameter load incomplete, auto-retry %u scheduled",
 				 (unsigned)g_runtime.param_auto_retries);
 	} else if (code == 1) {
@@ -1269,8 +1261,7 @@ static size_t crsf_param_try_build_frame(uint8_t *out, TickType_t now)
 
 bool crsf_driver_param_load_active(void)
 {
-	return g_runtime.settings_mode &&
-		   (g_runtime.param_load_enabled || g_runtime.param_waiting_response);
+	return g_runtime.param_load_enabled || g_runtime.param_waiting_response;
 }
 
 bool crsf_driver_trigger_param_load(void)
@@ -1279,6 +1270,11 @@ bool crsf_driver_trigger_param_load(void)
 		return false;
 	}
 	if (crsf_driver_param_load_active()) {
+		return false;
+	}
+	// Do not let the BLE task pre-empt a pending driver auto-retry or spin
+	// when device info did not advertise any fields.
+	if (g_runtime.pending_param_count == 0 || g_runtime.param_retry_due != 0) {
 		return false;
 	}
 	// Queue the request; the CRSF task owns all parameter state.
@@ -1342,13 +1338,23 @@ bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
 	return queued;
 }
 
-void crsf_driver_send_model_id(uint8_t model_id)
+bool crsf_driver_send_model_id(uint8_t model_id)
 {
+	if (model_id > CRSF_MODEL_ID_MAX) {
+		return false;
+	}
+	bool changed = false;
 	portENTER_CRITICAL(&g_runtime_lock);
+	changed = (g_runtime.model_id != model_id);
 	g_runtime.model_id = model_id;
 	crsf_runtime_refresh_model_id_frame();
-	g_runtime.model_id_pending = true;
+	// The bridge gap scheduler sends the pending frame in either mode.
+	g_runtime.model_id_bridge_pending = true;
 	portEXIT_CRITICAL(&g_runtime_lock);
+	if (changed) {
+		crsf_model_id_nvs_save(model_id);
+	}
+	return true;
 }
 
 bool crsf_driver_request_elrs_status(void)
@@ -1430,21 +1436,6 @@ static bool crsf_pop_write_frame(uint8_t *out, size_t *out_len)
 	return *out_len > 0;
 }
 
-static void crsf_process_reply_state(const crsf_status_t *status,
-							 TickType_t now_after_tx,
-							 crsf_soft_init_state_t *soft_init)
-{
-	if (soft_init->ping_waiting_reply) {
-		if (status->query_completed || status->rx_valid_frames > soft_init->ping_reply_base) {
-			ESP_LOGI(TAG, "ping reply: success");
-			soft_init->ping_waiting_reply = false;
-		} else if ((now_after_tx - soft_init->ping_sent_tick) > pdMS_TO_TICKS(CRSF_LINK_TIMEOUT_MS)) {
-			ESP_LOGW(TAG, "ping reply: timeout");
-			soft_init->ping_waiting_reply = false;
-		}
-	}
-}
-
 static void crsf_on_params_loaded(uint8_t device_id)
 {
 	crsf_push_event(CRSF_EVT_PARAMS_LOADED, device_id);
@@ -1470,11 +1461,19 @@ esp_err_t crsf_driver_init(void)
 
 	memset(&g_runtime, 0, sizeof(g_runtime));
 	g_runtime.module_alive = false;
-	g_runtime.model_id = (uint8_t)CRSF_MODEL_ID_DEFAULT;
+	uint8_t stored_model_id = (uint8_t)CRSF_MODEL_ID_DEFAULT;
+	if (crsf_model_id_nvs_load(&stored_model_id)) {
+		g_runtime.model_id = stored_model_id;
+	} else {
+		g_runtime.model_id = (uint8_t)CRSF_MODEL_ID_DEFAULT;
+	}
 	g_runtime.current_baudrate = halfduplex_uart_get_baudrate();
 	crsf_runtime_refresh_model_id_frame();
 	g_runtime.ping_len = crsf_build_ping_frame(g_runtime.ping_frame);
 	crsf_soft_init_reset(&g_runtime.soft_init);
+	// EdgeTX sends the model-select command in the first CRSF slot after
+	// boot, before the initial device ping; arm the same initial sync here.
+	g_runtime.model_id_bridge_pending = true;
 
 	return ESP_OK;
 }
@@ -1635,129 +1634,6 @@ static bool crsf_rx_model_try_send(TickType_t now, const crsf_status_t *status)
 	}
 }
 
-void crsf_driver_run_tx_step(TickType_t now)
-{
-	if (!g_runtime.settings_mode) {
-		return;
-	}
-
-	// Consume a parameter load request queued by the UI task.
-	bool load_requested = false;
-	portENTER_CRITICAL(&g_runtime_lock);
-	if (g_runtime.param_load_request) {
-		g_runtime.param_load_request = false;
-		load_requested = true;
-	}
-	portEXIT_CRITICAL(&g_runtime_lock);
-	if (load_requested) {
-		crsf_start_param_load_now(now, "manual-trigger");
-	}
-
-	const crsf_status_t *status = crsf_driver_get_status();
-	crsf_handle_module_alive_state(now, &g_runtime.soft_init);
-
-	if (!g_runtime.param_load_enabled &&
-		g_runtime.param_retry_due != 0 &&
-		(int32_t)(now - g_runtime.param_retry_due) >= 0) {
-		g_runtime.param_retry_due = 0;
-		crsf_start_param_load_now(now, "auto-retry");
-	}
-
-	// 参数状态机：仅做超时处理；启动只允许手动触发（上键）
-	crsf_param_timeout_check(now);
-
-	// A model-ID change requested by the UI goes out immediately.
-	bool send_model_id = false;
-	portENTER_CRITICAL(&g_runtime_lock);
-	if (g_runtime.model_id_pending) {
-		g_runtime.model_id_pending = false;
-		send_model_id = true;
-	}
-	portEXIT_CRITICAL(&g_runtime_lock);
-	if (send_model_id) {
-		(void)crsf_driver_send_frame_blocking(g_runtime.model_id_frame, g_runtime.model_id_len);
-		return;
-	}
-
-	// MSP-over-CRSF requests (UID read / bind phrase) also go out at once.
-	// Copy under the lock: another request may overwrite the slot meanwhile.
-	uint8_t msp_buf[32];
-	size_t msp_len = 0;
-	bool send_msp = false;
-	portENTER_CRITICAL(&g_runtime_lock);
-	if (g_runtime.msp_pending) {
-		g_runtime.msp_pending = false;
-		memcpy(msp_buf, g_runtime.msp_frame, g_runtime.msp_len);
-		msp_len = g_runtime.msp_len;
-		send_msp = true;
-	}
-	portEXIT_CRITICAL(&g_runtime_lock);
-	if (send_msp) {
-		(void)crsf_driver_send_frame_blocking(msp_buf, msp_len);
-		return;
-	}
-
-	// Parameter writes take priority over keep-alive frames (EdgeTX does the
-	// same: a pending config write replaces one slot).
-	uint8_t write_buf[CRSF_MAX_FRAME_LEN];
-	size_t write_len = 0;
-	const bool write_slot_due =
-		s_last_write_tx_tick == 0 ||
-		(TickType_t)(now - s_last_write_tx_tick) >=
-			pdMS_TO_TICKS(CRSF_PARAM_WRITE_SPACING_MS);
-	if (write_slot_due && crsf_pop_write_frame(write_buf, &write_len)) {
-		s_last_write_tx_tick = now;
-		(void)crsf_driver_send_frame_blocking(write_buf, write_len);
-		return;
-	}
-
-	// ---- EdgeTX 风格 if-else 链：每周期严格只发一帧 ----
-	uint8_t tx_buf[CRSF_FRAME_MAX_LEN];
-	size_t tx_len = 0;
-
-	if (!status->query_completed) {
-		// Ping（设备发现）
-		bool should_ping = false;
-		if (!g_runtime.soft_init.ping_waiting_reply) {
-			should_ping = true;
-		} else if ((now - g_runtime.soft_init.ping_sent_tick) > pdMS_TO_TICKS(200)) {
-			g_runtime.soft_init.ping_waiting_reply = false;
-			should_ping = true;
-		}
-		if (should_ping) {
-			crsf_send_query_ping_step(status, now,
-						   g_runtime.ping_frame,
-						   g_runtime.ping_len,
-						   &g_runtime.soft_init);
-		}
-	} else if ((tx_len = crsf_param_try_build_frame(tx_buf, now)) > 0) {
-		// 参数请求帧（替代本周期其他帧）
-		(void)crsf_driver_send_frame_blocking(tx_buf, tx_len);
-	} else if (crsf_rx_model_try_send(now, status)) {
-		/* Receiver Model ID request sent this slot. */
-	} else {
-		// Settings mode closes RC forwarding; the helper originates no RC
-		// frames. Ping occasionally to keep the module alive and refresh its
-		// device info while idle.
-		if (g_last_alive_rx_tick == 0 ||
-		    (TickType_t)(now - g_last_alive_rx_tick) >= pdMS_TO_TICKS(500)) {
-			if (s_bridge_ping_tick == 0 ||
-			    (TickType_t)(now - s_bridge_ping_tick) >= pdMS_TO_TICKS(500)) {
-				s_bridge_ping_tick = now;
-				(void)crsf_driver_send_frame_blocking(g_runtime.ping_frame,
-								      g_runtime.ping_len);
-			}
-		}
-	}
-}
-
-const crsf_status_t *crsf_driver_poll_and_process_replies(TickType_t now_after_tx)
-{
-	const crsf_status_t *status = crsf_driver_get_status();
-	crsf_process_reply_state(status, now_after_tx, &g_runtime.soft_init);
-	return status;
-}
-
 // ---- Bridge mode ----
 
 void crsf_driver_bridge_feed_frame(const uint8_t *frame, size_t len, bool from_radio)
@@ -1780,12 +1656,98 @@ void crsf_driver_bridge_feed_frame(const uint8_t *frame, size_t len, bool from_r
 
 void crsf_driver_bridge_poll(void)
 {
-	crsf_handle_module_alive_state(xTaskGetTickCount(), &g_runtime.soft_init);
+	const TickType_t now = xTaskGetTickCount();
+	crsf_handle_module_alive_state(now, &g_runtime.soft_init);
+
+	// Consume a parameter load request queued by the UI/BLE task.
+	bool load_requested = false;
+	portENTER_CRITICAL(&g_runtime_lock);
+	if (g_runtime.param_load_request) {
+		g_runtime.param_load_request = false;
+		load_requested = true;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (load_requested && g_runtime.settings_mode) {
+		crsf_start_param_load_now(now, "manual-trigger");
+	}
+
+	if (!g_runtime.settings_mode) {
+		return;
+	}
+
+	if (!g_runtime.param_load_enabled &&
+		g_runtime.param_retry_due != 0 &&
+		(int32_t)(now - g_runtime.param_retry_due) >= 0) {
+		g_runtime.param_retry_due = 0;
+		crsf_start_param_load_now(now, "auto-retry");
+	}
+
+	crsf_param_timeout_check(now);
+}
+
+// Send the next helper-originated frame queued by the CONFIG session (BLE or
+// local UI). The bridge calls this only when the module UART line has a free
+// gap; no frame is sent here while just monitoring. Returns true when a frame
+// was emitted (or an RX-model attempt consumed the slot).
+bool crsf_driver_bridge_send_pending(TickType_t now)
+{
+	if (!g_runtime.settings_mode) {
+		return false;
+	}
+
+	// MSP-over-CRSF requests (UID read / bind phrase) go first.
+	uint8_t msp_buf[32];
+	size_t msp_len = 0;
+	bool send_msp = false;
+	portENTER_CRITICAL(&g_runtime_lock);
+	if (g_runtime.msp_pending) {
+		g_runtime.msp_pending = false;
+		msp_len = g_runtime.msp_len;
+		if (msp_len <= sizeof(msp_buf)) {
+			memcpy(msp_buf, g_runtime.msp_frame, msp_len);
+			send_msp = msp_len > 0;
+		}
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (send_msp) {
+		(void)crsf_driver_send_frame_blocking(msp_buf, msp_len);
+		return true;
+	}
+
+	// Parameter writes take priority over parameter reads and keep-alives;
+	// pace them like EdgeTX Lua so queued saves are not coalesced.
+	uint8_t write_buf[CRSF_MAX_FRAME_LEN];
+	size_t write_len = 0;
+	const bool write_slot_due =
+		s_last_write_tx_tick == 0 ||
+		(TickType_t)(now - s_last_write_tx_tick) >=
+			pdMS_TO_TICKS(CRSF_PARAM_WRITE_SPACING_MS);
+	if (write_slot_due && crsf_pop_write_frame(write_buf, &write_len)) {
+		s_last_write_tx_tick = now;
+		(void)crsf_driver_send_frame_blocking(write_buf, write_len);
+		return true;
+	}
+
+	// Parameter read requests (0x2C).
+	uint8_t tx_buf[CRSF_FRAME_MAX_LEN];
+	const size_t tx_len = crsf_param_try_build_frame(tx_buf, now);
+	if (tx_len > 0) {
+		(void)crsf_driver_send_frame_blocking(tx_buf, tx_len);
+		return true;
+	}
+
+	// Receiver Model ID lookup (ping/read) once the tree finished loading.
+	const crsf_status_t *status = crsf_driver_get_status();
+	if (crsf_rx_model_try_send(now, status)) {
+		return true;
+	}
+
+	return false;
 }
 
 bool crsf_driver_bridge_send_ping(void)
 {
-	if (g_runtime.settings_mode || g_runtime.ping_len == 0) {
+	if (g_runtime.ping_len == 0) {
 		return false;
 	}
 	const int written =
@@ -1795,9 +1757,6 @@ bool crsf_driver_bridge_send_ping(void)
 
 bool crsf_driver_bridge_send_elrs_status_request(void)
 {
-	if (g_runtime.settings_mode) {
-		return false;
-	}
 	uint8_t frame[CRSF_MAX_FRAME_LEN];
 	const uint8_t zero = 0;
 	const size_t len = crsf_params_build_write_frame(
@@ -1809,6 +1768,46 @@ bool crsf_driver_bridge_send_elrs_status_request(void)
 	return written == (int)len;
 }
 
+bool crsf_driver_bridge_model_id_pending(void)
+{
+	portENTER_CRITICAL(&g_runtime_lock);
+	const bool pending = g_runtime.model_id_bridge_pending &&
+	                     g_runtime.model_id_len > 0;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return pending;
+}
+
+bool crsf_driver_bridge_send_model_id(void)
+{
+	uint8_t frame[10];
+	size_t len = 0;
+	portENTER_CRITICAL(&g_runtime_lock);
+	if (g_runtime.model_id_bridge_pending &&
+	    g_runtime.model_id_len > 0 &&
+	    g_runtime.model_id_len <= sizeof(frame)) {
+		len = g_runtime.model_id_len;
+		memcpy(frame, g_runtime.model_id_frame, len);
+		// Clear before transmitting: a concurrent SET_MODEL_ID that updates
+		// the frame while this send is in flight re-arms the flag and must
+		// not be lost when the older frame finishes.
+		g_runtime.model_id_bridge_pending = false;
+	} else if (g_runtime.model_id_len == 0) {
+		g_runtime.model_id_bridge_pending = false;
+	}
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (len == 0) {
+		return false;
+	}
+	const int written = halfduplex_uart_send_blocking(frame, len);
+	if (written != (int)len) {
+		portENTER_CRITICAL(&g_runtime_lock);
+		g_runtime.model_id_bridge_pending = true;
+		portEXIT_CRITICAL(&g_runtime_lock);
+		return false;
+	}
+	return true;
+}
+
 void crsf_driver_set_bridge_settings_mode(bool enable)
 {
 	if (enable) {
@@ -1818,23 +1817,34 @@ void crsf_driver_set_bridge_settings_mode(bool enable)
 	}
 	portENTER_CRITICAL(&g_runtime_lock);
 	g_runtime.settings_mode = enable;
-	g_runtime.model_id_pending = false;
+	// Starting or ending a CONFIG session cancels only helper-originated
+	// configuration traffic. Link/telemetry state, module_alive, device info
+	// and the forwarding queues stay untouched so RC forwarding continues.
+	g_runtime.param_load_enabled = false;
+	g_runtime.param_load_request = false;
+	g_runtime.param_waiting_response = false;
+	g_runtime.param_retry_count = 0;
+	g_runtime.param_last_request_tick = 0;
+	g_runtime.param_request_field_id = 1;
+	g_runtime.param_request_chunk = 0;
+	g_runtime.param_retry_due = 0;
+	g_runtime.param_auto_retries = 0;
 	g_runtime.msp_pending = false;
 	g_write_head = 0;
 	g_write_tail = 0;
+	if (!enable && g_runtime.module_alive) {
+		// Re-sync the model ID once after a CONFIG session: the module may
+		// have rebooted during it (for example after a bind-phrase write).
+		g_runtime.model_id_bridge_pending = true;
+	}
 	portEXIT_CRITICAL(&g_runtime_lock);
 
-	s_bridge_ping_tick = 0;
 	s_last_write_tx_tick = 0;
-	// Fresh master session: clear discovery/params and start from the
-	// device-ping step.
-	crsf_reset_link_runtime_state();
 	crsf_rx_model_state_reset();
-	if (enable) {
-		portENTER_CRITICAL(&g_runtime_lock);
-		g_runtime.initial_query_initialized = false;
-		portEXIT_CRITICAL(&g_runtime_lock);
-	}
+	crsf_params_end_load();
+	// Clear the parameter cache on both transitions: CONFIG always starts a
+	// fresh tree load, and monitor mode must not keep a stale config cache.
+	crsf_params_init();
 }
 
 

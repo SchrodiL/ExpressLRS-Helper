@@ -3,6 +3,18 @@ package com.elrshelper.remote.alert
 import com.elrshelper.remote.protocol.StatusInfo
 import com.elrshelper.remote.protocol.Telemetry
 
+/** Repeat behaviour for an alert condition that stays active. */
+enum class AlertRepeatMode(val code: Int) {
+    /** Re-announce every interval while the condition persists. */
+    CONTINUOUS(0),
+    /** Announce a fixed number of times per trigger, then stay silent until recovery. */
+    SINGLE(1);
+
+    companion object {
+        fun fromCode(code: Int): AlertRepeatMode = entries.firstOrNull { it.code == code } ?: CONTINUOUS
+    }
+}
+
 /** Alert identifiers; the strings match the fixed voice clip IDs in docs/ble-protocol.md. */
 object AlertIds {
     const val MODULE_LOST = "module_lost"
@@ -31,6 +43,18 @@ object AlertIds {
 
     fun cooldownFor(id: String, thresholds: AlertThresholds): Long =
         if (id == CRITICAL_BATTERY) thresholds.criticalCooldownMs else thresholds.cooldownMs
+
+    fun repeatModeFor(id: String, thresholds: AlertThresholds): AlertRepeatMode =
+        if (id == CRITICAL_BATTERY) thresholds.criticalRepeatMode else thresholds.alertRepeatMode
+
+    /** Playback repetitions for a SINGLE-mode trigger (1 in CONTINUOUS mode). */
+    fun repeatCountFor(id: String, thresholds: AlertThresholds): Int {
+        if (repeatModeFor(id, thresholds) != AlertRepeatMode.SINGLE) return 1
+        val count = if (id == CRITICAL_BATTERY) thresholds.criticalRepeatCount else thresholds.alertRepeatCount
+        return count.coerceIn(1, MAX_REPEAT_COUNT)
+    }
+
+    const val MAX_REPEAT_COUNT = 10
 }
 
 /** Configurable alert thresholds (stored in SharedPreferences by the Android layer). */
@@ -39,18 +63,22 @@ data class AlertThresholds(
     val lowLq: Int = 70,
     /** active antenna RSSI magnitude above this value triggers low_rssi (default 90, weaker than ~-90 dBm). */
     val lowRssi: Int = 90,
-    /** remaining_pct <= lowBatteryPct triggers low_battery (default 25%). */
-    val lowBatteryPct: Int = 25,
-    /** remaining_pct <= criticalBatteryPct triggers critical_battery (default 10%). */
-    val criticalBatteryPct: Int = 10,
     /** per-cell voltage <= this value (mV) triggers low_battery (default 3500 mV). */
     val lowBatteryCellMv: Int = 3500,
     /** per-cell voltage <= this value (mV) triggers critical_battery (default 3300 mV). */
     val criticalBatteryCellMv: Int = 3300,
-    /** Cooldown for every alert except critical_battery (default 10 s). */
+    /** Repeat behaviour for every alert except critical_battery. */
+    val alertRepeatMode: AlertRepeatMode = AlertRepeatMode.CONTINUOUS,
+    /** Continuous re-announcement interval for every alert except critical_battery (default 10 s). */
     val cooldownMs: Long = 10_000L,
-    /** Cooldown for critical_battery (default 15 s). */
+    /** Repeat count per trigger when alertRepeatMode == SINGLE. */
+    val alertRepeatCount: Int = 1,
+    /** Repeat behaviour for critical_battery. */
+    val criticalRepeatMode: AlertRepeatMode = AlertRepeatMode.CONTINUOUS,
+    /** Continuous re-announcement interval for critical_battery (default 15 s). */
     val criticalCooldownMs: Long = 15_000L,
+    /** Repeat count per trigger when criticalRepeatMode == SINGLE. */
+    val criticalRepeatCount: Int = 1,
     /** No telemetry notification for longer than this while BLE-connected triggers telemetry_lost. */
     val telemetryLostMs: Long = 2_000L,
     /** Startup window after BLE connect before telemetry_lost may fire if no telemetry arrived yet. */
@@ -84,6 +112,7 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
         private set
 
     private var bleConnected = false
+    private var configMode = false
     private var connectedAtMs = 0L
     private var lastTelemetryAtMs: Long? = null
     private var latestTelemetry: Telemetry? = null
@@ -96,6 +125,7 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
 
     private var activeConditions: Set<String> = emptySet()
     private val lastFiredAtMs = HashMap<String, Long>()
+    private val singleFired = HashSet<String>()
 
     fun updateThresholds(newThresholds: AlertThresholds) {
         thresholds = newThresholds
@@ -108,6 +138,7 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     fun setBleConnected(nowMs: Long, connected: Boolean) {
         if (connected == bleConnected) return
         bleConnected = connected
+        configMode = false
         connectedAtMs = nowMs
         lastTelemetryAtMs = null
         latestTelemetry = null
@@ -117,9 +148,35 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
         gpsCurrentlyValid = false
         activeConditions = emptySet()
         lastFiredAtMs.clear()
+        singleFired.clear()
     }
 
     val isBleConnected: Boolean get() = bleConnected
+
+    /**
+     * Pause telemetry-derived alerts while the helper bridge is in BLE CONFIG
+     * mode: the firmware suppresses BLE telemetry notifications during that
+     * window to give the parameter traffic bandwidth (RC forwarding itself
+     * keeps running on the radio link). STATUS-driven module_lost remains
+     * active. Leaving CONFIG re-baselines the telemetry-loss timeout with
+     * [nowMs] so the intentional quiet window is not reported as telemetry_lost.
+     */
+    fun setConfigMode(nowMs: Long, inConfig: Boolean) {
+        if (inConfig == configMode) return
+        configMode = inConfig
+        activeConditions = emptySet()
+        singleFired.clear()
+        latestTelemetry = null
+        lastGpsValidAtMs = null
+        gpsCurrentlyValid = false
+        if (!inConfig && bleConnected) {
+            if (lastTelemetryAtMs != null) {
+                lastTelemetryAtMs = nowMs
+            } else {
+                connectedAtMs = nowMs
+            }
+        }
+    }
 
     /**
      * Feed a newly received telemetry notification at [nowMs]. Returns the alert IDs to announce
@@ -136,6 +193,7 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
         } else {
             gpsCurrentlyValid = false
         }
+        if (configMode) return emptyList()
         return apply(nowMs)
     }
 
@@ -162,6 +220,9 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
 
     fun isConditionActive(id: String): Boolean = id in activeConditions
 
+    /** How many times to play the clip for this alert's next announcement (1 or the SINGLE repeat count). */
+    fun repeatCountFor(id: String): Int = AlertIds.repeatCountFor(id, thresholds)
+
     /** True while telemetry_lost is currently active. */
     fun isTelemetryLost(nowMs: Long): Boolean = bleConnected && isTelemetryTimedOut(nowMs)
 
@@ -175,7 +236,7 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     }
 
     private fun isTelemetryTimedOut(nowMs: Long): Boolean {
-        if (!bleConnected) return false
+        if (!bleConnected || configMode) return false
         val last = lastTelemetryAtMs
         return if (last == null) {
             // Never received telemetry since BLE became ready: wait for the startup grace window.
@@ -194,6 +255,10 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     private fun evaluateConditions(nowMs: Long): Set<String> {
         if (!bleConnected) return emptySet()
         val conditions = LinkedHashSet<String>()
+        if (configMode) {
+            if (everModuleConnected && !moduleConnectedNow) conditions.add(AlertIds.MODULE_LOST)
+            return conditions
+        }
 
         val telemetryTimedOut = isTelemetryTimedOut(nowMs)
         if (telemetryTimedOut) conditions.add(AlertIds.TELEMETRY_LOST)
@@ -217,19 +282,13 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
                 }
             }
 
-            // Battery rules (critical suppresses low_battery).
+            // Battery rules use per-cell voltage only (critical suppresses low_battery).
             if (t.batteryValid) {
-                val critical = t.batteryRemainingPct <= thresholds.criticalBatteryPct ||
-                    perCellMvAtMost(t, thresholds.criticalBatteryCellMv)
+                val critical = perCellMvAtMost(t, thresholds.criticalBatteryCellMv)
                 if (critical) {
                     conditions.add(AlertIds.CRITICAL_BATTERY)
-                } else {
-                    val low = t.batteryRemainingPct <= thresholds.lowBatteryPct ||
-                        perCellMvAtMost(t, thresholds.lowBatteryCellMv)
-                    if (low) {
-                        // Critical is not active here, so low_battery is not suppressed.
-                        conditions.add(AlertIds.LOW_BATTERY)
-                    }
+                } else if (perCellMvAtMost(t, thresholds.lowBatteryCellMv)) {
+                    conditions.add(AlertIds.LOW_BATTERY)
                 }
             }
 
@@ -245,9 +304,18 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     private fun apply(nowMs: Long): List<String> {
         val conditions = evaluateConditions(nowMs)
         activeConditions = conditions
+        // A recovered condition re-arms SINGLE mode for its next trigger.
+        singleFired.retainAll(conditions)
         val fired = ArrayList<String>(2)
         for (id in AlertIds.PRIORITY_ORDER) {
             if (id !in conditions) continue
+            if (AlertIds.repeatModeFor(id, thresholds) == AlertRepeatMode.SINGLE) {
+                if (singleFired.add(id)) {
+                    fired.add(id)
+                    lastFiredAtMs[id] = nowMs
+                }
+                continue
+            }
             val last = lastFiredAtMs[id]
             val cooldown = AlertIds.cooldownFor(id, thresholds)
             if (last == null || nowMs - last >= cooldown) {

@@ -23,6 +23,7 @@ class MessagesTest {
         assertEquals("1.2.3", pong.fwVersion)
         assertEquals(0x001F, pong.capabilities)
         assertEquals(1, pong.mode)
+        assertFalse(pong.supportsLargeChunks)
         assertTrue(pong.isConfigMode)
         assertTrue(pong.supportsTelemetry)
         assertTrue(pong.supportsParamRead)
@@ -46,6 +47,18 @@ class MessagesTest {
         assertTrue(writeOnly.supportsParamWrite)
         assertFalse(writeOnly.supportsTelemetry)
         assertTrue(writeOnly.isConfigMode)
+        assertFalse(writeOnly.supportsLargeChunks)
+
+        val allCaps = PongCodec.decode(byteArrayOf(1, 1, 2, 3, 0xFF.toByte(), 0x00, 0x00))!!
+        assertTrue(allCaps.supportsTelemetry)
+        assertTrue(allCaps.supportsParamRead)
+        assertTrue(allCaps.supportsParamWrite)
+        assertTrue(allCaps.supportsConfigMode)
+        assertTrue(allCaps.supportsReloadParams)
+        assertTrue(allCaps.supportsFcModes)
+        assertTrue(allCaps.supportsLargeChunks)
+        assertTrue(allCaps.supportsModelIdWrite)
+        assertFalse(base.supportsModelIdWrite)
 
         assertNull(PongCodec.decode(ByteArray(0)))
         assertNull(PongCodec.decode(ByteArray(6)))
@@ -222,6 +235,21 @@ class MessagesTest {
     }
 
     @Test
+    fun modelIdCodecValidatesRangeAndStatus() {
+        assertArrayEquals(byteArrayOf(0), ModelIdCodec.encodeModelId(0))
+        assertArrayEquals(byteArrayOf(63), ModelIdCodec.encodeModelId(63))
+        assertThrows(IllegalArgumentException::class.java) { ModelIdCodec.encodeModelId(-1) }
+        assertThrows(IllegalArgumentException::class.java) { ModelIdCodec.encodeModelId(64) }
+        assertEquals(ModelIdStatus.OK, ModelIdCodec.parseSetStatus(byteArrayOf(0)))
+        assertEquals(ModelIdStatus.AUTH_REQUIRED, ModelIdCodec.parseSetStatus(byteArrayOf(1)))
+        assertEquals(ModelIdStatus.NOT_CONFIG, ModelIdCodec.parseSetStatus(byteArrayOf(2)))
+        assertEquals(ModelIdStatus.BAD_ARGS, ModelIdCodec.parseSetStatus(byteArrayOf(3)))
+        assertEquals(ModelIdStatus.FAILED, ModelIdCodec.parseSetStatus(byteArrayOf(4)))
+        assertNull(ModelIdCodec.parseSetStatus(byteArrayOf(5)))
+        assertNull(ModelIdCodec.parseSetStatus(ByteArray(0)))
+    }
+
+    @Test
     fun opcodeResponseMapping() {
         assertEquals(0x81, Opcodes.PONG)
         assertEquals(0x82, Opcodes.STATUS)
@@ -233,8 +261,11 @@ class MessagesTest {
         assertEquals(0xA2, Opcodes.RELOAD_RESP)
         assertEquals(0xA3, Opcodes.GET_UID_RESP)
         assertEquals(0xA4, Opcodes.SET_BIND_PHRASE_RESP)
+        assertEquals(0x25, Opcodes.SET_MODEL_ID)
+        assertEquals(0xA5, Opcodes.SET_MODEL_ID_RESP)
         assertEquals(0xE0, Opcodes.TELEMETRY)
-        for (op in listOf(Opcodes.PING, Opcodes.GET_STATUS, Opcodes.AUTH, Opcodes.ENTER_CONFIG, Opcodes.EXIT_CONFIG, Opcodes.GET_PARAM, Opcodes.WRITE_PARAM, Opcodes.RELOAD_PARAMS, Opcodes.GET_UID, Opcodes.SET_BIND_PHRASE)) {
+        assertEquals(0x80, Capabilities.MODEL_ID_WRITE)
+        for (op in listOf(Opcodes.PING, Opcodes.GET_STATUS, Opcodes.AUTH, Opcodes.ENTER_CONFIG, Opcodes.EXIT_CONFIG, Opcodes.GET_PARAM, Opcodes.WRITE_PARAM, Opcodes.RELOAD_PARAMS, Opcodes.GET_UID, Opcodes.SET_BIND_PHRASE, Opcodes.SET_MODEL_ID)) {
             assertEquals(op or 0x80, Opcodes.responseFor(op))
             assertTrue(Opcodes.isResponse(Opcodes.responseFor(op)))
             assertFalse(Opcodes.isResponse(op))

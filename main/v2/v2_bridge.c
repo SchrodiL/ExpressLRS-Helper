@@ -34,14 +34,16 @@ static const char *TAG = "bridge";
 #define BRIDGE_WINDOW_GUARD_US    2500
 #define BRIDGE_WINDOW_MAX_US      5000
 
-// Forwarding-mode module queries. The radio's own traffic may never query
-// the module (PL18 CRSF2 only sends channel frames), while the helper needs
-// the module's device-info reply (0x29) for the DEVICE page and the ELRS
-// status reply (0x2E) for armed / model-match / packet counters. Send these
-// queries in the quiet gap after a forwarded frame, or while the radio is
-// idle, and feed the replies to the driver without forwarding them to the
-// radio.
+// Module-bus helper scheduler. The radio's own traffic may never query the
+// module (PL18 CRSF2 only sends channel frames), while the helper needs the
+// module's device-info reply (0x29) for the DEVICE page, the ELRS status reply
+// (0x2E) for armed / model-match / packet counters, and during CONFIG the
+// parameter tree / UID / binding phrase / RX Model ID. All helper-origin
+// frames are injected in free gaps of the module UART while RC forwarding
+// stays active; their replies are fed to the driver without being forwarded
+// to the radio.
 #define BRIDGE_PING_PERIOD_US        1000000
+#define BRIDGE_PING_INFO_RETRY_US    10000     // one ping slot until device info
 #define BRIDGE_STATUS_PERIOD_US      1000000
 #define BRIDGE_PING_IDLE_GAP_US      3000      // module reply to a forward is done
 #define BRIDGE_PING_MOD_RX_QUIET_US  1000      // no module bytes in the last ms
@@ -58,6 +60,11 @@ static const char *TAG = "bridge";
 #define BRIDGE_FC_MSP_RADIO_SLACK_US 1500
 #define BRIDGE_FC_MSP_PERIOD_MIN_US  2000
 #define BRIDGE_FC_MSP_PERIOD_MAX_US  25000
+// CONFIG frames (parameter reads/writes, RX Model ID) trigger an immediate
+// module reply on the half-duplex UART. s_last_done_us marks the previous
+// radio frame's completion (~600 us frame time), so keep 3 ms slack to cover
+// the next radio frame's start, the module's reply (~300 us) and jitter.
+#define BRIDGE_DRIVER_RADIO_SLACK_US 3000
 
 #define BRIDGE_FRAME_MAX          64
 #define BRIDGE_TXQ_LEN            8
@@ -110,7 +117,6 @@ static bool s_settings_req = false;
 static bool s_ble_config_req = false;
 static bool s_ota_req = false;
 static bool s_settings_active = false;
-static TickType_t s_last_step_tick = 0;
 
 typedef struct {
     uint32_t radio_rx;
@@ -149,13 +155,6 @@ static void txq_clear(void)
     s_tx_head = 0;
     s_tx_tail = 0;
     s_tx_count = 0;
-}
-
-static void parseq_clear(void)
-{
-    s_parse_head = 0;
-    s_parse_tail = 0;
-    s_parse_count = 0;
 }
 
 static void parseq_push(const uint8_t *frame, size_t len)
@@ -217,33 +216,29 @@ static void module_handle_frame(const uint8_t *frame, size_t len)
     memcpy(norm, frame, len);
     norm[0] = 0xEA;
 
-    // In settings mode the helper consumes module replies itself; they must
-    // not be queued for the radio (RC is closed). In forwarding mode the
-    // replies to the helper's own queries (0x29 device info, 0x2E ELRS
-    // status) are for the UI only.
-    if (s_settings_active) {
-        // Settings mode owns the parser synchronously.
-        crsf_driver_bridge_feed_frame(norm, len, false);
-        return;
-    }
-
+    // Replies to helper-origin frames are consumed by crsf_driver for the UI /
+    // BLE / CONFIG state and never forwarded to the radio, in both monitor and
+    // CONFIG sessions. Normal module telemetry keeps flowing to the radio.
     const int64_t now_us = esp_timer_get_time();
-    // FC MSP responses (origin 0xC8) belong to the helper's MSP-over-CRSF
-    // tunnel: never forward them to the radio, including late replies after a
-    // fetch has timed out or finished.
+    const uint8_t ftype = len >= 3 ? frame[2] : 0;
+    const bool helper_dest = len >= 5 && frame[3] == 0xEA;
     const bool fc_msp_reply =
-        len >= 5 && frame[2] == 0x7B && frame[3] == 0xEA && frame[4] == 0xC8;
+        helper_dest && ftype == 0x7B && frame[4] == 0xC8;
+    const bool extended_helper_reply =
+        helper_dest &&
+        (ftype == 0x29 || ftype == 0x2B || ftype == 0x2D ||
+         ftype == 0x2E || ftype == 0x7B || ftype == 0x7C);
     const bool helper_reply =
-        ((frame[2] == 0x29 || frame[2] == 0x2E) &&
-         now_us < s_helper_reply_until_us) ||
-        fc_msp_reply;
+        fc_msp_reply || extended_helper_reply ||
+        ((ftype == 0x29 || ftype == 0x2E) &&
+         now_us < s_helper_reply_until_us);
     if (helper_reply) {
         s_module_reply_us = now_us;
     } else {
         txq_push(norm, len);
     }
-    // Defer the passive-monitor parse so it does not sit between a module
-    // reply arriving and the reply being forwarded to the radio.
+    // Feed the parser for every valid frame so the driver can update ELRS
+    // status, parameter cache and UID regardless of CONFIG ownership.
     parseq_push(norm, len);
 }
 
@@ -520,17 +515,65 @@ static bool bridge_fc_msp_line_ready(int64_t now, bool radio_active)
     return true;
 }
 
+static bool bridge_driver_line_ready(int64_t now, bool radio_active)
+{
+    // Half-duplex quiet checks plus enough room for a parameter/RX-model
+    // frame and the module's immediate reply before the next radio frame.
+    if (s_last_mod_tx_us != 0 &&
+        (now - s_last_mod_tx_us) < BRIDGE_PING_IDLE_GAP_US) {
+        return false;
+    }
+    if (s_last_mod_rx_us != 0 &&
+        (now - s_last_mod_rx_us) < BRIDGE_PING_MOD_RX_QUIET_US) {
+        return false;
+    }
+    if (radio_active) {
+        if (!s_frame_period_valid) {
+            return false;
+        }
+        if (now + BRIDGE_DRIVER_RADIO_SLACK_US >
+            s_last_done_us + s_frame_period_us) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void bridge_try_module_queries(void)
 {
-    const int64_t now = esp_timer_get_time();
-    const bool radio_active =
+    int64_t now = esp_timer_get_time();
+    bool radio_active =
         s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
 
     crsf_driver_bridge_fc_msp_tick();
 
+    // Tell the module which model is active at boot, whenever the module
+    // becomes alive/resets, and when the ID changes (both monitor and CONFIG
+    // sessions). EdgeTX sends this before its initial device ping.
+    if (crsf_driver_bridge_model_id_pending() &&
+        bridge_driver_line_ready(now, radio_active)) {
+        if (crsf_driver_bridge_send_model_id()) {
+            s_last_mod_tx_us = esp_timer_get_time();
+        }
+    }
+
+    // CONFIG session helper traffic (UID/bind MSP, writes, parameter tree
+    // reads, RX Model ID lookup) is interleaved in the same gaps.
+    now = esp_timer_get_time();
+    radio_active =
+        s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
+    if (bridge_driver_line_ready(now, radio_active) &&
+        crsf_driver_bridge_send_pending(xTaskGetTickCount())) {
+        s_last_mod_tx_us = esp_timer_get_time();
+        return;
+    }
+
     // Forward an outstanding FC MSP request during an idle gap. Fetch
-    // requests precede the periodic ping/status queries but yield to the
-    // radio's own forwarded traffic.
+    // requests yield to the radio's own forwarded traffic and are disabled
+    // while a CONFIG session is active.
+    now = esp_timer_get_time();
+    radio_active =
+        s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
     if (crsf_driver_bridge_fc_msp_wants_request() &&
         bridge_fc_msp_line_ready(now, radio_active)) {
         if (crsf_driver_bridge_fc_msp_send_request()) {
@@ -538,6 +581,12 @@ static void bridge_try_module_queries(void)
         }
     }
 
+    now = esp_timer_get_time();
+    radio_active =
+        s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
+    crsf_status_t st;
+    crsf_driver_get_status_snapshot(&st);
+    const bool need_info = !st.query_completed;
     if (now >= s_next_ping_us && bridge_query_line_ready(now, radio_active)) {
         s_helper_reply_until_us = now + BRIDGE_PING_REPLY_WINDOW_US;
 
@@ -545,13 +594,21 @@ static void bridge_try_module_queries(void)
         // baud and parks on the right baud/inversion for just ~250 ms before
         // cycling again. When the radio is quiet (module powered up alone),
         // repeat the ping burst often enough to hit that window until the
-        // module answers once.
+        // module answers once. While device info is still missing on an
+        // active link, poll roughly once per radio slot like EdgeTX's ping.
         const bool module_known =
             s_module_reply_us != 0 &&
             (now - s_module_reply_us) < BRIDGE_PING_KNOWN_US;
         const bool wake = !radio_active && !module_known;
-        s_next_ping_us =
-            now + (wake ? BRIDGE_PING_WAKE_RETRY_US : BRIDGE_PING_PERIOD_US);
+        int64_t next;
+        if (wake) {
+            next = now + BRIDGE_PING_WAKE_RETRY_US;
+        } else if (need_info) {
+            next = now + BRIDGE_PING_INFO_RETRY_US;
+        } else {
+            next = now + BRIDGE_PING_PERIOD_US;
+        }
+        s_next_ping_us = next;
         const int count = wake ? BRIDGE_PING_WAKE_COUNT : 1;
         for (int i = 0; i < count; i++) {
             if (!crsf_driver_bridge_send_ping()) {
@@ -561,7 +618,11 @@ static void bridge_try_module_queries(void)
         s_last_mod_tx_us = esp_timer_get_time();
     }
 
-    if (now >= s_next_status_us && bridge_query_line_ready(now, radio_active)) {
+    now = esp_timer_get_time();
+    radio_active =
+        s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
+    if (!s_settings_active && now >= s_next_status_us &&
+        bridge_query_line_ready(now, radio_active)) {
         s_helper_reply_until_us = now + BRIDGE_PING_REPLY_WINDOW_US;
         s_next_status_us = now + BRIDGE_STATUS_PERIOD_US;
         if (crsf_driver_bridge_send_elrs_status_request()) {
@@ -612,11 +673,9 @@ static void bridge_task(void *arg)
         // least every 1 ms for timers and the reply window.
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
 
-        // Mode transition: RC forwarding <-> helper-owned CRSF settings.
-        // The physical UI and BLE have separate requests; only one owner is
-        // admitted by the critical-section arbiter below. Read the combined
-        // request and publish s_settings_active atomically so BLE config entry
-        // observes the bridge state without a check-then-act window.
+        // CONFIG session ownership (physical UI or BLE). It only gates
+        // helper configuration operations; RC forwarding and module telemetry
+        // keep running on the same bridge task throughout.
         bool settings_req;
         bool mode_changed;
         portENTER_CRITICAL(&s_mode_lock);
@@ -627,26 +686,9 @@ static void bridge_task(void *arg)
         }
         portEXIT_CRITICAL(&s_mode_lock);
         if (mode_changed) {
-            txq_clear();
-            parseq_clear();
-            s_acc_len = 0;
-            s_have_last = false;
-            s_period_samples = 0;
-            s_tx_enabled = false;
-            s_frame_period_valid = false;
-            s_window_start_us = 0;
-            s_window_end_us = 0;
-            s_next_tx_us = 0;
-            s_last_mod_tx_us = 0;
-            s_last_mod_rx_us = 0;
-            s_helper_reply_until_us = 0;
-            s_module_reply_us = 0;
-            // Let any in-flight module response finish before the first query.
-            s_next_ping_us = esp_timer_get_time() + 20000;
-            s_next_status_us = s_next_ping_us;
             crsf_driver_set_bridge_settings_mode(settings_req);
-            halfduplex_uart_flush_input();
-            s_last_step_tick = xTaskGetTickCount() - pdMS_TO_TICKS(100);
+            ESP_LOGI(TAG, "config session %s (RC forwarding continues)",
+                     settings_req ? "ON" : "OFF");
         }
 
         uint8_t frame[BRIDGE_FRAME_MAX];
@@ -656,30 +698,14 @@ static void bridge_task(void *arg)
             if (!v2_radio_link_poll_rx(frame, &len, &done_us)) {
                 break;
             }
-            if (!s_settings_active) {
-                radio_handle_frame(frame, len, done_us);
-            }
+            radio_handle_frame(frame, len, done_us);
         }
 
         drain_uart();
-        if (s_settings_active) {
-            // The bridge task owns the module UART; run the CRSF master
-            // scheduler at the configured frame period while RC is closed.
-            const TickType_t now_tick = xTaskGetTickCount();
-            const TickType_t period =
-                pdMS_TO_TICKS(crsf_driver_get_current_period_ms());
-            if ((TickType_t)(now_tick - s_last_step_tick) >= period) {
-                s_last_step_tick = now_tick;
-                crsf_driver_run_tx_step(now_tick);
-                (void)crsf_driver_poll_and_process_replies(xTaskGetTickCount());
-            }
-            crsf_driver_bridge_poll();
-        } else {
-            bridge_try_tx();
-            bridge_process_parseq();
-            bridge_try_module_queries();
-            crsf_driver_bridge_poll();
-        }
+        bridge_try_tx();
+        bridge_process_parseq();
+        crsf_driver_bridge_poll();
+        bridge_try_module_queries();
 
         const TickType_t now = xTaskGetTickCount();
         if (pdMS_TO_TICKS(now - last_log_ms) >= pdMS_TO_TICKS(3000)) {

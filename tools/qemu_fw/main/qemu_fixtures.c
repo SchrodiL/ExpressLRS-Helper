@@ -160,12 +160,13 @@ bool v2_bridge_settings_active(void) { return false; }
 esp_err_t v2_bridge_start(void) { return ESP_OK; }
 
 uint8_t crsf_driver_get_model_id(void) { return s_model_id; }
-void crsf_driver_send_model_id(uint8_t m) { s_model_id = m; }
+bool crsf_driver_send_model_id(uint8_t m) { s_model_id = m; return true; }
 void crsf_driver_set_listen_only(bool e) { (void)e; }
 bool crsf_driver_request_elrs_status(void) { return true; }
 bool crsf_driver_request_uid(void) { return true; }
 bool crsf_driver_set_bind_phrase(const char *p, size_t n) { (void)p; (void)n; return true; }
 bool crsf_driver_trigger_param_load(void) { return true; }
+bool crsf_driver_param_load_active(void) { return false; }
 
 bool crsf_driver_write_param(uint8_t d, uint8_t f, const uint8_t *v, size_t n)
 {

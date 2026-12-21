@@ -59,10 +59,12 @@ class ProtocolControllerTest {
         }
     }
 
-    private class Harness {
+    private class Harness(maxInFlight: Int = 1, pipelinedOpcodes: Set<Int> = emptySet()) {
         val scheduler = FakeScheduler()
         val transport = FakeTransport()
-        val controller = ProtocolController(transport, scheduler)
+        val controller = ProtocolController(
+            transport, scheduler, maxInFlight = maxInFlight, pipelinedOpcodes = pipelinedOpcodes
+        )
         val outcomes = ArrayList<RequestOutcome?>()
 
         fun request(opcode: Int, payload: ByteArray = ByteArray(0)): Int {
@@ -82,7 +84,7 @@ class ProtocolControllerTest {
     }
 
     /** Rebuild the logical frame that was handed to the transport, verifying chunk headers. */
-    private fun sentFrame(sent: FakeTransport.Sent): ByteArray {
+    private fun sentFrame(sent: FakeTransport.Sent, maxChunkTotal: Int = 20): ByteArray {
         val first = sent.chunks.first()
         val count = first[3].toInt() and 0xFF
         assertEquals(count, sent.chunks.size)
@@ -90,7 +92,7 @@ class ProtocolControllerTest {
         var frame: ByteArray? = null
         for (i in 0 until count) {
             val c = sent.chunks[i]
-            assertTrue(c.size in 5..20)
+            assertTrue(c.size in 5..maxChunkTotal)
             assertEquals(0xA5, c[0].toInt() and 0xFF)
             assertEquals(sent.msgId, c[1].toInt() and 0xFF)
             assertEquals(i, c[2].toInt() and 0xFF)
@@ -384,5 +386,210 @@ class ProtocolControllerTest {
             assertTrue(h.outcome(idx) is RequestOutcome.Success)
         }
         assertEquals(0, h.scheduler.pendingCount())
+    }
+
+    // ---- Pipelined requests and large chunks ----
+
+    private fun pipelinedHarness(maxInFlight: Int): Harness = Harness(maxInFlight)
+
+    @Test
+    fun pipelinedControllerFillsWindowAndMatchesOutOfOrderResponses() {
+        val h = pipelinedHarness(4)
+        h.transport.autoReply = true
+        val a = h.request(Opcodes.PING)
+        val b = h.request(Opcodes.GET_STATUS)
+        val c = h.request(Opcodes.GET_PARAM, byteArrayOf(0xEE.toByte(), 0, 0))
+        val d = h.request(Opcodes.GET_UID)
+        val e = h.request(Opcodes.PING, byteArrayOf(128.toByte()))
+
+        assertEquals(4, h.transport.sent.size)
+        assertEquals(4, h.controller.inFlightCount)
+        assertEquals(1, h.controller.queuedCount)
+        assertEquals(4, h.scheduler.pendingCount())
+
+        // Respond out of order (seq 3, 1, 4, 2); each completion frees a slot
+        // for the queued request and preserves per-request callbacks.
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PARAM_RESP, 3, byteArrayOf(7)))
+        assertTrue(h.outcome(c) is RequestOutcome.Success)
+        assertArrayEquals(byteArrayOf(7), (h.outcome(c) as RequestOutcome.Success).payload)
+        assertEquals(5, h.transport.sent.size) // E sent
+        assertEquals(4, h.controller.inFlightCount)
+        assertEquals(0, h.controller.queuedCount)
+
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 1, byteArrayOf(1, 1, 2, 3, 0x7F, 0, 0)))
+        assertTrue(h.outcome(a) is RequestOutcome.Success)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.GET_UID_RESP, 4, byteArrayOf(9, 8)))
+        assertTrue(h.outcome(d) is RequestOutcome.Success)
+        assertNull(h.outcomes[e])
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.STATUS, 2, byteArrayOf(1)))
+        assertTrue(h.outcome(b) is RequestOutcome.Success)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 5, byteArrayOf(1, 1, 2, 3, 0x7F, 0, 0)))
+        assertTrue(h.outcome(e) is RequestOutcome.Success)
+
+        assertEquals(0, h.controller.inFlightCount)
+        assertEquals(0, h.scheduler.pendingCount())
+        assertFalse(h.controller.isBusy)
+    }
+
+    @Test
+    fun pipelinedTimeoutFreesOnlyItsSlotAndIgnoresLateResponse() {
+        val h = Harness(maxInFlight = 2)
+        h.transport.autoReply = true
+        val a = h.request(Opcodes.PING)
+        val b = h.request(Opcodes.GET_STATUS)
+        val c = h.request(Opcodes.GET_UID)
+        val d = h.request(Opcodes.GET_PARAM, byteArrayOf(0xEE.toByte(), 0, 0))
+        assertEquals(2, h.transport.sent.size)
+        assertEquals(2, h.controller.inFlightCount)
+        assertEquals(2, h.controller.queuedCount)
+
+        h.scheduler.advanceBy(2_999)
+        // B succeeds just before A's timeout; C takes B's slot at t=2999.
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.STATUS, 2, byteArrayOf(1)))
+        assertTrue(h.outcome(b) is RequestOutcome.Success)
+        assertEquals(3, h.transport.sent.size)
+        assertEquals(2, h.controller.inFlightCount)
+
+        h.scheduler.advanceBy(1) // t=3000: A times out; C's timer (t=5999) stays armed
+        assertEquals(RequestOutcome.Failure(RequestOutcome.FailureReason.TIMEOUT), h.outcomes[a])
+        assertNull(h.outcomes[c])
+        assertEquals(4, h.transport.sent.size) // D takes A's slot
+        assertEquals(2, h.controller.inFlightCount)
+        assertEquals(0, h.controller.queuedCount)
+
+        // Late response for timed-out A must be ignored; C and D stay in flight.
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 1, byteArrayOf(1, 1, 2, 3, 0x7F, 0, 0)))
+        assertEquals(RequestOutcome.Failure(RequestOutcome.FailureReason.TIMEOUT), h.outcomes[a])
+        assertEquals(2, h.controller.inFlightCount)
+
+        // C's timer expires at t=5999 if unanswered; answer it in time.
+        h.scheduler.advanceBy(2_998)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.GET_UID_RESP, 3, byteArrayOf(4, 5)))
+        assertTrue(h.outcome(c) is RequestOutcome.Success)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PARAM_RESP, 4, byteArrayOf(6)))
+        assertTrue(h.outcome(d) is RequestOutcome.Success)
+        assertEquals(0, h.controller.inFlightCount)
+        assertEquals(0, h.scheduler.pendingCount())
+        assertFalse(h.controller.isBusy)
+    }
+
+    @Test
+    fun pipelinedDisconnectFailsInFlightAndQueuedAndResetsCounters() {
+        val h = Harness(maxInFlight = 3)
+        h.transport.autoReply = true
+        val outcomes = (0 until 5).map { h.request(Opcodes.PING) }
+        assertEquals(3, h.transport.sent.size)
+        assertEquals(3, h.controller.inFlightCount)
+        assertEquals(2, h.controller.queuedCount)
+
+        h.controller.onDisconnected()
+        for (idx in outcomes) {
+            assertEquals(RequestOutcome.Failure(RequestOutcome.FailureReason.DISCONNECTED), h.outcomes[idx])
+        }
+        assertEquals(0, h.controller.inFlightCount)
+        assertEquals(0, h.scheduler.pendingCount())
+        assertFalse(h.controller.isBusy)
+
+        val next = h.request(Opcodes.PING)
+        assertEquals(4, h.transport.sent.size)
+        assertEquals(1, h.transport.sent[3].msgId)
+        assertEquals(1, FrameCodec.decode(sentFrame(h.transport.sent[3]))!!.seq)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 1, byteArrayOf(1, 1, 2, 3, 0x7F, 0, 0)))
+        assertTrue(h.outcome(next) is RequestOutcome.Success)
+    }
+
+    @Test
+    fun pipelinedOpcodesKeepOtherRequestsStrictlySerialized() {
+        val h = Harness(maxInFlight = 4, pipelinedOpcodes = setOf(Opcodes.GET_PARAM))
+        h.transport.autoReply = true
+        val status = h.request(Opcodes.GET_STATUS)
+        val p1 = h.request(Opcodes.GET_PARAM, byteArrayOf(0xEE.toByte(), 0, 1))
+        val p2 = h.request(Opcodes.GET_PARAM, byteArrayOf(0xEE.toByte(), 0, 2))
+        // GET_STATUS is exclusive: it is sent alone and blocks the queue behind it.
+        assertEquals(1, h.transport.sent.size)
+        assertEquals(1, h.controller.inFlightCount)
+        assertEquals(2, h.controller.queuedCount)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.STATUS, 1, byteArrayOf(1)))
+        assertTrue(h.outcome(status) is RequestOutcome.Success)
+        // Both GET_PARAM requests now overlap in the pipeline window.
+        assertEquals(3, h.transport.sent.size)
+        assertEquals(2, h.controller.inFlightCount)
+
+        // A non-pipelined request waits until every in-flight GET_PARAM completes.
+        val exit = h.request(Opcodes.EXIT_CONFIG)
+        assertEquals(3, h.transport.sent.size)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PARAM_RESP, 2, byteArrayOf(0)))
+        assertEquals(3, h.transport.sent.size)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PARAM_RESP, 3, byteArrayOf(0)))
+        assertEquals(4, h.transport.sent.size)
+        val exitFrame = FrameCodec.decode(sentFrame(h.transport.sent[3]))!!
+        assertEquals(Opcodes.EXIT_CONFIG, exitFrame.opcode)
+        assertEquals(4, exitFrame.seq)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.CONFIG_EXIT_RESP, 4, byteArrayOf(0)))
+        assertTrue(h.outcome(p1) is RequestOutcome.Success)
+        assertTrue(h.outcome(p2) is RequestOutcome.Success)
+        assertTrue(h.outcome(exit) is RequestOutcome.Success)
+        assertEquals(0, h.scheduler.pendingCount())
+    }
+
+    @Test
+    fun seqWrapSkipsAHeldSequenceStillInFlight() {
+        val h = Harness(maxInFlight = ProtocolConstants.MAX_MSG_ID)
+        h.transport.autoReply = true
+        val first = (1..ProtocolConstants.MAX_MSG_ID).map { h.request(Opcodes.PING) }
+        assertEquals(ProtocolConstants.MAX_MSG_ID, h.transport.sent.size)
+        val extra = h.request(Opcodes.GET_STATUS)
+        // Every sequence 1..255 is live, so the wrapped request must wait.
+        assertEquals(ProtocolConstants.MAX_MSG_ID, h.transport.sent.size)
+        assertEquals(1, h.controller.queuedCount)
+        // Free seq 5; the waiting request takes that slot instead of overwriting it.
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 5, byteArrayOf(1, 1, 2, 3, 0x7F, 0, 0)))
+        assertTrue(h.outcome(first[4]) is RequestOutcome.Success)
+        assertEquals(ProtocolConstants.MAX_MSG_ID + 1, h.transport.sent.size)
+        val extraFrame = FrameCodec.decode(sentFrame(h.transport.sent.last()))!!
+        assertEquals(Opcodes.GET_STATUS, extraFrame.opcode)
+        assertEquals(5, extraFrame.seq)
+
+        for (i in first.indices) {
+            if (i == 4) continue
+            h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, i + 1, byteArrayOf(1, 1, 2, 3, 0x7F, 0, 0)))
+        }
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.STATUS, 5, byteArrayOf(1)))
+        for (outcome in first) assertTrue(h.outcome(outcome) is RequestOutcome.Success)
+        assertTrue(h.outcome(extra) is RequestOutcome.Success)
+        assertEquals(0, h.scheduler.pendingCount())
+        assertFalse(h.controller.isBusy)
+    }
+
+    @Test
+    fun negotiatedChunkDataMaxSplitsFramesIntoLargeChunks() {
+        val h = Harness()
+        h.transport.autoReply = true
+        assertEquals(16, h.controller.chunkDataMax)
+        h.controller.chunkDataMax = 128
+        assertEquals(128, h.controller.chunkDataMax)
+        h.controller.chunkDataMax = 999
+        assertEquals(128, h.controller.chunkDataMax)
+
+        // 300-byte payload -> 307-byte frame -> ceil(307/128) = 3 chunks.
+        val payload = ByteArray(300) { i -> (i xor 0x5A).toByte() }
+        val idx = h.request(Opcodes.WRITE_PARAM, payload)
+        val sent = h.transport.sent[0]
+        assertEquals(3, sent.chunks.size)
+        assertEquals(3, sent.chunks[0][3].toInt() and 0xFF)
+        assertEquals(listOf(132, 132, 55), sent.chunks.map { it.size })
+        val frame = sentFrame(sent, ProtocolConstants.CHUNK_MAX_TOTAL)
+        assertEquals(307, frame.size)
+        val decoded = FrameCodec.decode(frame)!!
+        assertArrayEquals(payload, decoded.payload)
+
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.WRITE_RESP, 1, byteArrayOf(0)))
+        assertTrue(h.outcome(idx) is RequestOutcome.Success)
+
+        // Values below 1 are clamped, and resetting back to 16 restores legacy chunks.
+        h.controller.chunkDataMax = 0
+        assertEquals(1, h.controller.chunkDataMax)
+        h.controller.chunkDataMax = 16
+        assertEquals(16, h.controller.chunkDataMax)
     }
 }

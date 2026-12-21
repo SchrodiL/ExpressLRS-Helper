@@ -101,6 +101,7 @@ BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t wait)
 /* ------------------------------------------------------------ esp shims */
 
 void *heap_caps_malloc(size_t n, int caps) { (void)caps; return malloc(n); }
+void heap_caps_free(void *p) { free(p); }
 void esp_restart(void) {}
 void halfduplex_uart_set_baudrate(uint32_t b) { (void)b; }
 bool halfduplex_uart_get_inverted(void) { return true; }
@@ -433,12 +434,13 @@ void v2_bridge_ota_exit(void) { s_ota_claimed = false; }
 bool v2_bridge_ota_active(void) { return s_ota_claimed; }
 bool v2_bridge_settings_active(void) { return false; }
 uint8_t crsf_driver_get_model_id(void) { return s_model_id; }
-void crsf_driver_send_model_id(uint8_t m) { s_model_id = m; }
+bool crsf_driver_send_model_id(uint8_t m) { s_model_id = m; return true; }
 void crsf_driver_set_listen_only(bool e) { (void)e; }
 bool crsf_driver_request_elrs_status(void) { return true; }
 bool crsf_driver_request_uid(void) { return true; }
 bool crsf_driver_set_bind_phrase(const char *p, size_t n) { (void)p; (void)n; return true; }
 bool crsf_driver_trigger_param_load(void) { return true; }
+bool crsf_driver_param_load_active(void) { return false; }
 bool crsf_driver_write_param(uint8_t d, uint8_t f, const uint8_t *v, size_t n)
 {
     crsf_param_field_t field;

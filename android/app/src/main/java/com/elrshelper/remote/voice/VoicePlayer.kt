@@ -101,13 +101,20 @@ class VoicePlayer(context: Context) {
             } catch (_: Exception) {
             }
         }
-        if (cur != null && cur.maxDurationMs > 0L && cur.repeatIndex + 1 < cur.repeatTotal) {
-            val now = SystemClock.elapsedRealtime()
-            val remaining = cur.windowStartMs + cur.maxDurationMs - now
+        if (cur != null && cur.repeatIndex + 1 < cur.repeatTotal) {
             val dur = durationByRes[cur.resId] ?: DEFAULT_DURATION_MS
             val soundId = soundIdByRes[cur.resId]
-            // Only repeat when a full clip still fits in the configured window.
-            if (remaining >= dur && soundId != null && cur.resId in loadedRes) {
+            // Alerts stop repeating once their condition recovers; mode
+            // announcements (maxDurationMs > 0) must still fit a full clip in
+            // their window, while alert repeats (maxDurationMs == 0) only use
+            // repeatTotal.
+            val conditionActive = !cur.isAlert || shouldPlayAlert?.invoke(cur.alertId ?: "") != false
+            val windowOk = if (cur.maxDurationMs > 0L) {
+                cur.windowStartMs + cur.maxDurationMs - SystemClock.elapsedRealtime() >= dur
+            } else {
+                true
+            }
+            if (conditionActive && windowOk && soundId != null && cur.resId in loadedRes) {
                 val streamId = try {
                     soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
                 } catch (_: Exception) {
@@ -156,8 +163,11 @@ class VoicePlayer(context: Context) {
         }
     }
 
-    /** Request playback of one fixed clip, subject to mute/priority rules. */
-    fun play(clip: VoiceClip) {
+    /**
+     * Request playback of one fixed clip, subject to mute/priority rules.
+     * [repeatCount] repeats the clip back-to-back (used by SINGLE-mode alerts).
+     */
+    fun play(clip: VoiceClip, repeatCount: Int = 1) {
         if (released || isMuted) return
         if (clip.isAlert && shouldPlayAlert?.invoke(clip.id) == false) return
         if (current?.fixedClip == clip) return
@@ -171,15 +181,17 @@ class VoicePlayer(context: Context) {
                 order = order++,
                 isAlert = clip.isAlert,
                 alertId = if (clip.isAlert) clip.id else null,
-                fixedClip = clip
+                fixedClip = clip,
+                repeatTotal = repeatCount.coerceIn(1, MAX_REPEAT_COUNT),
+                maxDurationMs = 0L
             )
         )
     }
 
     /** Play an AlertEngine alert ID if it maps to an alert clip. */
-    fun playAlertId(alertId: String): Boolean {
+    fun playAlertId(alertId: String, repeatCount: Int = 1): Boolean {
         val clip = VoiceClip.forAlertId(alertId) ?: return false
-        play(clip)
+        play(clip, repeatCount)
         return true
     }
 
@@ -417,5 +429,6 @@ class VoicePlayer(context: Context) {
         private const val DEFAULT_DURATION_MS = 3_000L
         private const val MODE_PRIORITY = 10
         private const val MAX_MODE_QUEUE = 16
+        private const val MAX_REPEAT_COUNT = 10
     }
 }

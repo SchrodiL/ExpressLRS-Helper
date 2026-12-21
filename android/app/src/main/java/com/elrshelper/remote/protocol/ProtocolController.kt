@@ -41,15 +41,24 @@ sealed class RequestOutcome {
 }
 
 /**
- * Serializes protocol requests over the chunk transport:
- *  - one outstanding request at a time, FIFO queue for the rest
+ * Multiplexes protocol requests over the chunk transport:
+ *  - up to [maxInFlight] requests may be written and awaiting responses at once
+ *    (responses are matched by their echoed seq; default 1 keeps strict
+ *    request/response serialization for callers that need it). When
+ *    [pipelinedOpcodes] is non-empty, only those opcodes may overlap with other
+ *    in-flight requests; all other requests wait until the pipeline is empty.
+ *    An empty set allows any opcode to use the window.
+ *  - a wrapped seq never reuses a slot that is still in flight; if every seq is
+ *    busy the queued request waits for one to complete or time out
  *  - sequence and msg_id counters wrap 1..255 (0 is reserved for events)
  *  - response must echo seq and carry opcode == request | 0x80; a matching
  *    response is accepted even if its write callback is still pending (the
  *    firmware can answer before Android reports the last chunk written)
  *  - the next request's transport write waits for the previous write callback
  *    so transports with a single active send (BleClient) never reject it
- *  - 3 s timeout after the last chunk was written
+ *  - 3 s timeout per request after its last chunk was written
+ *  - outgoing frames use [chunkDataMax] data bytes per chunk (16 by default,
+ *    up to 128 after large-chunk negotiation with the firmware)
  *  - bad/invalid response frames are ignored
  *
  * All methods and callbacks must run on the same (main) thread.
@@ -57,7 +66,9 @@ sealed class RequestOutcome {
 class ProtocolController(
     private val transport: FrameTransport,
     private val scheduler: ProtocolScheduler,
-    private val requestTimeoutMs: Long = ProtocolConstants.DEFAULT_REQUEST_TIMEOUT_MS
+    private val requestTimeoutMs: Long = ProtocolConstants.DEFAULT_REQUEST_TIMEOUT_MS,
+    maxInFlight: Int = 1,
+    private val pipelinedOpcodes: Set<Int> = emptySet()
 ) {
     private data class Pending(
         val opcode: Int,
@@ -73,16 +84,24 @@ class ProtocolController(
         var timeout: Cancellable? = null
     }
 
+    private val maxInFlight: Int = maxInFlight.coerceIn(1, ProtocolConstants.MAX_MSG_ID)
     private val queue = ArrayDeque<Pending>()
-    private var inFlight: InFlight? = null
+    private val inFlight = LinkedHashMap<Int, InFlight>()
     /** Token of the frame currently being written by the transport, until onSent runs. */
     private var transportSend: Any? = null
     private var nextSeq = 1
     private var nextMsgId = 1
     private var generation = 0
 
-    val isBusy: Boolean get() = inFlight != null || queue.isNotEmpty()
-    val inFlightOpcode: Int? get() = inFlight?.pending?.opcode
+    /** Chunk payload size used for outgoing frames; default 16 (legacy). */
+    var chunkDataMax: Int = ProtocolConstants.CHUNK_MAX_DATA
+        set(value) {
+            field = value.coerceIn(1, ProtocolConstants.CHUNK_MAX_DATA_LARGE)
+        }
+
+    val isBusy: Boolean get() = inFlight.isNotEmpty() || queue.isNotEmpty()
+    val inFlightOpcode: Int? get() = inFlight.values.lastOrNull()?.pending?.opcode
+    val inFlightCount: Int get() = inFlight.size
     val queuedCount: Int get() = queue.size
 
     /** Enqueue a request. [callback] is invoked exactly once (unless disconnected). */
@@ -94,29 +113,28 @@ class ProtocolController(
     /** Feed one reassembled frame received on the Response characteristic. */
     fun onResponseFrame(frameBytes: ByteArray) {
         val frame = FrameCodec.decode(frameBytes) ?: return
-        val current = inFlight ?: return
-        if (frame.seq != current.seq) return
+        val current = inFlight[frame.seq] ?: return
         if (frame.opcode != Opcodes.responseFor(current.pending.opcode)) return
+        inFlight.remove(frame.seq)
         current.timeout?.cancel()
         current.timeout = null
-        inFlight = null
         val pending = current.pending
         val seq = current.seq
         pending.callback(RequestOutcome.Success(frame.opcode, seq, frame.payload))
         pump()
     }
 
-    /** Fail the in-flight request and everything queued; resets counters for the next connection. */
+    /** Fail every in-flight and queued request; resets counters for the next connection. */
     fun onDisconnected() {
         generation++
-        val current = inFlight
+        val currentList = inFlight.values.toList()
         val queued = queue.toList()
         queue.clear()
-        inFlight = null
+        inFlight.clear()
         transportSend = null
         nextSeq = 1
         nextMsgId = 1
-        if (current != null) {
+        for (current in currentList) {
             current.timeout?.cancel()
             current.timeout = null
             current.pending.callback(RequestOutcome.Failure(RequestOutcome.FailureReason.DISCONNECTED))
@@ -126,18 +144,37 @@ class ProtocolController(
         }
     }
 
+    private fun canOverlapWithInFlight(opcode: Int): Boolean {
+        if (inFlight.isEmpty()) return true
+        if (pipelinedOpcodes.isEmpty()) return true
+        if (opcode !in pipelinedOpcodes) return false
+        return inFlight.values.all { it.pending.opcode in pipelinedOpcodes }
+    }
+
     private fun pump() {
-        if (inFlight != null || transportSend != null) return
-        val pending = queue.removeFirstOrNull() ?: return
-        val seq = nextSeq
-        nextSeq = if (nextSeq >= 255) 1 else nextSeq + 1
+        if (transportSend != null || inFlight.size >= maxInFlight) return
+        val pending = queue.firstOrNull() ?: return
+        if (!canOverlapWithInFlight(pending.opcode)) return
+
+        // Find a free sequence number; 1..255 with 0 reserved for events. A
+        // wrapped seq must not overwrite an older request that is still live.
+        var seq = nextSeq
+        var tries = 0
+        while (inFlight.containsKey(seq) && tries < ProtocolConstants.MAX_MSG_ID) {
+            seq = if (seq >= ProtocolConstants.MAX_MSG_ID) 1 else seq + 1
+            tries++
+        }
+        if (inFlight.containsKey(seq)) return
+        nextSeq = if (seq >= ProtocolConstants.MAX_MSG_ID) 1 else seq + 1
+        queue.removeFirst()
+
         val msgId = nextMsgId
         nextMsgId = if (nextMsgId >= 255) 1 else nextMsgId + 1
 
         val frame = FrameCodec.encode(pending.opcode, seq, pending.payload)
-        val chunks = ChunkCodec.split(frame, msgId)
+        val chunks = ChunkCodec.split(frame, msgId, chunkDataMax)
         val current = InFlight(pending, seq, msgId)
-        inFlight = current
+        inFlight[seq] = current
         val myGeneration = generation
         val sendToken = Any()
         transportSend = sendToken
@@ -151,7 +188,7 @@ class ProtocolController(
                 pump()
                 return@sendFrame
             }
-            if (inFlight !== current) {
+            if (inFlight[seq] !== current) {
                 // A matching response already completed this request before the
                 // transport reported the last chunk written. The write slot is
                 // free now, so start the next queued request.
@@ -159,18 +196,19 @@ class ProtocolController(
                 return@sendFrame
             }
             if (!ok) {
-                inFlight = null
+                inFlight.remove(seq)
                 pending.callback(RequestOutcome.Failure(RequestOutcome.FailureReason.SEND_FAILED))
                 pump()
                 return@sendFrame
             }
             current.timeout = scheduler.postDelayed(requestTimeoutMs) {
-                if (myGeneration != generation || inFlight !== current) return@postDelayed
-                inFlight = null
+                if (myGeneration != generation || inFlight[seq] !== current) return@postDelayed
+                inFlight.remove(seq)
                 current.timeout = null
                 pending.callback(RequestOutcome.Failure(RequestOutcome.FailureReason.TIMEOUT))
                 pump()
             }
+            pump()
         }
     }
 }

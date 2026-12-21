@@ -198,12 +198,19 @@ bool ble_frame_decode(const uint8_t *buf, size_t len, ble_frame_t *out)
 /* Chunk transport                                                           */
 /* ------------------------------------------------------------------------- */
 
-size_t ble_chunk_count_for_frame(size_t frame_len)
+size_t ble_chunk_count_for_frame_ex(size_t frame_len, size_t data_max)
 {
-    if (frame_len == 0 || frame_len > BLE_PROTO_MAX_FRAME) {
+    if (frame_len == 0 || frame_len > BLE_PROTO_MAX_FRAME ||
+        data_max == 0 || data_max > BLE_CHUNK_DATA_MAX_LARGE) {
         return 0;
     }
-    return (frame_len + BLE_CHUNK_DATA_MAX - 1) / BLE_CHUNK_DATA_MAX;
+    const size_t count = (frame_len + data_max - 1) / data_max;
+    return count > BLE_CHUNK_MAX_COUNT ? 0 : count;
+}
+
+size_t ble_chunk_count_for_frame(size_t frame_len)
+{
+    return ble_chunk_count_for_frame_ex(frame_len, BLE_CHUNK_DATA_MAX);
 }
 
 size_t ble_chunk_encode(uint8_t msg_id, uint8_t index, uint8_t count,
@@ -211,7 +218,7 @@ size_t ble_chunk_encode(uint8_t msg_id, uint8_t index, uint8_t count,
                         uint8_t *out, size_t out_cap)
 {
     if (!out || msg_id == 0 || count == 0 || count > BLE_CHUNK_MAX_COUNT ||
-        index >= count || data_len > BLE_CHUNK_DATA_MAX ||
+        index >= count || data_len > BLE_CHUNK_DATA_MAX_LARGE ||
         (data_len > 0 && !data)) {
         return 0;
     }
@@ -231,7 +238,7 @@ size_t ble_chunk_encode(uint8_t msg_id, uint8_t index, uint8_t count,
 
 bool ble_chunk_decode(const uint8_t *chunk, size_t len, ble_chunk_t *out)
 {
-    if (!chunk || !out || len < BLE_CHUNK_HEADER_LEN || len > BLE_CHUNK_MAX_LEN) {
+    if (!chunk || !out || len < BLE_CHUNK_HEADER_LEN || len > BLE_CHUNK_MAX_LEN_LARGE) {
         return false;
     }
     if (chunk[0] != BLE_CHUNK_MARKER) {
@@ -268,6 +275,7 @@ void ble_reassembler_reset(ble_reassembler_t *r)
     r->msg_id = 0;
     r->count = 0;
     r->received_mask = 0;
+    r->staged_len = 0;
     r->len = 0;
 }
 
@@ -278,11 +286,8 @@ ble_reasm_result_t ble_reassembler_feed(ble_reassembler_t *r,
     if (!r || !chunk || !ble_chunk_decode(chunk, chunk_len, &c)) {
         return BLE_REASM_IGNORED;
     }
-    if (c.count > BLE_CHUNK_MAX_COUNT) {
-        return BLE_REASM_IGNORED;
-    }
-    const size_t offset = (size_t)c.index * BLE_CHUNK_DATA_MAX;
-    if (offset + c.data_len > BLE_PROTO_MAX_FRAME) {
+    if (c.count > BLE_CHUNK_MAX_COUNT ||
+        c.data_len > BLE_CHUNK_DATA_MAX_LARGE) {
         return BLE_REASM_IGNORED;
     }
 
@@ -293,6 +298,7 @@ ble_reasm_result_t ble_reassembler_feed(ble_reassembler_t *r,
         r->msg_id = c.msg_id;
         r->count = c.count;
         r->received_mask = 0;
+        r->staged_len = 0;
         r->len = 0;
     }
 
@@ -300,30 +306,46 @@ ble_reasm_result_t ble_reassembler_feed(ble_reassembler_t *r,
     if (r->received_mask & bit) {
         return BLE_REASM_IGNORED; /* duplicate chunk index */
     }
-
-    if (c.data_len > 0) {
-        memcpy(&r->buf[offset], c.data, c.data_len);
+    if ((size_t)r->staged_len + c.data_len > BLE_PROTO_MAX_FRAME) {
+        return BLE_REASM_IGNORED; /* total payload exceeds the frame limit */
     }
+
+    r->chunk_off[c.index] = r->staged_len;
     r->chunk_len[c.index] = c.data_len;
+    if (c.data_len > 0) {
+        memcpy(&r->staging[r->staged_len], c.data, c.data_len);
+    }
+    r->staged_len = (uint16_t)(r->staged_len + c.data_len);
     r->received_mask |= bit;
 
     const uint32_t needed =
-        (c.count == 32) ? 0xFFFFFFFFu : ((uint32_t)1u << c.count) - 1u;
-    if ((r->received_mask & needed) == needed) {
-        size_t total = 0;
-        for (uint8_t i = 0; i < c.count; i++) {
-            total += r->chunk_len[i];
-        }
-        if (total > BLE_PROTO_MAX_FRAME) {
+        (c.count == 32u) ? 0xFFFFFFFFu : (((uint32_t)1u << c.count) - 1u);
+    if (r->received_mask != needed) {
+        return BLE_REASM_PROGRESS;
+    }
+
+    /* Chunks may arrive out of order and the last chunk of a frame may be
+     * shorter, so concatenate them by chunk index on completion. */
+    size_t pos = 0;
+    for (uint8_t i = 0; i < c.count; i++) {
+        const size_t clen = r->chunk_len[i];
+        if (pos + clen > BLE_PROTO_MAX_FRAME) {
             r->active = false;
             r->len = 0;
             return BLE_REASM_IGNORED;
         }
-        r->len = (uint16_t)total;
-        r->active = false;
-        return BLE_REASM_COMPLETE;
+        if (clen > 0) {
+            memcpy(&r->buf[pos], &r->staging[r->chunk_off[i]], clen);
+            pos += clen;
+        }
     }
-    return BLE_REASM_PROGRESS;
+    /* Leave the completed frame in r->buf/r->len for the caller, but become
+     * idle so the next frame can start even if it reuses msg_id/count. */
+    r->len = (uint16_t)pos;
+    r->active = false;
+    r->received_mask = 0;
+    r->staged_len = 0;
+    return BLE_REASM_COMPLETE;
 }
 
 void ble_msg_id_init(ble_msg_id_t *id)

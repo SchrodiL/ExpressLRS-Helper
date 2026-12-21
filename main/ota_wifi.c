@@ -13,16 +13,24 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_defaults.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
+
+#include "ble_app.h"
+#include "v2_ui.h"
 
 static const char *TAG = "ota_wifi";
 
 static bool s_inited;
 static bool s_running;
+static bool s_handler_registered;
+static bool s_ble_suspended;
 static volatile bool s_dns_started;
 static volatile bool s_dns_stop;
+static volatile bool s_accept_ap_events;
 static esp_netif_t *s_netif;
 static httpd_handle_t s_httpd;
 
@@ -115,54 +123,6 @@ static void dns_task(void *arg)
 	vTaskDelete(NULL);
 }
 
-// One-shot check that the hijack answers: query our own AP address through
-// the socket stack and look for the A record we are supposed to return.
-static void dns_selftest_task(void *arg)
-{
-	(void)arg;
-	vTaskDelay(pdMS_TO_TICKS(1500));
-	int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-	if (s < 0) {
-		ESP_LOGE(TAG, "dns selftest: socket errno %d", errno);
-		vTaskDelete(NULL);
-		return;
-	}
-	static const uint8_t q[] = {
-		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x0b, 'e', 'l', 'r', 's', '-', 'h', 'e', 'l', 'p', 'e', 'r',
-		0x05, 'l', 'o', 'c', 'a', 'l', 0x00, 0x00, 0x01, 0x00, 0x01,
-	};
-	struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(53) };
-	esp_netif_str_to_ip4(OTA_WIFI_ADDR, (esp_ip4_addr_t *)&dst.sin_addr);
-	bool ok = false;
-	for (int tries = 0; tries < 3 && !ok; tries++) {
-		sendto(s, q, sizeof(q), 0, (struct sockaddr *)&dst, sizeof(dst));
-		fd_set rfds;
-		FD_ZERO(&rfds);
-		FD_SET(s, &rfds);
-		struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-		if (select(s + 1, &rfds, NULL, NULL, &tv) > 0) {
-			uint8_t rbuf[256];
-			struct sockaddr_in src;
-			socklen_t slen = sizeof(src);
-			int n = recvfrom(s, rbuf, sizeof(rbuf), 0,
-			                 (struct sockaddr *)&src, &slen);
-			if (n >= 16 && (rbuf[2] & 0x80) &&
-			    ((rbuf[6] << 8) | rbuf[7]) >= 1 &&
-			    rbuf[n - 4] == 10 && rbuf[n - 3] == 0 &&
-			    rbuf[n - 2] == 0 && rbuf[n - 1] == 1) {
-				ok = true;
-			}
-		}
-		if (!ok) {
-			vTaskDelay(pdMS_TO_TICKS(500));
-		}
-	}
-	ESP_LOGI(TAG, "dns selftest %s", ok ? "ok (10.0.0.1)" : "FAILED");
-	close(s);
-	vTaskDelete(NULL);
-}
-
 // The AP netif comes up on the IDF default 192.168.4.1; move it to the
 // short module-style address once the interface is up, then restart the
 // DHCP server so its lease pool matches the new subnet. Doing this before
@@ -173,7 +133,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
 {
 	(void)arg;
 	(void)data;
-	if (base != WIFI_EVENT || id != WIFI_EVENT_AP_START || !s_netif) {
+	if (base != WIFI_EVENT || id != WIFI_EVENT_AP_START || !s_netif ||
+	    !s_accept_ap_events) {
 		return;
 	}
 	esp_netif_ip_info_t ip = {0};
@@ -185,14 +146,36 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
 	esp_err_t herr = esp_netif_dhcps_start(s_netif);
 	ESP_LOGI(TAG, "AP address %s (%s), dhcps %s", OTA_WIFI_ADDR,
 	         esp_err_to_name(err), esp_err_to_name(herr));
+}
+
+static bool start_dns_task(void)
+{
+	if (s_dns_started) {
+		return true;
+	}
+	s_dns_stop = false;
+	s_dns_started = true;
+	if (xTaskCreate(dns_task, "dns", 3072, NULL, 3, NULL) != pdPASS) {
+		s_dns_started = false;
+		ESP_LOGE(TAG, "dns task create failed");
+		return false;
+	}
+	return true;
+}
+
+static void stop_dns_task(void)
+{
 	if (!s_dns_started) {
-		s_dns_stop = false;
-		s_dns_started = true;
-		if (xTaskCreate(dns_task, "dns", 3072, NULL, 3, NULL) == pdPASS) {
-			xTaskCreate(dns_selftest_task, "dns_test", 3072, NULL, 2, NULL);
-		} else {
-			s_dns_started = false;
-		}
+		return;
+	}
+	// Retire the DNS task and release its stack/socket. It notices the stop
+	// flag within one 100 ms socket timeout.
+	s_dns_stop = true;
+	for (int i = 0; i < 25 && s_dns_started; i++) {
+		vTaskDelay(pdMS_TO_TICKS(10));
+	}
+	if (s_dns_started) {
+		ESP_LOGW(TAG, "dns task did not stop in time");
 	}
 }
 
@@ -462,10 +445,40 @@ static const httpd_uri_t s_uri_probes[] = {
 	{ .uri = "/redirect", .method = HTTP_GET, .handler = page_get },
 };
 
+// Create the AP netif without the IDF helper's assert(netif): an allocation
+// failure must return false and keep the UI alive, not panic the device.
+static esp_err_t create_ap_netif(void)
+{
+	if (s_netif) {
+		return ESP_OK;
+	}
+	esp_netif_config_t cfg = ESP_NETIF_DEFAULT_WIFI_AP();
+	esp_netif_t *netif = esp_netif_new(&cfg);
+	if (!netif) {
+		ESP_LOGE(TAG, "AP netif allocation failed (heap %lu)",
+		         (unsigned long)esp_get_free_heap_size());
+		return ESP_ERR_NO_MEM;
+	}
+	esp_err_t err = esp_netif_attach_wifi_ap(netif);
+	if (err != ESP_OK) {
+		ESP_LOGE(TAG, "attach wifi ap: %s", esp_err_to_name(err));
+		esp_netif_destroy(netif);
+		return err;
+	}
+	err = esp_wifi_set_default_wifi_ap_handlers();
+	if (err != ESP_OK) {
+		ESP_LOGE(TAG, "default ap handlers: %s", esp_err_to_name(err));
+		esp_netif_destroy_default_wifi(netif);
+		return err;
+	}
+	s_netif = netif;
+	return ESP_OK;
+}
+
 static esp_err_t wifi_init_once(void)
 {
 	esp_err_t err = esp_netif_init();
-	if (err != ESP_OK) {
+	if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
 		ESP_LOGE(TAG, "esp_netif_init: %s", esp_err_to_name(err));
 		return err;
 	}
@@ -476,33 +489,69 @@ static esp_err_t wifi_init_once(void)
 		return err;
 	}
 
-	s_netif = esp_netif_create_default_wifi_ap();
-	if (!s_netif) {
-		ESP_LOGE(TAG, "AP netif creation failed");
-		return ESP_FAIL;
+	err = create_ap_netif();
+	if (err != ESP_OK) {
+		return err;
 	}
 
 	wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
 	err = esp_wifi_init(&cfg);
 	if (err != ESP_OK) {
-		ESP_LOGE(TAG, "esp_wifi_init: %s", esp_err_to_name(err));
+		ESP_LOGE(TAG, "esp_wifi_init: %s (heap %lu)", esp_err_to_name(err),
+		         (unsigned long)esp_get_free_heap_size());
 		return err;
 	}
 	err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
 	if (err != ESP_OK) {
 		ESP_LOGE(TAG, "wifi storage: %s", esp_err_to_name(err));
+		esp_wifi_deinit();
 		return err;
 	}
 
-	esp_err_t herr = esp_event_handler_register(
-	    WIFI_EVENT, WIFI_EVENT_AP_START, wifi_event_handler, NULL);
-	if (herr != ESP_OK) {
-		ESP_LOGE(TAG, "event handler: %s", esp_err_to_name(herr));
-		return herr;
+	if (!s_handler_registered) {
+		esp_err_t herr = esp_event_handler_register(
+		    WIFI_EVENT, WIFI_EVENT_AP_START, wifi_event_handler, NULL);
+		if (herr != ESP_OK) {
+			ESP_LOGE(TAG, "event handler: %s", esp_err_to_name(herr));
+			esp_wifi_deinit();
+			return herr;
+		}
+		s_handler_registered = true;
 	}
 
 	s_inited = true;
 	return ESP_OK;
+}
+
+// Fully stop the hotspot and release the WiFi driver's buffers/tasks so the
+// heap is available again for BLE and the UI background. The netif and lwIP
+// are kept across sessions (lwIP has no deinit path); the netif is reused by
+// the next ota_wifi_start().
+static void wifi_teardown(void)
+{
+	if (s_httpd) {
+		httpd_stop(s_httpd);
+		s_httpd = NULL;
+	}
+	s_accept_ap_events = false;
+	stop_dns_task();
+	if (s_inited) {
+		esp_err_t err = esp_wifi_stop();
+		if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED) {
+			ESP_LOGW(TAG, "esp_wifi_stop: %s", esp_err_to_name(err));
+		}
+		err = esp_wifi_deinit();
+		if (err != ESP_OK) {
+			ESP_LOGW(TAG, "esp_wifi_deinit: %s", esp_err_to_name(err));
+		}
+		s_inited = false;
+	}
+	s_running = false;
+	ota_set_busy(false);
+	s_done = false;
+	s_failed = false;
+	s_written = 0;
+	s_total = 0;
 }
 
 bool ota_wifi_start(void)
@@ -510,8 +559,29 @@ bool ota_wifi_start(void)
 	if (s_running) {
 		return true;
 	}
-	if (!s_inited && wifi_init_once() != ESP_OK) {
-		return false;
+	if (s_inited) {
+		wifi_teardown();
+	}
+
+	// BLE and the UI background frame are mutually exclusive with the
+	// hotspot: both are stopped/released here to make room for the WiFi
+	// driver, lwIP, HTTP server and DNS task. ble_app_stop() also covers
+	// disconnecting a phone that was only connected for telemetry.
+	if (!s_ble_suspended) {
+		v2_ui_release_background();
+		esp_err_t berr = ble_app_stop();
+		if (berr != ESP_OK) {
+			ESP_LOGE(TAG, "BLE stop failed: %s", esp_err_to_name(berr));
+			return false;
+		}
+		s_ble_suspended = true;
+	}
+
+	ESP_LOGI(TAG, "hotspot starting, heap %lu",
+	         (unsigned long)esp_get_free_heap_size());
+	esp_err_t err = wifi_init_once();
+	if (err != ESP_OK) {
+		goto fail;
 	}
 
 	wifi_config_t ap = {0};
@@ -527,15 +597,15 @@ bool ota_wifi_start(void)
 	ap.ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
 	ap.ap.pmf_cfg.required = false;
 
-	esp_err_t err = esp_wifi_set_mode(WIFI_MODE_AP);
+	err = esp_wifi_set_mode(WIFI_MODE_AP);
 	if (err != ESP_OK) {
 		ESP_LOGE(TAG, "esp_wifi_set_mode: %s", esp_err_to_name(err));
-		return false;
+		goto fail;
 	}
 	err = esp_wifi_set_config(WIFI_IF_AP, &ap);
 	if (err != ESP_OK) {
 		ESP_LOGE(TAG, "esp_wifi_set_config: %s", esp_err_to_name(err));
-		return false;
+		goto fail;
 	}
 	// PMF optional is on by default and is negotiated with Windows, which
 	// then upgrades the link to GCMP; the Intel AX211 driver drops a WPA2
@@ -545,10 +615,11 @@ bool ota_wifi_start(void)
 		ESP_LOGW(TAG, "disable pmf: %s", esp_err_to_name(err));
 	}
 
+	s_accept_ap_events = true;
 	err = esp_wifi_start();
 	if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
 		ESP_LOGE(TAG, "esp_wifi_start: %s", esp_err_to_name(err));
-		return false;
+		goto fail;
 	}
 	esp_wifi_set_ps(WIFI_PS_NONE);
 
@@ -560,13 +631,13 @@ bool ota_wifi_start(void)
 
 	httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
 	hcfg.max_uri_handlers = 17;
-	hcfg.stack_size = 6144;
+	hcfg.stack_size = 4096;
 	hcfg.lru_purge_enable = true;
 	if (httpd_start(&s_httpd, &hcfg) != ESP_OK) {
-		ESP_LOGE(TAG, "httpd_start failed");
+		ESP_LOGE(TAG, "httpd_start failed (heap %lu)",
+		         (unsigned long)esp_get_free_heap_size());
 		s_httpd = NULL;
-		esp_wifi_stop();
-		return false;
+		goto fail;
 	}
 	httpd_register_uri_handler(s_httpd, &s_uri_index);
 	httpd_register_uri_handler(s_httpd, &s_uri_update);
@@ -580,38 +651,38 @@ bool ota_wifi_start(void)
 	}
 	httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, error_404);
 
+	if (!start_dns_task()) {
+		// Captive-portal DNS is optional; the page is still reachable by IP.
+		ESP_LOGW(TAG, "continuing without DNS hijack");
+	}
+
 	s_running = true;
 	ESP_LOGI(TAG, "hotspot %s up, http://%s, heap %lu", OTA_WIFI_SSID,
 	         OTA_WIFI_ADDR, (unsigned long)esp_get_free_heap_size());
 	return true;
+
+fail:
+	wifi_teardown();
+	if (s_ble_suspended) {
+		s_ble_suspended = false;
+		esp_err_t rerr = ble_app_start();
+		if (rerr != ESP_OK) {
+			ESP_LOGE(TAG, "BLE restart failed: %s", esp_err_to_name(rerr));
+		}
+	}
+	return false;
 }
 
 void ota_wifi_stop(void)
 {
-	if (s_httpd) {
-		httpd_stop(s_httpd);
-		s_httpd = NULL;
-	}
-	if (s_running) {
-		esp_wifi_stop();
-		s_running = false;
-	}
-	// Retire the DNS task and release its stack/socket. It notices the
-	// stop flag within one 100 ms socket timeout.
-	if (s_dns_started) {
-		s_dns_stop = true;
-		for (int i = 0; i < 25 && s_dns_started; i++) {
-			vTaskDelay(pdMS_TO_TICKS(10));
-		}
-		if (s_dns_started) {
-			ESP_LOGW(TAG, "dns task did not stop in time");
+	wifi_teardown();
+	if (s_ble_suspended) {
+		s_ble_suspended = false;
+		esp_err_t err = ble_app_start();
+		if (err != ESP_OK) {
+			ESP_LOGE(TAG, "BLE restart failed: %s", esp_err_to_name(err));
 		}
 	}
-	ota_set_busy(false);
-	s_done = false;
-	s_failed = false;
-	s_written = 0;
-	s_total = 0;
 	ESP_LOGI(TAG, "hotspot stopped");
 }
 

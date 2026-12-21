@@ -7,8 +7,8 @@
 | `main/v2/` | ST7789V SPI 240×135 | 五向键（无拨轮） |
 
 板子是**转发板（bridge board）**：遥控器 SPORTI 与高频头 SPORTO 同时接入
-ESP32-C3，固件默认双向转发和被动监视；长按中键进入设置模式后，由 helper 在模块侧
-作为 CRSF 主机读取/写入参数。
+ESP32-C3，固件默认双向转发和被动监视；长按中键进入设置/CONFIG 会话后，由 helper
+在不暂停 RC 转发的条件下于模块总线空隙中插入帧来读取/写入参数。
 
 构建 `idf.py build`，烧录 `idf.py -p COMx flash`；`build/` 就是转发板固件，VSCode 的
 ESP-IDF 插件默认也用它。`sdkconfig.defaults` 已写入转发板控制台设置
@@ -166,15 +166,20 @@ FPC1：8P / 0.5 mm / 4 线 SPI，ST7789V 240×135。
   3. 周期用相邻有效帧的完成时间间隔做 EMA（约 15 ms），需要连续两帧才允许回发；
      总线静默超过 50 ms 会清空旧回传队列并重新学习周期；
   4. 发回传时暂停 RMT RX，发完恢复并重新武装；
-  5. `crsf_driver` 解析两侧帧，更新监视/链路统计；转发模式下除下面的模块识别
-     ping 外不主动发帧；
-  6. 模块查询：遥控器自己不发设备查询（PL18 CRSF2 只有 0x16 通道帧），所以转发模式
-     约每 1 s 在模块总线空闲间隙（已转发帧后 ≥3 ms、距下一遥控帧 ≥5 ms）向模块发
-     一帧设备 ping（0x28）和一帧 ELRS 状态请求（参数 0 写 0，0x2D）；模块回的设备信息
-     （0x29）和 ELRS 状态（0x2E）只喂给 `crsf_driver`，50 ms 窗口内不转发给遥控器；
-     遥控侧 200 ms 无帧且模块还没应答过时，每 100 ms 连发 16 帧 ping 产生足够 RX 边沿，
-     触发模块 ELRS autobaud 切到 3.75 Mbaud，应答后恢复每秒一帧。模块透传的电池
-     （0x08）、GPS、遥测透传帧也会被动解析（见 CRSF2.md 第 7 节）。
+  5. `crsf_driver` 解析两侧帧，更新监视/链路统计；helper 只在模块 UART 空闲间隙
+     主动发短帧，遥控器帧转发始终优先且从不因配置会话暂停；
+  6. 模块查询：启动时先发模型选择帧（`0x32/0x10/0x05`，与 EdgeTX 首槽一致），随后在
+     空隙（已转发帧后 ≥3 ms、模块 RX 静默 ≥1 ms、距下一遥控帧按预测完成时间留裕量）
+     发设备 ping（0x28）；设备信息未完成前约每 10 ms 重试 ping，完成后约每秒 ping
+     并约每秒发一次 ELRS 状态请求（参数 0 写 0，0x2D）。模块回给 helper 的
+     0x29/0x2B/0x2D/0x2E/0x7B/0x7C（目的地址 0xEA）只喂给 `crsf_driver`，不再转发给
+     遥控器；正常模块遥测仍回传。遥控侧 200 ms 无帧且模块还没应答过时，每 100 ms
+     连发 16 帧 ping 产生足够 RX 边沿，触发模块 ELRS autobaud 切到 3.75 Mbaud；
+  7. 设置/CONFIG 会话（本地长按中键或 BLE CONFIG）不暂停转发：参数读写
+     （0x2C/0x2D，首字节 0xEE 对齐 EdgeTX Lua）、UID/绑定短语 MSP、RX Model ID 查询
+     与 model ID/状态/ping 一起由同一空隙调度器发送。模块重启或退出会话后会重新
+     发送 model ID。模块透传的电池（0x08）、GPS、遥测透传帧也会被动解析
+     （见 CRSF2.md 第 7 节）。
 - UI 固定为 `SC_DEVICE` 主界面；监视首页长按 DOWN 5 s 并确认 `ENTER OTA UPDATE`
   后以粒子转场进入 OTA WiFi 页并打开热点，页面空闲时按 CENTER 关闭或检测到模块连接时自动退出。
 - 日志（`read` 打开）每 3 s 输出一行 `BRG r= ev= bad= fwd= fail= m= crc= tx=

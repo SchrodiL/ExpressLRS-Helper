@@ -65,6 +65,8 @@ import com.elrshelper.remote.protocol.FcRequests
 import com.elrshelper.remote.protocol.FcStatus
 import com.elrshelper.remote.protocol.FrameCodec
 import com.elrshelper.remote.protocol.FrameTransport
+import com.elrshelper.remote.protocol.ModelIdCodec
+import com.elrshelper.remote.protocol.ModelIdStatus
 import com.elrshelper.remote.protocol.Opcodes
 import com.elrshelper.remote.protocol.ParamCodec
 import com.elrshelper.remote.protocol.ParamDescriptor
@@ -264,6 +266,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var pendingReconnectAuth = false
     private var initialScanDone = false
     private var effectiveMtu = ProtocolConstants.DEFAULT_MTU
+    private var chunkNegotiated = false
+    private var chunkNegotiateRetryCount = 0
+    private var chunkNegotiateToken = 0
 
     // ---- protocol / session state ----
     private var authenticated = false
@@ -294,9 +299,12 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var fetchingParams = false
     private var fetchToken = 0
     private var fetchCount = 0
-    private var fetchIndex = 1
+    private var fetchNextField = 1
     private var fetchEndField = 0
-    private var fetchRetries = 0
+    private var fetchDoneCount = 0
+    private var fetchInFlight = HashSet<Int>()
+    private var fetchRetryCounts = HashMap<Int, Int>()
+    private var fetchRetryPending = HashSet<Int>()
     private var fetchDeviceId = ProtocolConstants.DEFAULT_DEVICE_ID
     private var fetchCollected: TreeMap<Int, ParamDescriptor> = TreeMap()
     private val descriptors = TreeMap<Int, ParamDescriptor>()
@@ -305,6 +313,17 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var paramOverrideText: String? = null
     private var paramOverrideIsError = false
     private var bindPhraseLast: String = ""
+
+    // ---- synthetic Model ID row + Binding Phrase UID line ----
+    private var modelIdOverride: Int? = null
+    private var uidValid = false
+    private var uidHex = ""
+    private var uidInFlight = false
+    private var uidRetries = 0
+    private var uidTimedOut = false
+    private var uidRebootPending = false
+    private var uidSessionToken = 0
+    private var uidPollRunnable: Runnable? = null
 
     // ---- telemetry UI state ----
     private var lastTelemetry: Telemetry? = null
@@ -411,7 +430,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         ble = BleClient(this, this)
         controller = ProtocolController(
             FrameTransport { msgId, chunks, onSent -> ble.sendFrame(msgId, chunks, onSent) },
-            scheduler
+            scheduler,
+            maxInFlight = PARAM_FETCH_WINDOW,
+            pipelinedOpcodes = setOf(Opcodes.GET_PARAM)
         )
 
         setupHeader()
@@ -879,7 +900,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             handler.removeCallbacks(autoConnectRunnable)
         }
         when (state) {
-            BleState.RETRY_WAIT -> tvConnMessage.text = "连接中断，正在自动重连…（固件会在断开后自动退出配置模式并恢复 RC 转发）"
+            BleState.RETRY_WAIT -> tvConnMessage.text = "连接中断，正在自动重连…（固件会在断开后自动退出配置模式；RC 转发不受影响）"
             BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> tvConnMessage.text = detail
             BleState.BLUETOOTH_OFF -> tvConnMessage.text = "蓝牙未开启：点击“扫描”并允许开启蓝牙。"
             BleState.UNAVAILABLE -> tvConnMessage.text = "此设备不支持低功耗蓝牙（BLE）。"
@@ -914,7 +935,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         voice.stopAll()
         vibration.stopAll()
         cancelAutoConnect()
-        val configNote = if (wasConfig) "固件已自动退出配置模式，RC 转发已恢复。" else ""
+        val configNote = if (wasConfig) "固件已自动退出配置模式。" else ""
         tvConnMessage.text = when {
             willRetry -> "连接中断（$reason），正在自动重连…$configNote"
             reason == "已断开连接" -> "已断开连接。$configNote 点击“扫描”重新连接。"
@@ -976,6 +997,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         cancelPoll()
         cancelPendingRefetch()
         invalidateFetch()
+        resetUidState()
+        modelIdOverride = null
         authenticated = false
         authInFlight = false
         lastAuthError = null
@@ -991,6 +1014,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fastPollUntil = 0L
         statusFailures = 0
         effectiveMtu = ProtocolConstants.DEFAULT_MTU
+        chunkNegotiated = false
+        chunkNegotiateRetryCount = 0
+        chunkNegotiateToken++
+        controller.chunkDataMax = ProtocolConstants.CHUNK_MAX_DATA
         configOverride = null
         configOverrideIsError = false
         paramsState = ParamsState.NOT_LOADED
@@ -1024,7 +1051,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun pollTick() {
         if (destroyed || bleState != BleState.READY) return
         if (controller.isBusy) {
-            schedulePoll(200L)
+            schedulePoll(120L)
             return
         }
         controller.request(Opcodes.GET_STATUS, RequestPayloads.EMPTY) { outcome ->
@@ -1043,7 +1070,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     tvConnMessage.text = "设备响应超时（GET_STATUS：${failureText(outcome.reason)}），继续重试…"
                 }
             }
-            val wait = if (now() < fastPollUntil) 350L else 2000L
+            val wait = if (now() < fastPollUntil) FAST_POLL_MS else 2000L
             schedulePoll(wait)
         }
     }
@@ -1055,9 +1082,13 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 val decoded = PongCodec.decode(outcome.payload)
                 if (decoded != null) {
                     pong = decoded
-                    if (lastStatus == null) currentMode = decoded.mode
+                    if (lastStatus == null) {
+                        currentMode = decoded.mode
+                        engine.setConfigMode(now(), decoded.mode == 1)
+                    }
                     updateConnectionInfoUi()
                     updateConfigUi()
+                    maybeNegotiateLargeChunks(decoded)
                 }
             }
             schedulePoll(300L)
@@ -1065,10 +1096,51 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
     }
 
+    /**
+     * Ask a capable firmware to use larger BLE chunks (up to min(128, MTU - 7)
+     * data bytes) for responses and telemetry. The optional one-byte PING
+     * payload is ignored by older firmware, and only sent after the PONG
+     * capability bit proves support. The session falls back to 16-byte chunks
+     * on any failure or when the negotiated MTU is too small.
+     */
+    private fun maybeNegotiateLargeChunks(decoded: Pong) {
+        if (chunkNegotiated || !decoded.supportsLargeChunks) return
+        val desired = (effectiveMtu - 7).coerceAtMost(ProtocolConstants.CHUNK_MAX_DATA_LARGE)
+        if (desired <= ProtocolConstants.CHUNK_MAX_DATA) return
+        chunkNegotiated = true
+        val token = ++chunkNegotiateToken
+        fun failed() {
+            chunkNegotiated = false
+            if (destroyed || bleState != BleState.READY || token != chunkNegotiateToken) return
+            if (chunkNegotiateRetryCount >= 1) return
+            chunkNegotiateRetryCount++
+            handler.postDelayed({
+                if (destroyed || bleState != BleState.READY || token != chunkNegotiateToken ||
+                    chunkNegotiated
+                ) return@postDelayed
+                pong?.takeIf { it.supportsLargeChunks }?.let { maybeNegotiateLargeChunks(it) }
+            }, 1_000L)
+        }
+        controller.request(Opcodes.PING, byteArrayOf(desired.toByte())) { outcome ->
+            if (destroyed || bleState != BleState.READY || token != chunkNegotiateToken) return@request
+            if (outcome is RequestOutcome.Success) {
+                val negotiated = PongCodec.decode(outcome.payload)
+                if (negotiated != null) {
+                    pong = negotiated
+                    controller.chunkDataMax = desired
+                    updateConnectionInfoUi()
+                    return@request
+                }
+            }
+            failed()
+        }
+    }
+
     private fun handleStatus(status: StatusInfo) {
         val prevMode = currentMode
         lastStatus = status
         currentMode = status.mode
+        engine.setConfigMode(now(), status.isConfigMode)
         if (status.isConfigMode && fcFetching) {
             abortFcFetch("已进入配置模式，FC 功能读取已取消。")
         }
@@ -1098,6 +1170,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 if (paramsState == ParamsState.LOADED || paramsState == ParamsState.LOADING) {
                     invalidateFetch()
                     clearParamRows()
+                    resetUidState()
+                    modelIdOverride = null
                     paramsState = ParamsState.NOT_LOADED
                     loadedRevision = -1L
                     paramsError = null
@@ -1114,12 +1188,14 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 paramsError = null
                 reloadRequested = false
                 fastPollUntil = 0L
+                resetUidState()
+                modelIdOverride = null
                 if (prevMode == 1) {
                     if (configOverride == null || !configOverrideIsError) {
-                        configOverride = "配置模式已结束，RC 转发已恢复。"
+                        configOverride = "配置模式已结束；RC 转发保持正常。"
                         configOverrideIsError = false
                     }
-                    if (authenticated) toast("配置模式已自动退出（超时或设备端操作），RC 转发已恢复")
+                    if (authenticated) toast("配置模式已自动退出（超时或设备端操作）")
                 }
             }
         }
@@ -1224,7 +1300,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
         AlertDialog.Builder(this)
             .setTitle("进入配置模式")
-            .setMessage("进入配置模式将暂停 RC 转发，遥控链路会暂时中断，参数加载期间请勿操作模型。\n\n确认进入配置模式？")
+            .setMessage("进入配置模式后 RC 转发保持正常，遥控链路不会中断；参数读写会在转发空隙中完成。\n\n确认进入配置模式？")
             .setPositiveButton("确认进入") { _, _ -> sendEnterConfig() }
             .setNegativeButton("取消", null)
             .show()
@@ -1240,16 +1316,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 is RequestOutcome.Success -> when (val status = StatusByteCodec.enterConfig(outcome.payload)) {
                     EnterConfigStatus.OK -> {
                         currentMode = 1
+                        engine.setConfigMode(now(), true)
                         awaitingParamsLoaded = true
                         fastPollUntil = now() + 15_000L
                         reloadRequested = false
                         paramsState = ParamsState.NOT_LOADED
                         lastLoadFailureAt = 0L
-                        setConfigOverride("已进入配置模式：RC 转发已暂停，正在等待固件加载参数树（params_loaded）…")
+                        setConfigOverride("已进入配置模式：RC 转发保持正常，正在等待固件加载参数树（params_loaded）…")
                         updateParamsStatusUi()
                         updateConnectionInfoUi()
+                        resetUidState()
+                        modelIdOverride = null
                         voice.play(VoiceClip.CONFIG_ENTER)
-                        schedulePoll(250L)
+                        schedulePoll(80L)
                     }
                     EnterConfigStatus.AUTH_REQUIRED -> setConfigOverride("进入配置模式失败：需要先认证（AUTH_REQUIRED）", true)
                     EnterConfigStatus.BUSY -> setConfigOverride("进入配置模式失败：物理界面正在使用设置模式（BUSY），请先退出设备端设置", true)
@@ -1270,7 +1349,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
         AlertDialog.Builder(this)
             .setTitle("退出配置模式")
-            .setMessage("退出配置模式后将恢复 RC 转发，参数列表会被清空，尚未确认的写入可能不会保留。\n\n确认退出配置模式？")
+            .setMessage("退出配置模式后参数列表会被清空，尚未确认的写入可能不会保留；RC 转发始终正常。\n\n确认退出配置模式？")
             .setPositiveButton("确认退出") { _, _ -> sendExitConfig() }
             .setNegativeButton("取消", null)
             .show()
@@ -1288,8 +1367,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         voice.play(VoiceClip.CONFIG_EXIT)
                         invalidateFetch()
                         clearParamRows()
+                        resetUidState()
+                        modelIdOverride = null
                         paramsLoadedFlag = false
                         currentMode = 0
+                        engine.setConfigMode(now(), false)
                         awaitingParamsLoaded = false
                         fastPollUntil = 0L
                         reloadRequested = false
@@ -1299,7 +1381,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         lastLoadFailureAt = 0L
                         paramOverrideText = null
                         paramOverrideIsError = false
-                        setConfigOverride("已退出配置模式，RC 转发已恢复。")
+                        setConfigOverride("已退出配置模式；RC 转发保持正常。")
                         updateParamsStatusUi()
                         updateConfigUi()
                         updateConnectionInfoUi()
@@ -1322,9 +1404,12 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun invalidateFetch() {
         fetchToken++
         fetchingParams = false
+        fetchInFlight.clear()
+        fetchRetryPending.clear()
     }
 
     private fun clearParamRows() {
+        cancelUidPolling()
         descriptors.clear()
         rowHolders.clear()
         paramsContainer.removeAllViews()
@@ -1358,8 +1443,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fetchCount = (paramCount - 1).coerceIn(0, MAX_PARAMS - 1)
         fetchEndField = fetchCount
         fetchDeviceId = deviceId
-        fetchIndex = 1 // field 0 is the ELRS root folder; real fields are 1..paramCount-1
-        fetchRetries = 0
+        fetchNextField = 1 // field 0 is the ELRS root folder; real fields are 1..paramCount-1
+        fetchDoneCount = 0
+        fetchInFlight.clear()
+        fetchRetryCounts.clear()
+        fetchRetryPending.clear()
         fetchCollected = TreeMap()
         reloadRequested = false
         paramsState = ParamsState.LOADING
@@ -1367,24 +1455,37 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         paramOverrideText = null
         paramOverrideIsError = false
         clearParamRows()
-        if (fetchEndField < fetchIndex) {
+        if (fetchEndField < fetchNextField) {
             completeFetchSuccess(fetchToken)
             return
         }
         updateParamsStatusUi()
-        requestNextParam(fetchToken)
+        pumpFetchParams(fetchToken)
     }
 
-    private fun requestNextParam(token: Int) {
+    /**
+     * Keep up to [PARAM_FETCH_WINDOW] GET_PARAM requests in flight so BLE
+     * round-trips overlap while descriptors are transferred. Responses are
+     * matched by their request seq; failed fields are retried independently.
+     */
+    private fun pumpFetchParams(token: Int) {
         if (destroyed || token != fetchToken || bleState != BleState.READY) return
-        if (fetchIndex > fetchEndField) {
-            completeFetchSuccess(token)
-            return
+        while (fetchInFlight.size < PARAM_FETCH_WINDOW && fetchNextField <= fetchEndField) {
+            val fieldId = fetchNextField
+            fetchNextField++
+            fetchInFlight.add(fieldId)
+            requestParamField(token, fieldId)
         }
-        val fieldId = fetchIndex
         updateParamsStatusUi()
+        if (fetchNextField > fetchEndField && fetchInFlight.isEmpty() && fetchRetryPending.isEmpty()) {
+            completeFetchSuccess(token)
+        }
+    }
+
+    private fun requestParamField(token: Int, fieldId: Int) {
         controller.request(Opcodes.GET_PARAM, ParamCodec.getParamPayload(fetchDeviceId, fieldId)) { outcome ->
             if (destroyed || token != fetchToken || bleState != BleState.READY) return@request
+            if (!fetchInFlight.remove(fieldId)) return@request
             when (outcome) {
                 is RequestOutcome.Success -> when (val response = ParamResponseCodec.parse(outcome.payload)) {
                     is ParamResponse.Ok -> {
@@ -1393,16 +1494,24 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                             return@request
                         }
                         fetchCollected[fieldId] = response.descriptor
-                        fetchRetries = 0
-                        fetchIndex++
-                        requestNextParam(token)
+                        fetchRetryCounts.remove(fieldId)
+                        fetchDoneCount++
+                        if (fetchRetryPending.isEmpty()) {
+                            paramOverrideText = null
+                            paramOverrideIsError = false
+                        }
+                        pumpFetchParams(token)
                     }
                     is ParamResponse.Error -> {
                         if (response.status == ParamStatus.NOT_FOUND.code) {
                             // Skip a single missing field; keep reading the rest of the tree.
-                            fetchRetries = 0
-                            fetchIndex++
-                            requestNextParam(token)
+                            fetchRetryCounts.remove(fieldId)
+                            fetchDoneCount++
+                            if (fetchRetryPending.isEmpty()) {
+                                paramOverrideText = null
+                                paramOverrideIsError = false
+                            }
+                            pumpFetchParams(token)
                         } else if (isRetryableParamError(response.status)) {
                             retryFetchField(token, fieldId, paramErrorText(response.status))
                         } else {
@@ -1431,22 +1540,32 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     /** Transient BLE/loader failure: retry the same field before aborting the whole tree. */
     private fun retryFetchField(token: Int, fieldId: Int, reason: String) {
         if (token != fetchToken) return
-        if (fetchRetries >= MAX_FIELD_RETRIES) {
+        val attempts = fetchRetryCounts[fieldId] ?: 0
+        if (attempts >= MAX_FIELD_RETRIES) {
             failFetch(token, "读取字段 $fieldId 失败（已重试 $MAX_FIELD_RETRIES 次）：$reason")
             return
         }
-        fetchRetries++
-        setParamOverride("读取字段 $fieldId 重试 ${fetchRetries}/$MAX_FIELD_RETRIES：$reason", false)
+        val nextAttempt = attempts + 1
+        fetchRetryCounts[fieldId] = nextAttempt
+        fetchRetryPending.add(fieldId)
+        setParamOverride("读取字段 $fieldId 重试 $nextAttempt/$MAX_FIELD_RETRIES：$reason", false)
+        // Keep filling the remaining pipeline slots while this field waits.
+        pumpFetchParams(token)
         handler.postDelayed({
             if (destroyed || token != fetchToken || bleState != BleState.READY) return@postDelayed
             if (!authenticated || currentMode != 1) return@postDelayed
-            requestNextParam(token)
-        }, 180L)
+            if (!fetchRetryPending.remove(fieldId)) return@postDelayed
+            fetchInFlight.add(fieldId)
+            requestParamField(token, fieldId)
+            pumpFetchParams(token)
+        }, PARAM_FIELD_RETRY_DELAY_MS)
     }
 
     private fun completeFetchSuccess(token: Int) {
         if (token != fetchToken) return
         fetchingParams = false
+        fetchInFlight.clear()
+        fetchRetryPending.clear()
         descriptors.clear()
         for ((id, d) in fetchCollected) {
             if (id in 1 until paramCount) descriptors[id] = d
@@ -1455,9 +1574,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         paramsError = null
         lastLoadFailureAt = 0L
         loadedRevision = paramsRevision
+        modelIdOverride = null
         paramOverrideText = null
         paramOverrideIsError = false
         rebuildParamList()
+        maybeStartUidPolling()
         updateConfigUi()
         updateParamsStatusUi()
     }
@@ -1465,6 +1586,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun failFetch(token: Int, message: String) {
         if (token != fetchToken) return
         fetchingParams = false
+        fetchInFlight.clear()
+        fetchRetryPending.clear()
         paramsState = ParamsState.ERROR
         paramsError = message
         lastLoadFailureAt = now()
@@ -1673,11 +1796,21 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         return false
     }
 
-    private fun parseModelIdText(modelMatch: ParamDescriptor): String {
+    private fun parseModelIdValue(modelMatch: ParamDescriptor): Int? {
         val match = Regex("""\(ID:\s*(\d+)\)""", RegexOption.IGNORE_CASE).find(modelMatch.unit)
-            ?: return "—"
-        return "ID: ${match.groupValues.getOrNull(1) ?: return "—"}"
+            ?: return null
+        return match.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it in 0..63 }
     }
+
+    private fun parseModelIdText(modelMatch: ParamDescriptor): String {
+        val value = parseModelIdValue(modelMatch) ?: return "—"
+        return "ID: $value"
+    }
+
+    private fun currentModelIdText(): String =
+        modelIdOverride?.let { "ID: $it" }
+            ?: descriptors.values.firstOrNull { isModelMatchDescriptor(it) }?.let { parseModelIdText(it) }
+            ?: "—"
 
     private fun modelIdDescriptor(modelMatch: ParamDescriptor): ParamDescriptor =
         modelMatch.copy(
@@ -1689,7 +1822,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             value = 0,
             name = "Model ID",
             unit = "",
-            text = parseModelIdText(modelMatch)
+            text = modelIdOverride?.let { "ID: $it" } ?: parseModelIdText(modelMatch)
         )
 
     private fun bindPhraseDescriptor(bind: ParamDescriptor): ParamDescriptor =
@@ -1851,7 +1984,16 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         left.addView(title)
         // Intentionally no type/option-count/range subtitle: rows show only their label.
         val meta = TextView(this).apply { visibility = View.GONE }
-        if (d.type == ParamType.INFO) {
+        if (isBindPhrase) {
+            // Module UID (ELRS 4.1+) in small text on the line below the title.
+            meta.textSize = 11f
+            meta.typeface = Typeface.MONOSPACE
+            meta.setTextColor(getColor(R.color.text_secondary))
+            meta.setPadding(0, dp(2), 0, 0)
+            meta.text = uidLineText()
+            meta.visibility = View.VISIBLE
+            left.addView(meta)
+        } else if (d.type == ParamType.INFO && !isModelId) {
             left.addView(TextView(this).apply {
                 text = d.text.ifEmpty { "—" }
                 textSize = 12f
@@ -1870,22 +2012,28 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         var initialShownIndex = -1
         var optionWireIndices: List<Int> = emptyList()
 
-        if (isBindPhrase) {
+        if (isModelId) {
             val vt = TextView(this).apply {
                 textSize = 13f
                 typeface = Typeface.MONOSPACE
                 setTextColor(getColor(R.color.accent))
                 gravity = Gravity.END
-                maxWidth = dp(140)
+                maxWidth = dp(118)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                text = bindPhraseLast.ifEmpty { "未设置" }
+                text = d.text
             }
             valueText = vt
             row.addView(vt, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(6) })
+            val btn = styledButton("修改", R.style.BtnGhostSmall).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(36))
+            }
+            actionButton = btn
+            row.addView(btn)
+        } else if (isBindPhrase) {
             val btn = styledButton("设置", R.style.BtnGhostSmall).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(52), dp(36))
             }
@@ -2012,6 +2160,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             val h = rowHolders[d.fieldId] ?: return@setOnClickListener
             val cur = h.descriptor
             when {
+                cur.fieldId == SYNTH_MODEL_ID_FIELD -> showModelIdDialog()
                 cur.fieldId == SYNTH_BIND_PHRASE_FIELD -> showBindPhraseDialog()
                 cur.type == ParamType.COMMAND -> confirmCommand(cur)
                 else -> showEditDialog(cur)
@@ -2048,11 +2197,16 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 (if (d.type == ParamType.FOLDER) "▾ " else "◆ ") + d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
             else -> d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
         }
-        holder.meta.text = ""
+        if (d.fieldId == SYNTH_BIND_PHRASE_FIELD) {
+            holder.meta.text = uidLineText()
+            holder.meta.visibility = View.VISIBLE
+        } else {
+            holder.meta.text = ""
+            holder.meta.visibility = View.GONE
+        }
         holder.valueText?.let { tv ->
             tv.text = when {
-                d.fieldId == SYNTH_BIND_PHRASE_FIELD -> bindPhraseLast.ifEmpty { "未设置" }
-                d.fieldId == SYNTH_MODEL_ID_FIELD -> d.text
+                d.fieldId == SYNTH_MODEL_ID_FIELD -> modelIdOverride?.let { "ID: $it" } ?: d.text
                 d.type == ParamType.COMMAND -> "状态 ${d.commandStatus()}"
                 else -> rowValueText(d)
             }
@@ -2081,7 +2235,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun rowValueText(d: ParamDescriptor): String {
-        if (d.fieldId == SYNTH_BIND_PHRASE_FIELD) return bindPhraseLast.ifEmpty { "未设置" }
         val type = d.type
         return when (type) {
             ParamType.STRING -> d.text.ifEmpty { "（空）" }
@@ -2113,6 +2266,222 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val s = lastStatus ?: return false
         return s.moduleFwMajor == 0 || s.moduleFwMajor > 4 ||
             (s.moduleFwMajor == 4 && s.moduleFwMinor >= 1)
+    }
+
+    private fun uidLineText(): String = when {
+        !moduleSupportsBindingPhrase() -> "UID: 需 ELRS 4.1+ 模块"
+        uidValid && uidHex.isNotEmpty() -> "UID: $uidHex"
+        uidRebootPending -> "UID: 模块重启中…"
+        uidTimedOut -> "UID: 读取失败"
+        else -> "UID: 读取中…"
+    }
+
+    private fun updateBindUidRow() {
+        val holder = rowHolders[SYNTH_BIND_PHRASE_FIELD] ?: return
+        holder.meta.text = uidLineText()
+        holder.meta.visibility = View.VISIBLE
+    }
+
+    private fun cancelUidPolling() {
+        uidSessionToken++
+        uidPollRunnable?.let { handler.removeCallbacks(it) }
+        uidPollRunnable = null
+        uidInFlight = false
+    }
+
+    private fun resetUidState() {
+        cancelUidPolling()
+        uidValid = false
+        uidHex = ""
+        uidRetries = 0
+        uidTimedOut = false
+        uidRebootPending = false
+        updateBindUidRow()
+    }
+
+    private fun maybeStartUidPolling() {
+        if (destroyed || bleState != BleState.READY || !authenticated ||
+            currentMode != 1 || !paramsLoadedFlag
+        ) return
+        if (!moduleSupportsBindingPhrase()) {
+            updateBindUidRow()
+            return
+        }
+        if (uidValid && uidHex.isNotEmpty()) {
+            updateBindUidRow()
+            return
+        }
+        uidRetries = 0
+        uidTimedOut = false
+        updateBindUidRow()
+        scheduleUidPoll(0L)
+    }
+
+    private fun scheduleUidPoll(delayMs: Long) {
+        uidPollRunnable?.let { handler.removeCallbacks(it) }
+        val token = ++uidSessionToken
+        val runnable = Runnable {
+            uidPollRunnable = null
+            if (token == uidSessionToken) pollUid(token)
+        }
+        uidPollRunnable = runnable
+        handler.postDelayed(runnable, delayMs)
+    }
+
+    private fun pollUid(token: Int) {
+        if (token != uidSessionToken || destroyed || bleState != BleState.READY ||
+            !authenticated || currentMode != 1 || !paramsLoadedFlag
+        ) return
+        if (!moduleSupportsBindingPhrase() || (uidValid && uidHex.isNotEmpty())) {
+            updateBindUidRow()
+            return
+        }
+        if (uidInFlight) return
+        if (uidRebootPending) {
+            scheduleUidPoll(UID_POLL_RETRY_MS)
+            return
+        }
+        uidInFlight = true
+        controller.request(Opcodes.GET_UID, RequestPayloads.EMPTY) { outcome ->
+            if (token != uidSessionToken) return@request
+            uidInFlight = false
+            if (destroyed || bleState != BleState.READY || !authenticated || currentMode != 1) return@request
+            var ready = false
+            if (outcome is RequestOutcome.Success) {
+                val parsed = BindingCodec.parseUidResponse(outcome.payload)
+                val info = parsed?.second
+                if (parsed?.first == BindingStatus.OK && info != null && info.uidValid) {
+                    uidValid = true
+                    uidHex = info.uidHex
+                    uidTimedOut = false
+                    uidRetries = 0
+                    ready = true
+                }
+            }
+            if (ready) {
+                updateBindUidRow()
+                return@request
+            }
+            uidRetries++
+            if (uidRetries >= UID_MAX_RETRIES) {
+                uidTimedOut = true
+                updateBindUidRow()
+            } else {
+                updateBindUidRow()
+                scheduleUidPoll(UID_POLL_RETRY_MS)
+            }
+        }
+    }
+
+    private fun showModelIdDialog() {
+        if (bleState != BleState.READY) {
+            toast("请先连接设备")
+            return
+        }
+        if (!authenticated) {
+            toast("请先完成 PIN 认证")
+            return
+        }
+        if (currentMode != 1) {
+            toast("请先进入配置模式")
+            return
+        }
+        if (pong?.supportsModelIdWrite != true) {
+            toast("当前固件不支持设置 Model ID，请先更新 Helper 固件")
+            return
+        }
+        val current = modelIdOverride
+            ?: descriptors.values.firstOrNull { isModelMatchDescriptor(it) }?.let { parseModelIdValue(it) }
+            ?: 0
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        container.addView(TextView(this).apply {
+            textSize = 12f
+            setTextColor(getColor(R.color.text_secondary))
+            setLineSpacing(0f, 1.15f)
+            text = "ELRS Model Match 使用的模型 ID，范围 0–63。设置后 Helper 会在配置模式和正常 RC 转发时把该 ID 告知高频头。"
+        })
+        val edit = EditText(this).apply {
+            setBackgroundResource(R.drawable.bg_input)
+            setTextColor(getColor(R.color.text_primary))
+            setHintTextColor(getColor(R.color.text_muted))
+            hint = "Model ID（0–63）"
+            textSize = 17f
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply { topMargin = dp(10) }
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(current.toString())
+            setSelection(text.length)
+        }
+        container.addView(edit)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("设置 Model ID")
+            .setView(container)
+            .setPositiveButton("发送", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val value = edit.text.toString().trim().toIntOrNull()
+                if (value == null || value !in 0..ModelIdCodec.MAX_MODEL_ID) {
+                    edit.error = "请输入 0–${ModelIdCodec.MAX_MODEL_ID} 的整数"
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                sendModelId(value)
+            }
+        }
+        dialog.show()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
+
+    private fun sendModelId(value: Int) {
+        if (bleState != BleState.READY || !authenticated || currentMode != 1) {
+            toast("请先连接设备、认证并进入配置模式")
+            return
+        }
+        if (value !in 0..ModelIdCodec.MAX_MODEL_ID) {
+            toast("Model ID 必须在 0–${ModelIdCodec.MAX_MODEL_ID} 之间")
+            return
+        }
+        setParamOverride("正在设置 Model ID：$value…", false)
+        controller.request(Opcodes.SET_MODEL_ID, ModelIdCodec.encodeModelId(value)) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            when (outcome) {
+                is RequestOutcome.Success -> when (ModelIdCodec.parseSetStatus(outcome.payload)) {
+                    ModelIdStatus.OK -> {
+                        modelIdOverride = value
+                        val holder = rowHolders[SYNTH_MODEL_ID_FIELD]
+                        if (holder != null) {
+                            holder.descriptor = holder.descriptor.copy(text = "ID: $value")
+                            updateRowValue(holder)
+                        }
+                        setParamOverride("已设置 Model ID：$value，正在刷新模块参数…", false)
+                        toast("已设置 Model ID：$value")
+                        // Firmware reloads the CRSF tree right after the module
+                        // accepts the command; poll fast for the revision bump.
+                        fastPollUntil = now() + 4_000L
+                        schedulePoll(150L)
+                    }
+                    ModelIdStatus.AUTH_REQUIRED -> setParamOverride("设置 Model ID 失败：需要先认证（AUTH_REQUIRED）", true)
+                    ModelIdStatus.NOT_CONFIG -> setParamOverride("设置 Model ID 失败：未进入配置模式（NOT_CONFIG）", true)
+                    ModelIdStatus.BAD_ARGS -> setParamOverride("设置 Model ID 失败：参数无效（应为 0–63）", true)
+                    ModelIdStatus.FAILED -> setParamOverride("设置 Model ID 失败：固件返回 FAILED", true)
+                    null -> setParamOverride("设置 Model ID 失败：响应格式错误", true)
+                }
+                is RequestOutcome.Failure -> {
+                    setParamOverride("设置 Model ID 失败：${failureText(outcome.reason)}", true)
+                    toast("设置 Model ID 失败：${failureText(outcome.reason)}")
+                }
+            }
+        }
     }
 
     private fun showBindPhraseDialog() {
@@ -2198,11 +2567,27 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         bindPhraseLast = phrase
                         getSharedPreferences(AlertPrefs.PREFS_NAME, MODE_PRIVATE).edit()
                             .putString(KEY_BIND_PHRASE_LAST, phrase).apply()
+                        // The module reboots ~200 ms after the phrase write and
+                        // derives a new UID from it; drop the cached UID and
+                        // re-read it once the module is back.
+                        cancelUidPolling()
+                        val rebootToken = uidSessionToken
+                        uidValid = false
+                        uidHex = ""
+                        uidRetries = 0
+                        uidTimedOut = false
+                        uidRebootPending = true
                         val holder = rowHolders[SYNTH_BIND_PHRASE_FIELD]
                         if (holder != null) {
                             holder.descriptor = holder.descriptor.copy(text = phrase)
                             updateRowValue(holder)
                         }
+                        handler.postDelayed({
+                            if (destroyed || rebootToken != uidSessionToken || !uidRebootPending) return@postDelayed
+                            uidRebootPending = false
+                            updateBindUidRow()
+                            maybeStartUidPolling()
+                        }, UID_REBOOT_DELAY_MS)
                         val doneText = if (phrase.isEmpty()) "已清除绑定短语，模块将重启" else "已设置绑定短语，模块将重启并重新绑定接收机"
                         setParamOverride(doneText, false)
                         toast(doneText)
@@ -2473,9 +2858,14 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             val lqDanger = getColor(R.color.danger)
             setMetric(tvBatteryVoltage, fmt1(t.batteryVoltageV), true)
             setMetric(tvBatteryCurrent, fmt1(t.batteryCurrentA), true)
+            val perCellMv = if (t.batteryCellCount > 0) {
+                t.batteryVoltageDv.toLong() * 100L / t.batteryCellCount
+            } else {
+                null
+            }
             val remainingColor = when {
-                t.batteryRemainingPct <= engine.thresholds.criticalBatteryPct -> lqDanger
-                t.batteryRemainingPct <= engine.thresholds.lowBatteryPct -> lqWarn
+                perCellMv != null && perCellMv <= engine.thresholds.criticalBatteryCellMv.toLong() -> lqDanger
+                perCellMv != null && perCellMv <= engine.thresholds.lowBatteryCellMv.toLong() -> lqWarn
                 else -> getColor(R.color.text_value)
             }
             setMetric(tvBatteryRemaining, t.batteryRemainingPct.toString(), true, remainingColor)
@@ -2732,7 +3122,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         if (currentMode == 1) {
-            toast("配置模式下 RC 转发暂停，请先退出配置模式")
+            toast("配置模式下无法读取 FC 模式，请先退出配置模式")
             return
         }
         if (pong?.supportsFcModes != true) {
@@ -3023,7 +3413,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 if (hasCache) "未连接；显示上次读取的配置。" else "连接设备并完成认证后读取 FC 通道功能。"
             !authenticated ->
                 if (hasCache) "已保存上次读取的配置；认证后可重新读取。" else "需要先完成 PIN 认证。"
-            currentMode == 1 -> "配置模式下 RC 转发暂停；请退出配置模式后读取。"
+            currentMode == 1 -> "配置模式下无法读取 FC 模式；请退出配置模式后读取。"
             pong?.supportsFcModes != true -> "Helper 固件不支持 FC 功能读取，请更新模块固件。"
             hasCache -> "已保存读取结果；接收机在线时可重新读取更新。"
             else -> "连接接收机并保持 ELRS 链路后，点击“读取 FC 功能”。"
@@ -3410,7 +3800,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun handleAlerts(alerts: List<String>) {
         if (alerts.isEmpty()) return
-        for (id in alerts) voice.playAlertId(id)
+        for (id in alerts) voice.playAlertId(id, engine.repeatCountFor(id))
         updateAlertLine()
     }
 
@@ -3502,7 +3892,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         // mode chip
         when {
             bleState != BleState.READY -> Ui.applyChip(tvModeChip, "未知模式", Ui.Tone.NEUTRAL)
-            currentMode == 1 -> Ui.applyChip(tvModeChip, "配置模式 · RC 暂停", Ui.Tone.ACCENT)
+            currentMode == 1 -> Ui.applyChip(tvModeChip, "配置模式 · RC 正常", Ui.Tone.ACCENT)
             else -> Ui.applyChip(tvModeChip, "监控模式 · RC 转发", Ui.Tone.OK)
         }
         // auth chip
@@ -3524,7 +3914,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         tvCapabilities.text = if (p == null) {
             "—"
         } else {
-            "遥测${mark(p.supportsTelemetry)} · 读参${mark(p.supportsParamRead)} · 写参${mark(p.supportsParamWrite)} · 配置${mark(p.supportsConfigMode)} · 重载${mark(p.supportsReloadParams)} · FC${mark(p.supportsFcModes)}"
+            "遥测${mark(p.supportsTelemetry)} · 读参${mark(p.supportsParamRead)} · 写参${mark(p.supportsParamWrite)} · 配置${mark(p.supportsConfigMode)} · 重载${mark(p.supportsReloadParams)} · FC${mark(p.supportsFcModes)} · 大分片${mark(p.supportsLargeChunks)} · 模型ID${mark(p.supportsModelIdWrite)}"
         }
         updateFcUi()
     }
@@ -3548,27 +3938,27 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
         // hint
         tvConfigHint.text = when {
-            bleState != BleState.READY -> "连接设备并完成 PIN 认证后，可进入配置模式。进入配置模式会暂停 RC 转发。"
-            !authenticated -> "请先输入 PIN 并点击“认证 / 重连”。进入配置模式将暂停 RC 转发，退出配置或断开连接后自动恢复。"
-            currentMode == 1 -> "配置模式中：RC 转发已暂停。固件在断开连接或 60 秒无认证请求时自动退出配置；本应用每 2 秒轮询以保持会话。"
-            else -> "监控模式：RC 转发正常。点击“进入配置模式”会弹出确认，确认后将暂停 RC 转发。"
+            bleState != BleState.READY -> "连接设备并完成 PIN 认证后，可进入配置模式。配置模式下 RC 转发保持正常，参数读写通过转发空隙完成。"
+            !authenticated -> "请先输入 PIN 并点击“认证 / 重连”。配置模式不会中断 RC 转发，断开连接或长时间无操作会自动退出配置。"
+            currentMode == 1 -> "配置模式中：RC 转发保持正常。固件在断开连接或 60 秒无认证请求时自动退出配置；本应用每 2 秒轮询以保持会话。"
+            else -> "监控模式：RC 转发正常。点击“进入配置模式”会弹出确认，确认后即可读写模块参数，RC 转发保持正常。"
         }
         // status text: override or derived
         val overrideText = configOverride
         val overrideIsError = configOverrideIsError
         val derived: String = when {
             bleState != BleState.READY -> when (bleState) {
-                BleState.RETRY_WAIT -> "连接中断，正在自动重连…（固件会自动退出配置模式并恢复 RC 转发）"
+                BleState.RETRY_WAIT -> "连接中断，正在自动重连…（固件会自动退出配置模式；RC 转发不受影响）"
                 BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> "正在建立连接…"
                 else -> "尚未连接设备。"
             }
             !authenticated -> "未认证：请输入 PIN 并点击“认证 / 重连”。"
             currentMode == 1 -> when {
-                paramsState == ParamsState.LOADING || fetchingParams -> "配置模式：RC 转发已暂停；正在读取参数…"
+                paramsState == ParamsState.LOADING || fetchingParams -> "配置模式：RC 转发保持正常；正在读取参数…"
                 paramsState == ParamsState.ERROR -> "配置模式：参数读取失败，可点击“重载参数”重试。"
-                !paramsLoadedFlag -> "配置模式：已暂停 RC 转发，正在等待固件加载参数树（params_loaded）…"
-                paramsState == ParamsState.LOADED -> "配置模式：RC 转发已暂停；参数已加载（${descriptors.size} 项）。"
-                else -> "配置模式：已暂停 RC 转发，已收到 params_loaded，准备读取参数…"
+                !paramsLoadedFlag -> "配置模式：RC 转发保持正常，正在等待固件加载参数树（params_loaded）…"
+                paramsState == ParamsState.LOADED -> "配置模式：RC 转发保持正常；参数已加载（${descriptors.size} 项）。"
+                else -> "配置模式：RC 转发保持正常，已收到 params_loaded，准备读取参数…"
             }
             else -> "监控模式：RC 转发正常；参数列表仅在配置模式下读取。"
         }
@@ -3603,8 +3993,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         } else {
             when (paramsState) {
                 ParamsState.LOADING -> {
-                    // fetchIndex is already 1-based (field 0 is the skipped root folder).
-                    val shownIndex = fetchIndex.coerceAtMost(fetchCount.coerceAtLeast(1))
+                    val shownIndex = fetchDoneCount.coerceAtMost(fetchCount.coerceAtLeast(1))
                     text = "正在读取参数 $shownIndex/$fetchCount…"
                     isError = false
                 }
@@ -3700,8 +4089,14 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         private const val SYNTH_BIND_PHRASE_FIELD = -2
         private const val KEY_BIND_PHRASE_LAST = "bind_phrase_last"
         private const val UI_TICK_MS = 250L
+        private const val FAST_POLL_MS = 100L
+        private const val UID_POLL_RETRY_MS = 400L
+        private const val UID_MAX_RETRIES = 25
+        private const val UID_REBOOT_DELAY_MS = 1_500L
         private const val TELEMETRY_STALE_MS = 2_000L
         private const val PARAM_RETRY_DELAY_MS = 5_000L
+        private const val PARAM_FETCH_WINDOW = 4
+        private const val PARAM_FIELD_RETRY_DELAY_MS = 180L
         private const val FC_AUTO_RETRIES = 2
         private const val FC_REQUEST_RETRIES = 3
         private const val FC_RETRY_DELAY_MS = 700L

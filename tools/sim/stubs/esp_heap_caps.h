@@ -2,3 +2,4 @@
 #include <stddef.h>
 #define MALLOC_CAP_8BIT 4
 void *heap_caps_malloc(size_t n, int caps);
+void heap_caps_free(void *p);

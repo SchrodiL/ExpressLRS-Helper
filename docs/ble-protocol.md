@@ -32,32 +32,43 @@ base-UUID shortcut.
 
 ## Chunk transport
 
-Every ATT write or notification carries **one chunk** with a 4-byte header and at
-most 16 data bytes, so it fits a default 23-byte ATT MTU without negotiation:
+Every ATT write or notification carries **one chunk** with a 4-byte header and
+up to `chunk_data_max` payload bytes. Without negotiation `chunk_data_max` is
+16 (a 20-byte chunk fits the default 23-byte ATT MTU). After large-chunk
+negotiation (see PING, capability bit 6) it may be 16..128, limited by the
+negotiated ATT MTU; each connection starts at 16.
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | start marker `0xA5` |
 | 1 | 1 | message id (`msg_id`, 1..255, wraps; one id per reassembled frame) |
 | 2 | 1 | chunk index, 0-based |
-| 3 | 1 | chunk count, 1..255 |
-| 4 | 0..16 | chunk payload bytes |
+| 3 | 1 | chunk count, 1..32 |
+| 4 | 0..128 | chunk payload bytes (default 0..16; negotiated up to 128) |
 
 Rules:
 
-- A frame is split into `chunk_count = ceil(frame_len / 16)` chunks; the last
-  chunk may be shorter. All chunks of one frame use the same `msg_id`,
-  `chunk_count` and an increasing `chunk_index` starting at 0.
+- A frame is split into `chunk_count = ceil(frame_len / chunk_data_max)`
+  chunks (`chunk_count` 1..32); the last chunk may be shorter. All chunks of
+  one frame use the same `msg_id` and `chunk_count`, with `chunk_index` 0..count-1.
+  Chunks of one frame may have variable lengths when large chunks are used.
 - The sender must not start a new frame on a characteristic until the current
-  frame's chunks have been written/notified on that characteristic.
-- The receiver assembles a frame when chunks `0..count-1` with the same
-  `msg_id`/`count` have arrived; if a chunk with a different `msg_id` arrives,
-  the old partial frame is dropped and reassembly restarts at that chunk.
-  Duplicate chunk indices are ignored. A single frame is limited to 512 bytes.
-- A chunk whose length is not 4..20, or marker != `0xA5`, is ignored.
+  frame's chunks have been written/notified on that characteristic. The phone
+  may keep multiple logical requests in flight (responses are matched by frame
+  `seq`), but transport writes on Command are serialized one frame at a time;
+  the firmware likewise sends complete response frames sequentially.
+- The receiver supports chunks arriving out of order (including the short last
+  chunk arriving first) and reassembles them by chunk index. It assembles a
+  frame when chunks `0..count-1` with the same `msg_id`/`count` have arrived;
+  if a chunk with a different `msg_id` or `count` arrives, the old partial
+  frame is dropped and reassembly restarts at that chunk. Duplicate chunk
+  indices are ignored. A single frame is limited to 512 bytes.
+- A chunk whose length is not 4..132, or marker != `0xA5`, `msg_id == 0`,
+  `count == 0`, `index >= count` or `count > 32` is ignored.
 - On the Command characteristic the phone writes with WRITE-with-response and
-  waits for the reply on Response (or times out after 3 s). BLE guarantees
-  in-order delivery per connection.
+  waits for the reply on Response. Each logical request has a 3 s timeout
+  starting after its last chunk write completes (pipelined requests have
+  independent timers). BLE guarantees in-order delivery per connection.
 
 ## Frame format
 
@@ -88,17 +99,20 @@ encoded as u32 LE in the AUTH payload; firmware constant `BLE_APP_PIN`).
 Modes reported by the firmware:
 
 - `0` = MONITOR: normal bridge/forwarding mode (RC forwarding active).
-- `1` = CONFIG: helper-owned CRSF settings mode (`v2_bridge_set_settings_mode`)
-  in which RC forwarding is paused. Entering requires AUTH and explicit
-  `ENTER_CONFIG`. Only one owner is supported: if the physical UI is in its own
-  settings mode or while the OTA Wi-Fi page/hotspot is active, `ENTER_CONFIG`
-  returns `BUSY`. While BLE owns config mode the physical UI must not enter its
-  own settings mode or OTA; the UI shows a toast and ignores the long-press/OTA
-  gesture.
+- `1` = CONFIG: helper-owned CRSF configuration session
+  (`v2_bridge_set_settings_mode`) for parameter reads/writes, UID/bind phrase,
+  model ID and RX Model ID lookup. RC forwarding and module telemetry stay
+  active throughout; helper-origin frames are injected into free gaps of the
+  module UART scheduler. Entering requires AUTH and explicit `ENTER_CONFIG`.
+  Only one owner is supported: if the physical UI is in its own settings/CONFIG
+  session or while the OTA Wi-Fi page/hotspot is active, `ENTER_CONFIG` returns
+  `BUSY`. While BLE owns config mode the physical UI must not enter its own
+  settings/OTA; the UI shows a toast and ignores the long-press/OTA gesture.
 - If the BLE connection drops while BLE owns CONFIG, or no authenticated control
-  request arrives for 60 seconds, the firmware automatically exits CONFIG and
-  resumes RC forwarding. The app should send `PING` or `GET_STATUS` at least
-  every 2 s while connected in CONFIG to keep ownership alive.
+  request arrives for 60 seconds, the firmware automatically exits CONFIG; RC
+  forwarding has not been interrupted either way. The app should send `PING` or
+  `GET_STATUS` at least every 2 s while connected in CONFIG to keep ownership
+  alive.
 
 ## Opcodes
 
@@ -106,7 +120,8 @@ Responses have opcode `request_opcode | 0x80` and echo the request `seq`.
 
 ### 0x01 PING -> 0x81 PONG
 
-Request payload empty. Response payload:
+Request payload empty (query), or 1 byte (large-chunk negotiation, see below).
+Response payload:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -119,7 +134,21 @@ Request payload empty. Response payload:
 
 Capabilities: bit0 telemetry notify, bit1 parameter read, bit2 parameter write,
 bit3 config mode request, bit4 reload parameters, bit5 FC mode fetch
-(`0x30..0x32`). `BLE_CAP_ALL` is `0x003F` for this firmware revision.
+(`0x30..0x32`), bit6 large chunk transport (`0x40`), bit7 model ID write
+(`0x80`, `SET_MODEL_ID`). `BLE_CAP_ALL` is `0x00FF` for this firmware revision.
+
+**Large-chunk negotiation:** after a PONG reports capability bit 6, the phone
+may send `PING` with a 1-byte payload holding the desired `chunk_data_max` N
+(`16..128`). The firmware accepts the request only when
+`N <= ATT_MTU - 7` (so the 4-byte chunk header plus N data bytes fits in an ATT
+write/notification payload: packet length minus the 3-byte ATT header), then
+uses N for subsequent response and telemetry chunks and replies with PONG. It
+replies with PONG once and applies the new size immediately. No PONG is sent when the
+payload length is neither 0 nor 1, or when a 1-byte payload is outside
+`16..128` or exceeds `ATT_MTU - 7`; the phone keeps the 16-byte default on
+failure. Negotiation is per connection and resets to 16 on connect or
+disconnect. An empty-payload PING always returns PONG and leaves the chunk size
+unchanged.
 
 ### 0x02 GET_STATUS -> 0x82 STATUS
 
@@ -151,16 +180,20 @@ Response payload: `[status u8]`, where status: 0 OK, 1 BAD_PIN, 2 LOCKED.
 Requires AUTH. Request payload empty.
 Response payload: `[status u8]`: 0 OK, 1 AUTH_REQUIRED, 2 BUSY (physical UI is in
 settings mode or OTA Wi-Fi mode), 3 NO_MODULE, 4 FAILED.
-On 0 the firmware stops RC forwarding, resets the parameter cache and starts
-loading the CRSF parameter tree. The phone polls `GET_STATUS` until
-`params_loaded` (bit2) is set before reading parameters; a full CRSF load can
-take ~1 s.
+On 0 the firmware resets the parameter cache and starts loading the CRSF
+parameter tree while RC forwarding and module telemetry continue; helper
+frames are interleaved in free gaps of the module bus. The phone polls
+`GET_STATUS` until `params_loaded` (bit2) is set before reading parameters.
+Each field request uses a short 150 ms timeout (up to 3 attempts) and the
+loader retries a partial tree after 150 ms, so a full CRSF load normally
+completes in a few hundred milliseconds.
 
 ### 0x11 EXIT_CONFIG -> 0x91 CONFIG_EXIT_RESP
 
 Requires AUTH. Request payload empty.
 Response payload: `[status u8]`: 0 OK, 1 AUTH_REQUIRED, 2 NOT_OWNER, 3 FAILED.
-On 0 RC forwarding resumes and parameters may be cleared on next monitor entry.
+On 0 the CONFIG session ends and the parameter cache is cleared; RC forwarding
+and module telemetry have remained active throughout the session.
 
 ### 0x20 GET_PARAM -> 0xA0 PARAM_RESP
 
@@ -257,7 +290,7 @@ readable until each field is overwritten); changes appear in `params_revision`
 once the reload completes. If a parameter load is already in progress the
 request is coalesced into it and still returns `OK` (any pending post-write
 refresh stays armed); `FAILED` means the request could not be queued, e.g. the
-helper is not in settings mode. Poll `GET_STATUS` / `params_revision`.
+helper is not in a CONFIG session. Poll `GET_STATUS` / `params_revision`.
 
 ### 0x23 GET_UID -> 0xA3 GET_UID_RESP
 
@@ -274,9 +307,11 @@ The UID is the 6-byte value derived from the module's binding phrase (ELRS
 4.1+). The firmware reads it over CRSF with an MSP-over-CRSF
 `MSP_ELRS_RXTX_CONFIG` (`0x30/0x2D`) request, sub-command `0x00` (UID), and
 caches it until the module link resets. If `uid_valid` is 0, the handler
-triggers that request; clients may poll again after a short delay (the helper
-needs the ELRS receiver link active to reach the endpoint). The phrase itself
-cannot be read back from the module.
+triggers that request; clients poll again after a short delay until the reply
+arrives. The phrase itself cannot be read back from the module; the Android app
+shows this UID as a small second line under the synthetic `Binding Phrase` row
+and starts polling it after the parameter tree has loaded and again after a
+phrase write (the module reboots and derives a new UID).
 
 ### 0x24 SET_BIND_PHRASE -> 0xA4 SET_BIND_PHRASE_RESP
 
@@ -295,6 +330,33 @@ ELRS 4.1+ module firmware is required. Response payload `[status u8]`:
 | 2 | NOT_CONFIG | CONFIG mode required |
 | 3 | BAD_ARGS | Phrase longer than 16 bytes |
 | 4 | QUEUE_FULL | Firmware could not queue the MSP frame; retry |
+
+### 0x25 SET_MODEL_ID -> 0xA5 SET_MODEL_ID_RESP
+
+Requires AUTH + CONFIG. Request payload: 1 byte model ID (`0..63`, ELRS Model
+Match masks the ID to 6 bits). Other lengths or values > 63 return `BAD_ARGS`.
+The firmware validates the ID, persists it in NVS (`helper/model_id`), queues
+the CRSF model-select command (extended command `0x32`, sub-command `0x10`,
+command `0x05`, followed by the ID and the two CRSF CRCs) and schedules a
+parameter-tree refresh after 250 ms so the module's `Model Match` unit
+`(ID: NN)` and any per-model parameter changes are picked up through
+`params_revision`.
+
+The persisted model ID is also sent to the module by the bridge gap scheduler
+at boot, when the module comes alive/resets, whenever the ID changes, and once
+after a CONFIG session ends: the 10-byte model-select command is injected in a
+quiet gap on the module UART without pausing RC forwarding (the PL18 CRSF2 link
+only forwards channel frames, so the module would otherwise keep its
+power-on/default model ID).
+Response payload `[status u8]`:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | OK | Model ID accepted, persisted and queued |
+| 1 | AUTH_REQUIRED | AUTH first |
+| 2 | NOT_CONFIG | CONFIG mode required |
+| 3 | BAD_ARGS | Payload not 1 byte or ID > 63 |
+| 4 | FAILED | Firmware rejected the ID |
 
 ### 0x30 FC_FETCH_START -> 0xB0 FC_FETCH_START_RESP
 
@@ -386,6 +448,13 @@ often cannot hold the full BOXNAMES reply.
 
 ### 0xE0 Telemetry event (notify on Telemetry characteristic)
 
+While BLE owns CONFIG mode, the firmware suppresses periodic telemetry event
+notifications so BLE buffers and link time stay available for parameter
+responses; RC forwarding and module telemetry parsing continue unaffected and
+BLE telemetry notifications resume immediately after CONFIG exits. Clients
+should not treat this intentional CONFIG-mode notification gap as telemetry
+loss (the Android app pauses telemetry-derived alerts until CONFIG exits).
+
 `seq` is 0; no request. Sent at ~5 Hz while the phone has notifications enabled
 on the Telemetry characteristic (also once immediately after subscribing). If
 no new data is available, the latest snapshots are sent with validity flags.
@@ -440,8 +509,9 @@ corresponding valid flag is clear the numeric fields are still present but must
 be treated as stale by the app.
 
 `rx_model_id` (byte 126) is the receiver's CRSF parameter `Model Id` string
-(`"0".."254"` or `"Off"`), read over the air by the helper only while it owns
-settings/CONFIG mode: it sends a directed CRSF ping to the RX address `0xEC`,
+(`"0".."254"` or `"Off"`), read over the air by the helper only while a
+settings/CONFIG session is active (frames are sent in module-bus gaps while RC
+forwarding continues): it sends a directed CRSF ping to the RX address `0xEC`,
 reads the device-info field count, requests field `fldcnt - 1` (`Model Id` is
 registered immediately before `Version`), and retries up to 3 times with a 15 s
 refresh period. The last successfully read value is kept across settings/link
@@ -451,12 +521,18 @@ transitions so monitor-mode telemetry can report it when ELRS status bit2
 ## Firmware integration constraints
 
 - BLE only (ESP32-C3 has no Classic BT/A2DP); NimBLE peripheral, one connection.
-- Telemetry notifications never stop RC forwarding; parameter reads/writes and
-  CONFIG mode do (they require the helper to own the half-duplex CRSF bus).
-- The physical UI and BLE must not both own settings mode; BLE CONFIG is refused
-  while the local UI is in settings mode or OTA Wi-Fi mode, and local
-  long-press/OTA entry is ignored while BLE owns CONFIG.
-- Disconnect and 60 s inactivity auto-exit CONFIG and resume forwarding.
+- Telemetry notifications never stop RC forwarding; CONFIG mode and parameter
+  reads/writes also keep RC forwarding active by scheduling helper-origin frames
+  (parameter tree, UID/bind, RX Model ID, model ID, status/ping) into free gaps
+  of the module UART scheduler. Only BLE telemetry event notifications are
+  suppressed while BLE owns CONFIG to save BLE bandwidth for parameters.
+- The physical UI and BLE must not both own a CONFIG session; BLE CONFIG is
+  refused while the local UI is in settings/CONFIG mode or OTA Wi-Fi mode, and
+  local long-press/OTA entry is ignored while BLE owns CONFIG.
+- The BLE host and controller are stopped while the helper's OTA Wi-Fi hotspot
+  is active to free DRAM for WiFi, so a connected phone is disconnected; BLE
+  advertising restarts when the OTA page closes, or after the post-upload reboot.
+- Disconnect and 60 s inactivity auto-exit CONFIG; RC forwarding is never paused.
 - PIN/auth is required for CONFIG and all parameter operations. BLE link
   encryption/bonding can be layered on later without changing this framing.
 
@@ -467,8 +543,8 @@ iOS). Alert rules and cooldowns live in the app; the board only sends telemetry.
 
 | ID | File | Trigger (app default) |
 |---|---|---|
-| `config_enter` | `raw/config_enter.wav` | CONFIG entered (RC forwarding paused) |
-| `config_exit` | `raw/config_exit.wav` | CONFIG exited (forwarding resumed) |
+| `config_enter` | `raw/config_enter.wav` | CONFIG entered (RC forwarding continues) |
+| `config_exit` | `raw/config_exit.wav` | CONFIG exited |
 | `module_lost` | `raw/module_lost.wav` | module disconnected / telemetry stale |
 | `link_lost` | `raw/link_lost.wav` | ELRS link invalid or uplink_lq == 0 |
 | `low_lq` | `raw/low_lq.wav` | uplink_lq below threshold (default 70%) |
@@ -483,20 +559,36 @@ Clips are fixed recorded/generated audio; the app never uses Android TTS.
 ### FC mode announcement clips
 
 The app also bundles per-mode mode-only and on/off clips in Chinese and English
-for the channel-mode feature (27 modes plus generic on/off; `raw/mode_<zh|en>_<key>.wav` mode name without
-on/off suffix, `raw/mode_<zh|en>_<key>_<on|off>.wav`, plus generic
-`raw/mode_<zh|en>_<on|off>.wav`; 166 files). They are derived offline from the
-EdgeTX v2.12.3 SD-card sound packs (`EdgeTX/edgetx-sdcard-sounds`, GPL-2.0;
-source clips are 16 kHz mono 16-bit WAV). For most modes the mode-only clip is
-the base mode clip and the on/off clips concatenate it with an 80 ms gap and the
-pack's `on`/`off` clip. ARM uses `armed`/`disarm` for on/off and `armed` for
-mode-only; TURTLE uses `turton`/`turtof` for on/off, with mode-only
-`SCRIPTS/YAAPU/turtle` (English) / `crfact` (Chinese). PREARM has no bare clip in
-the EdgeTX packs, so all three files use `preact.wav` (“pre-arm active” /
-“激活预解锁”) for mode-only and on, and the pack's `off.wav` for off. Mode names
-not in the catalog fall back to the generic on/off clips (and to no audio for
-the mode-only preset) and can be remapped by the user. Generator:
-`tools/audio/build_mode_clips.py`. The app lets the user choose the voice
+for the channel-mode feature (49 modes plus generic on/off;
+`raw/mode_<zh|en>_<key>.wav` mode name without on/off suffix,
+`raw/mode_<zh|en>_<key>_<on|off>.wav`, plus generic
+`raw/mode_<zh|en>_<on|off>.wav`; 298 files = 49 x 3 x 2 + 2 x 2). They are
+derived offline from the EdgeTX v2.12.3 SD-card sound packs
+(`EdgeTX/edgetx-sdcard-sounds`, GPL-2.0; source clips are 16 kHz mono 16-bit
+WAV). For most modes the mode-only clip is the base mode clip and the on/off
+clips concatenate it with an 80 ms gap and the pack's `on`/`off` clip. ARM uses
+`armed`/`disarm` for on/off and `armed` for mode-only; TURTLE uses
+`turton`/`turtof` for on/off, with mode-only `SCRIPTS/YAAPU/turtle` (English) /
+`crfact` (Chinese). PREARM has no bare clip in the EdgeTX packs, so all three
+files use `preact.wav` (“pre-arm active” / “激活预解锁”) for mode-only and on,
+and the pack's `off.wav` for off. The 22 additional Betaflight/INAV modes are
+`osd_off`, `telemetry`, `beeper`, `blackbox`, `blackbox_erase`, `failsafe`,
+`headfree`, `headadj`, `home_reset`, `auto_tune`, `fpv_angle_mix`, `lights`,
+`leds_off`, `gps_rescue`, `brake`, `pit_mode`, `loiter`, `servo_autotrim`,
+`auto_level_trim`, `stick_commands_disable`, `soaring`, `mission`; they use
+direct or concatenated EdgeTX clips, and when the Chinese pack lacks a source
+phrase the Chinese file reuses the English sequence. Mode names not in the
+catalog (e.g. CAMSTAB, GCS NAV, USER1..4, camera/gimbal controls) still fall
+back to the generic on/off clips (and to no audio for the mode-only preset) and
+can be remapped by the user. Generators: `tools/audio/build_mode_clips.py` and
+`tools/audio/build_fixed_clips.py`.
+
+All WAVs under `android/app/src/main/res/raw/` (10 fixed alert clips + 298 mode
+clips = 308 files) are processed offline by `tools/audio/voice_dsp.py`
+(`boost_pcm16`): +6 dB gain followed by a 4 ms look-ahead peak limiter with a
+0.985 full-scale ceiling (peak sample 32275), so SoundPool plays at its maximum
+volume 1.0 without clipping. The unboosted fixed masters remain in
+`shared/voice/raw/`. The app lets the user choose the voice
 language (中文/English), pick each mode's alert modality (语音 / 振动), timing
 preset (1x..5x repeat count or 1s..5s duration window) and alert style
 (仅模式 / 模式开/关, positioned after the modality and timing selectors)

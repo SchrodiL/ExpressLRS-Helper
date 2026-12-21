@@ -10,7 +10,7 @@ ELRS Helper is ESP32-C3 firmware for an inline bridge board between a CRSF2 radi
 
 - **Transparent forwarding**: radio CRSF2 (416000 baud, 8N0.5, GPIO7) ↔ ELRS module bay (3.75 Mbaud, 8N1 half-duplex inverted, GPIO0), with telemetry returned to the radio.
 - **Live monitor**: device status (module/firmware, RSSI, LQ, TX power, battery, model ID, ELRS state), link stats, battery, 16-channel bar/numeric view, GPS, attitude/flight mode and monitor counters.
-- **Settings host**: long-press CENTER to enter settings mode with confirmation; the helper acts as a CRSF host on the module side to browse and edit parameters and MODEL ID.
+- **Settings host**: long-press CENTER to enter settings mode with confirmation; the helper acts as a CRSF config host on the module side to browse and edit parameters and MODEL ID while RC forwarding stays active (configuration frames are interleaved in module-bus gaps).
 - **About page**: press UP in monitor mode to show the GitHub project and QQ group QR codes.
 - **OTA update**: hold DOWN on the monitor home page for 5 s and confirm `ENTER OTA UPDATE`; the board opens WiFi AP `ELRS-HELPER` (password `elrshelper`, web UI `http://10.0.0.1`) for firmware upload.
 
@@ -39,7 +39,7 @@ For OTA, upload the built `build/elrshelper.bin` from the `http://10.0.0.1` web 
 - On the radio (PL18U or ST16), enable **External RF** and select **CRSF2** mode.
 - **Monitor**: LEFT/RIGHT cycle the home page and six telemetry pages; long-press LEFT or RIGHT returns to device home. UP opens ABOUT, DOWN returns; on CHANNELS, short-press CENTER toggles bar/numeric view.
 - **OTA update**: on the monitor home page hold DOWN for 5 s, choose `CONFIRM`/`EXIT` with UP/DOWN and press CENTER to confirm `ENTER OTA UPDATE`, then upload firmware at `http://10.0.0.1`; press CENTER on the OTA page (when idle) to close the hotspot.
-- **Enter/exit settings**: long-press CENTER from any monitor page, then confirm `ENTERING SETUP` with UP/DOWN + CENTER (LEFT cancels). Forwarding pauses while the helper acts as CRSF host on the module side. Long-press CENTER again and confirm `EXITING SETUP` to resume forwarding.
+- **Enter/exit settings**: long-press CENTER from any monitor page, then confirm `ENTERING SETUP` with UP/DOWN + CENTER (LEFT cancels). RC forwarding continues while the helper sends configuration frames in module-bus gaps. Long-press CENTER again and confirm `EXITING SETUP` to return to monitor mode.
 - **Logs** (USB-Serial-JTAG): silent by default; send `read` + Enter to enable, `stop` + Enter or unplug USB to disable.
 - UI details: [UI.md](UI.md) · CRSF2 protocol notes: [CRSF2.md](CRSF2.md).
 
@@ -64,7 +64,7 @@ ELRS Helper 是运行在 ESP32-C3 转发板上的固件，串接在 CRSF2 遥控
 
 - **透明转发**：遥控器侧 CRSF2（416000 baud、8N0.5、GPIO7）↔ 高频头侧模块仓（3.75 Mbaud、8N1 半双工反相、GPIO0），并将回传帧返回遥控器。
 - **实时监视**：设备状态（模块/固件、RSSI、LQ、发射功率、电池、MODEL ID、ELRS 状态）、链路统计、电池、16 通道条形/数值视图、GPS、姿态/飞行模式及监视计数。
-- **设置模式**：长按中键并确认后进入设置模式，helper 在模块侧作为 CRSF 主机，浏览/修改参数和 MODEL ID。
+- **设置模式**：长按中键并确认后进入设置模式，helper 在模块侧作为 CRSF 配置主机，在转发空隙中读写参数和 MODEL ID，RC 转发不中断。
 - **About 页面**：监视模式下按 UP 显示 GitHub 项目与 QQ 群二维码。
 - **OTA 更新**：在监视首页长按 DOWN 5 s 并确认 `ENTER OTA UPDATE` 后，打开 WiFi 热点 `ELRS-HELPER`（密码 `elrshelper`，网页 `http://10.0.0.1`）用于上传固件。
 
@@ -93,7 +93,7 @@ OTA 更新：在 `http://10.0.0.1` 页面上传编译生成的 `build/elrshelper
 - 在遥控器（PL18U 或 ST16）上开启**外置射频**并选择 **CRSF2** 模式。
 - **监视模式**：LEFT/RIGHT 循环切换首页与六个回传页，长按 LEFT 或 RIGHT 直接回到设备首页；UP 进入 ABOUT，DOWN 返回；在 CHANNELS 页短按中键切换条形/数值视图。
 - **OTA 更新**：在监视首页长按 DOWN 5 s，UP/DOWN 选择 `CONFIRM`/`EXIT` 并用中键确认 `ENTER OTA UPDATE`，再在 `http://10.0.0.1` 上传固件；空闲时在 OTA 页按中键关闭热点。
-- **进入/退出设置**：在任意监视页长按中键，UP/DOWN 选择并用中键确认 `ENTERING SETUP`（LEFT 取消）。进入后暂停遥控转发，helper 在模块侧作为 CRSF 主机工作；再次长按中键并确认 `EXITING SETUP` 恢复转发。
+- **进入/退出设置**：在任意监视页长按中键，UP/DOWN 选择并用中键确认 `ENTERING SETUP`（LEFT 取消）。进入后 RC 转发保持正常，helper 在模块总线空隙中插入配置帧；再次长按中键并确认 `EXITING SETUP` 返回监视模式。
 - **日志**（USB-Serial-JTAG）：默认不输出；在串口发送 `read` 加回车打开，发送 `stop` 加回车或拔掉 USB 关闭。
 - 界面说明：[UI.md](UI.md) · CRSF2 协议说明：[CRSF2.md](CRSF2.md)。
 

@@ -4,6 +4,10 @@
 Source: https://github.com/EdgeTX/edgetx-sdcard-sounds (GPL-2.0), release v2.12.3
         cn.zip and en.zip. Clips are 16 kHz / mono / 16-bit PCM.
 
+Every output clip goes through the shared +6 dB gain + look-ahead limiter in
+voice_dsp.py so playback at SoundPool's maximum volume is twice as loud while
+peaks stay below full scale.
+
 Usage:
     python -I build_mode_clips.py --en-zip en.zip --cn-zip cn.zip \
         --out android/app/src/main/res/raw
@@ -15,6 +19,9 @@ import os
 import sys
 import wave
 import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from voice_dsp import boost_pcm16
 
 # key -> ("compose", base) builds the mode-only clip from <base> and the on/off
 # clips as "<base> ... on/off"; key -> ("direct", on_clip, off_clip) uses
@@ -66,6 +73,99 @@ CHANNELS = 1
 SAMPLE_WIDTH = 2
 
 
+def compose(base, on="on", off="off"):
+    return {"mode": [base], "on": [base, on], "off": [base, off]}
+
+
+def direct(mode, on, off):
+    def as_list(value):
+        return [value] if isinstance(value, str) else list(value)
+
+    return {"mode": as_list(mode), "on": as_list(on), "off": as_list(off)}
+
+
+# Additional FC modes (Betaflight box names and INAV permanent IDs) that were
+# not covered by the original 27-mode catalog. Each entry holds one spec per
+# language; when the Chinese pack has no matching phrase, "zh" may be omitted
+# so the whole English sequence is reused for that language.
+EXTRA_MODES = {
+    "osd_off": {
+        "en": direct("osd", "osdoff", "osdon"),
+        "zh": direct("osd", ["osd", "off"], ["osd", "on"]),
+    },
+    "telemetry": {
+        "en": compose("telem"),
+        "zh": compose("SYSTEM/telemco"),
+    },
+    "beeper": {
+        "en": direct("SCRIPTS/INAV/beeper", "buzact", "buzoff"),
+        "zh": compose("buzact"),
+    },
+    "blackbox": {
+        "en": direct("blkact", "blkact", ["blkact", "off"]),
+        "zh": compose("blkact"),
+    },
+    "blackbox_erase": {
+        # Exit announcement keeps the mode context: "blackbox erase, off"
+        # (concatenated) instead of the bare off word used as generic_off.
+        "en": direct("blkers", "blkers", ["blkers", "off"]),
+    },
+    "failsafe": {
+        "en": direct("SCRIPTS/YAAPU/failsafe", "fsact", "fsoff"),
+    },
+    "headfree": {
+        "en": direct("hdfmon", "hdfmon", "hdfmof"),
+    },
+    "headadj": {
+        "en": compose("hdadj"),
+    },
+    "home_reset": {
+        "en": compose("homrst"),
+    },
+    "auto_tune": {
+        "en": compose("autotun"),
+    },
+    "fpv_angle_mix": {
+        "en": direct("agmxon", "agmxon", "agmxof"),
+    },
+    "lights": {
+        "en": direct("lghton", "lghton", "lghtof"),
+    },
+    "leds_off": {
+        "en": direct("lghtof", "lghtof", "lghton"),
+    },
+    "gps_rescue": {
+        "en": direct("rscmon", "rscmon", "rscmof"),
+    },
+    "brake": {
+        "en": direct("brakon", "brakon", "brakof"),
+        "zh": direct("brakon", "brakon", "brakof"),
+    },
+    "pit_mode": {
+        "en": compose("pitmod"),
+        "zh": compose("pitmod"),
+    },
+    "loiter": {
+        "en": compose("loiter"),
+    },
+    "servo_autotrim": {
+        "en": compose("srvatrim"),
+    },
+    "auto_level_trim": {
+        "en": compose("alvltrim"),
+    },
+    "stick_commands_disable": {
+        "en": direct("scmdof", "scmdof", "scmdon"),
+    },
+    "soaring": {
+        "en": compose("SCRIPTS/INAV/soarng"),
+    },
+    "mission": {
+        "en": compose("SCRIPTS/YAAPU/mission"),
+    },
+}
+
+
 def read_wav(zf, member):
     try:
         raw = zf.read(member)
@@ -85,11 +185,12 @@ def read_wav(zf, member):
 
 
 def write_wav(path, frames):
+    boosted = boost_pcm16(frames)
     with wave.open(path, "wb") as w:
         w.setnchannels(CHANNELS)
         w.setsampwidth(SAMPLE_WIDTH)
         w.setframerate(RATE)
-        w.writeframes(frames)
+        w.writeframes(boosted)
 
 
 def main():
@@ -110,31 +211,52 @@ def main():
     if set(DIRECT_MODE_ONLY) != direct_keys:
         raise SystemExit("DIRECT_MODE_ONLY must match the direct modes in MODES")
 
-    for lang, (zf, prefix) in packs.items():
-        cache = {}
+    caches = {lang: {} for lang in packs}
 
-        def clip(name):
-            if name not in cache:
-                cache[name] = read_wav(zf, f"{prefix}/{name}.wav")
-            return cache[name]
+    def clip(lang, name):
+        cache = caches[lang]
+        if name not in cache:
+            zf, prefix = packs[lang]
+            cache[name] = read_wav(zf, f"{prefix}/{name}.wav")
+        return cache[name]
 
-        on_word = clip("on")
-        off_word = clip("off")
+    def render_sequence(lang, names):
+        return gap.join(clip(lang, name) for name in names)
+
+    for lang in packs:
+        on_word = clip(lang, "on")
+        off_word = clip(lang, "off")
         # Generic fallback for FC mode names that are not in the catalog.
         write_wav(os.path.join(args.out, f"mode_{lang}_on.wav"), on_word)
-        written += 2
+        written += 1
         write_wav(os.path.join(args.out, f"mode_{lang}_off.wav"), off_word)
+        written += 1
 
         for key, spec in MODES.items():
             if spec[0] == "direct":
-                frames_mode = clip(DIRECT_MODE_ONLY[key][lang])
-                frames_on = clip(spec[1])
-                frames_off = clip(spec[2])
+                frames_mode = clip(lang, DIRECT_MODE_ONLY[key][lang])
+                frames_on = clip(lang, spec[1])
+                frames_off = clip(lang, spec[2])
             else:
-                base_pcm = clip(spec[1])
+                base_pcm = clip(lang, spec[1])
                 frames_mode = base_pcm
                 frames_on = base_pcm + gap + on_word
                 frames_off = base_pcm + gap + off_word
+            write_wav(os.path.join(args.out, f"mode_{lang}_{key}.wav"), frames_mode)
+            write_wav(os.path.join(args.out, f"mode_{lang}_{key}_on.wav"), frames_on)
+            write_wav(os.path.join(args.out, f"mode_{lang}_{key}_off.wav"), frames_off)
+            written += 3
+
+        for key, per_lang in EXTRA_MODES.items():
+            if lang in per_lang:
+                source_lang = lang
+                spec = per_lang[lang]
+            else:
+                source_lang = "en"
+                spec = per_lang["en"]
+            frames_mode = render_sequence(source_lang, spec["mode"])
+            frames_on = render_sequence(source_lang, spec["on"])
+            frames_off = render_sequence(source_lang, spec["off"])
             write_wav(os.path.join(args.out, f"mode_{lang}_{key}.wav"), frames_mode)
             write_wav(os.path.join(args.out, f"mode_{lang}_{key}_on.wav"), frames_on)
             write_wav(os.path.join(args.out, f"mode_{lang}_{key}_off.wav"), frames_off)

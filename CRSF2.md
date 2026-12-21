@@ -119,9 +119,14 @@ PL18 Ultra 另有一份《CRSF 链路协议》，只描述发射机 → 高频�
   0x0A 空速、0x0C 转速、0x0D 温度、0x0E 单体电压、0x1E 姿态、0x21 飞行模式、0x3A 手台
   同步时序也都会被动解析到 `crsf_telemetry_t`（转发模式下同样有效，
   `crsf_driver_get_telemetry_snapshot()` 读取）。
-- 转发模式除了约每秒的设备 ping（0x28）外，还会在空闲间隙约每秒发一次 ELRS 状态请求
-  （参数 0 写 0，0x2D），模块回的 0x2E 状态帧解析到 `crsf_elrs_status_t`，同样不转发给
-  遥控器（与 ping 回复共用 50 ms 抑制窗口）。
+- helper 在模块 UART 空闲间隙发送所有主动帧：启动/模块上线/ID 变化及退出配置会话时发模型选择
+  （0x32/0x10/0x05），设备信息未完成前按槽发送设备 ping（0x28，启动后约每 10 ms 一次），之后约
+  每秒 ping 和约每秒发一次 ELRS 状态请求（参数 0 写 0，0x2D）；配置会话期间还在同一间隙调度
+  参数读写（0x2C/0x2D）、UID/绑定短语 MSP（0x7A/0x7C）、RX Model ID 查询和接收机参数请求。
+  模型响应中目的地址为 0xEA 的 0x29/0x2B/0x2D/0x2E/0x7B/0x7C 只喂给 `crsf_driver` 解析，
+  不转发给遥控器；正常模块遥测和链路统计仍按原窗口回传。参数读写帧首字节按 EdgeTX Lua
+  `crossfireTelemetryPush()` 使用 0xEE，ping/模型选择帧首字节按 EdgeTX 标准 CRSF 帧使用 0xC8
+  （ELRS 两种都接受）。
 - 转发板固件（`main/v2/v2_radio_link.c` + `v2_bridge.c`）在 GPIO7 用 RMT 软件实现
   完整的 416000 8N0.5 收发，因此可以正确解出并转发 0x16 帧内容；ESP32-C3 的 UART
   没有 0.5 停止位（`uart_stop_bits_t` 只有 1 / 1.5 / 2），用 UART 8N1 接收 0.5 停止位
@@ -129,9 +134,11 @@ PL18 Ultra 另有一份《CRSF 链路协议》，只描述发射机 → 高频�
 - 转发板把高频头侧（GPIO0，标准 CRSF 3.75 M 8N1 反相）的回复首字节 0xC8 改为
   0xEA（CRC 从类型字节开始，不需要重算），只在转发板解出的遥控器窗口内发回；
   遥控器的 0xEE 帧原样转给高频头。
-- 转发板设置模式（长按 CENTER 确认 `Closing RC`）：暂停把遥控器帧转发给高频头，
-  也不把模块回传发给遥控器；helper 在 GPIO0 上作为 CRSF 主机发送设备查询 / 参数读写
-  帧并消费模块回复。长按 CENTER 确认 `Opening RC` 后恢复转发。
+- 转发板设置/CONFIG 会话（长按 CENTER 确认 `ENTERING SETUP`，或 BLE `ENTER_CONFIG`）
+  不暂停遥控器帧转发：helper 在模块 UART 空闲间隙插入设备查询、参数读写、model ID、
+  UID/绑定短语、ELRS 状态和 RX Model ID 查询帧，模块对自己查询的回复只喂给
+  `crsf_driver`，不转发给遥控器；正常模块遥测继续回传给遥控器。长按 CENTER 确认
+  `EXITING SETUP` 或退出 BLE 配置后仅结束配置会话，RC 转发始终未中断。
 
 ## 附录 A C 参考代码
 

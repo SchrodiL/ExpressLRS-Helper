@@ -6,11 +6,13 @@
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_system.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
 #include "host/ble_hs_mbuf.h"
+#include "host/ble_att.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -18,6 +20,7 @@
 #include "ble_protocol.h"
 #include "crsf_driver.h"
 #include "crsf_params.h"
+#include "user_config.h"
 #include "v2_bridge.h"
 #include "v2_ui.h"
 
@@ -33,7 +36,8 @@ static const char *TAG = "ble_app";
 #define BLE_MAX_AUTH_FAILURES 5u
 #define BLE_CONFIG_INACTIVITY_MS 60000u
 #define BLE_TELEMETRY_PERIOD_MS 200u
-#define BLE_PARAM_LOAD_RETRY_MS 1000u
+#define BLE_PARAM_LOAD_RETRY_MS 250u
+#define BLE_MODEL_ID_REFRESH_DELAY_MS 250u
 #define BLE_ELRS_STATUS_PERIOD_MS 1000u
 #define BLE_LINK_STALE_MS 2000u
 #define BLE_TELEMETRY_STALE_MS 2000u
@@ -42,7 +46,7 @@ static const char *TAG = "ble_app";
 #define BLE_APP_TASK_STACK 5120
 #define BLE_APP_TASK_PRIO 5
 
-#define BLE_CMD_RING_LEN 32
+#define BLE_CMD_RING_LEN 32 /* one full 512-byte frame at legacy 16-byte chunks */
 #define BLE_EVT_RING_LEN 16
 #define BLE_NOTIFY_RESPONSE_WAIT_MS 500u
 #define BLE_NOTIFY_TELEMETRY_WAIT_MS 20u
@@ -82,7 +86,7 @@ static uint16_t s_tlm_val_handle;
 
 typedef struct {
     uint8_t len;
-    uint8_t data[BLE_CHUNK_MAX_LEN];
+    uint8_t data[BLE_CHUNK_MAX_LEN_LARGE];
 } ble_cmd_chunk_t;
 
 typedef enum {
@@ -112,6 +116,11 @@ static uint8_t s_evt_tail;
 static uint8_t s_evt_count;
 
 static TaskHandle_t s_ble_task;
+static bool s_started;
+/* ble_app_stop(): quiesce the app task before stopping NimBLE; the task
+ * acknowledges from the top of its loop, after any in-flight operation. */
+static volatile bool s_pause_req;
+static volatile bool s_paused_ack;
 static volatile bool s_synced;
 static uint8_t s_own_addr_type;
 
@@ -121,6 +130,9 @@ static uint8_t s_own_addr_type;
 
 static bool s_connected;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+/* Chunk data bytes used for responses/telemetry; raised from 16 to at most
+ * BLE_CHUNK_DATA_MAX_LARGE when the phone negotiates it via a PING payload. */
+static uint8_t s_chunk_data_max = BLE_CHUNK_DATA_MAX;
 static bool s_authenticated;
 static uint8_t s_auth_failures;
 static bool s_auth_locked;
@@ -262,8 +274,8 @@ static int ble_gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     }
 
     const uint16_t om_len = (uint16_t)OS_MBUF_PKTLEN(ctxt->om);
-    if (om_len == 0 || om_len > BLE_CHUNK_MAX_LEN) {
-        /* Not a chunk-sized ATT write (4..20 bytes): ignore it. */
+    if (om_len == 0 || om_len > BLE_CHUNK_MAX_LEN_LARGE) {
+        /* Not a chunk-sized ATT write (4..132 bytes): ignore it. */
         return 0;
     }
 
@@ -447,18 +459,19 @@ static bool ble_send_frame_chunked(uint16_t val_handle, ble_msg_id_t *ids,
         frame_len > BLE_PROTO_MAX_FRAME) {
         return false;
     }
-    const uint8_t count = (uint8_t)ble_chunk_count_for_frame(frame_len);
+    const size_t chunk_max = s_chunk_data_max;
+    const uint8_t count = (uint8_t)ble_chunk_count_for_frame_ex(frame_len, chunk_max);
     if (count == 0) {
         return false;
     }
     const uint8_t msg_id = ble_msg_id_next(ids);
     for (uint8_t i = 0; i < count; i++) {
-        const size_t off = (size_t)i * BLE_CHUNK_DATA_MAX;
+        const size_t off = (size_t)i * chunk_max;
         size_t dl = frame_len - off;
-        if (dl > BLE_CHUNK_DATA_MAX) {
-            dl = BLE_CHUNK_DATA_MAX;
+        if (dl > chunk_max) {
+            dl = chunk_max;
         }
-        uint8_t chunk[BLE_CHUNK_MAX_LEN];
+        uint8_t chunk[BLE_CHUNK_MAX_LEN_LARGE];
         const size_t clen = ble_chunk_encode(msg_id, i, count, frame + off, dl,
                                              chunk, sizeof(chunk));
         if (clen == 0) {
@@ -500,6 +513,10 @@ static void ble_exit_config(bool notify_ui)
     s_config_owned = false;
     s_param_refresh_due = 0;
     if (was_owned) {
+        s_telemetry_now = true;
+        s_next_telemetry_tick = xTaskGetTickCount();
+    }
+    if (was_owned) {
         v2_bridge_ble_config_exit();
         if (notify_ui) {
             v2_ui_ble_config_notify(false);
@@ -521,6 +538,7 @@ static void ble_session_clear(bool notify_ui)
     s_auth_locked = false;
     s_resp_subscribed = false;
     s_tlm_subscribed = false;
+    s_chunk_data_max = BLE_CHUNK_DATA_MAX;
     s_telemetry_now = false;
     ble_reassembler_reset(&s_cmd_reasm);
     ble_msg_id_init(&s_resp_msg_id);
@@ -924,6 +942,28 @@ static void ble_handle_set_bind_phrase(const ble_frame_t *frame)
     ble_send_u8_response(BLE_OP_SET_BIND_PHRASE_RESP, frame->seq, status);
 }
 
+static void ble_handle_set_model_id(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_MODEL_ID_OK;
+    if (!s_authenticated) {
+        status = BLE_MODEL_ID_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        status = BLE_MODEL_ID_NOT_CONFIG;
+    } else if (frame->payload_len != 1 ||
+               frame->payload[0] > CRSF_MODEL_ID_MAX) {
+        status = BLE_MODEL_ID_BAD_ARGS;
+    } else if (!crsf_driver_send_model_id(frame->payload[0])) {
+        status = BLE_MODEL_ID_FAILED;
+    } else {
+        /* Model Match reports "(ID: NN)" in its unit; refresh the tree once
+         * the module has processed the command so the app sees the new ID. */
+        s_param_refresh_due =
+            xTaskGetTickCount() + pdMS_TO_TICKS(BLE_MODEL_ID_REFRESH_DELAY_MS);
+        status = BLE_MODEL_ID_OK;
+    }
+    ble_send_u8_response(BLE_OP_SET_MODEL_ID_RESP, frame->seq, status);
+}
+
 static uint8_t ble_fc_state_to_wire(fc_msp_state_t state)
 {
     switch (state) {
@@ -1068,6 +1108,7 @@ static bool ble_is_request_opcode(uint8_t opcode)
     case BLE_OP_RELOAD_PARAMS:
     case BLE_OP_GET_UID:
     case BLE_OP_SET_BIND_PHRASE:
+    case BLE_OP_SET_MODEL_ID:
     case BLE_OP_FC_FETCH_START:
     case BLE_OP_FC_FETCH_STATUS:
     case BLE_OP_FC_GET_MODE:
@@ -1086,6 +1127,22 @@ static void ble_handle_frame(const ble_frame_t *frame)
     case BLE_OP_PING:
         if (frame->payload_len == 0) {
             ble_send_pong_response(frame->seq);
+        } else if (frame->payload_len == 1) {
+            /* Optional large-chunk negotiation: the phone sends the chunk
+             * data size it supports after seeing BLE_CAP_LARGE_CHUNKS. Only
+             * accept sizes that fit the negotiated ATT MTU (4-byte chunk
+             * header + 3-byte ATT overhead = 7 bytes). */
+            const uint16_t requested = frame->payload[0];
+            const uint16_t mtu = ble_att_mtu(s_conn_handle);
+            const uint16_t mtu_limit = (mtu > 7u) ? (uint16_t)(mtu - 7u) : 0u;
+            if (requested >= BLE_CHUNK_DATA_MAX &&
+                requested <= BLE_CHUNK_DATA_MAX_LARGE &&
+                requested <= mtu_limit) {
+                s_chunk_data_max = (uint8_t)requested;
+                ESP_LOGI(TAG, "large chunks: %u data bytes (MTU %u)",
+                         (unsigned)s_chunk_data_max, (unsigned)mtu);
+                ble_send_pong_response(frame->seq);
+            }
         }
         break;
     case BLE_OP_GET_STATUS:
@@ -1116,6 +1173,9 @@ static void ble_handle_frame(const ble_frame_t *frame)
         break;
     case BLE_OP_SET_BIND_PHRASE:
         ble_handle_set_bind_phrase(frame);
+        break;
+    case BLE_OP_SET_MODEL_ID:
+        ble_handle_set_model_id(frame);
         break;
     case BLE_OP_FC_FETCH_START:
         ble_handle_fc_fetch_start(frame);
@@ -1391,6 +1451,12 @@ static void ble_app_task(void *arg)
     (void)arg;
     while (1) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+        if (s_pause_req) {
+            /* Acknowledge only when the task is idle, so ble_app_stop() can
+             * delete it without a NimBLE call or protocol step in flight. */
+            s_paused_ack = true;
+            continue;
+        }
         TickType_t now = xTaskGetTickCount();
 
         ble_evt_t ev;
@@ -1407,7 +1473,7 @@ static void ble_app_task(void *arg)
         now = xTaskGetTickCount();
         ble_periodic(now);
 
-        if (s_connected && s_tlm_subscribed) {
+        if (s_connected && s_tlm_subscribed && !s_config_owned) {
             if (s_telemetry_now || ble_tick_due(now, s_next_telemetry_tick)) {
                 s_telemetry_now = false;
                 const bool ok = ble_send_telemetry();
@@ -1457,13 +1523,8 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
 
 void ble_store_config_init(void);
 
-esp_err_t ble_app_start(void)
+static void ble_reset_session_state(void)
 {
-    static bool s_started;
-    if (s_started) {
-        return ESP_OK;
-    }
-
     memset(s_cmd_ring, 0, sizeof(s_cmd_ring));
     memset(s_evt_ring, 0, sizeof(s_evt_ring));
     s_cmd_head = s_cmd_tail = s_cmd_count = 0;
@@ -1477,9 +1538,31 @@ esp_err_t ble_app_start(void)
     s_config_owned = false;
     s_resp_subscribed = false;
     s_tlm_subscribed = false;
+    s_chunk_data_max = BLE_CHUNK_DATA_MAX;
+    s_telemetry_now = false;
+    s_last_ctrl_tick = 0;
+    s_next_telemetry_tick = 0;
+    s_next_load_tick = 0;
+    s_next_status_tick = 0;
+    s_param_refresh_due = 0;
+    s_cmd_val_handle = 0;
+    s_resp_val_handle = 0;
+    s_tlm_val_handle = 0;
     ble_reassembler_init(&s_cmd_reasm);
     ble_msg_id_init(&s_resp_msg_id);
     ble_msg_id_init(&s_tlm_msg_id);
+}
+
+esp_err_t ble_app_start(void)
+{
+    if (s_started) {
+        return ESP_OK;
+    }
+
+    s_pause_req = false;
+    s_paused_ack = false;
+    s_synced = false;
+    ble_reset_session_state();
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {
@@ -1497,11 +1580,13 @@ esp_err_t ble_app_start(void)
     int rc = ble_gatts_count_cfg(s_gatt_svcs);
     if (rc != 0) {
         ESP_LOGE(TAG, "gatts_count_cfg failed: %d", rc);
+        (void)nimble_port_deinit();
         return ESP_FAIL;
     }
     rc = ble_gatts_add_svcs(s_gatt_svcs);
     if (rc != 0) {
         ESP_LOGE(TAG, "gatts_add_svcs failed: %d", rc);
+        (void)nimble_port_deinit();
         return ESP_FAIL;
     }
     rc = ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
@@ -1517,11 +1602,89 @@ esp_err_t ble_app_start(void)
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "BLE app task create failed");
         s_ble_task = NULL;
+        (void)nimble_port_deinit();
         return ESP_ERR_NO_MEM;
     }
 
     nimble_port_freertos_init(ble_host_task);
     s_started = true;
-    ESP_LOGI(TAG, "BLE GATT server started (%s)", BLE_DEVICE_NAME);
+    ESP_LOGI(TAG, "BLE GATT server started (%s), heap %lu", BLE_DEVICE_NAME,
+             (unsigned long)esp_get_free_heap_size());
     return ESP_OK;
+}
+
+esp_err_t ble_app_stop(void)
+{
+    if (!s_started) {
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "stopping BLE, heap %lu",
+             (unsigned long)esp_get_free_heap_size());
+
+    /* Quiesce the application task first: it may be inside a notify wait or
+     * protocol handler that still calls into NimBLE. */
+    if (s_ble_task != NULL) {
+        s_paused_ack = false;
+        s_pause_req = true;
+        (void)xTaskNotifyGive(s_ble_task);
+        bool acked = false;
+        for (int i = 0; i < 200; i++) {
+            if (s_paused_ack) {
+                acked = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (!acked) {
+            s_pause_req = false;
+            ESP_LOGE(TAG, "BLE stop: app task did not pause");
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+
+    /* Stop advertising before the host goes away; a phone connected during
+     * the stop window would race the controller teardown. EALREADY/EDISABLED
+     * simply mean we were connected or not synced yet. */
+    int adv_rc = ble_gap_adv_stop();
+    if (adv_rc != 0 && adv_rc != BLE_HS_EALREADY &&
+        adv_rc != BLE_HS_EDISABLED) {
+        ESP_LOGW(TAG, "adv stop failed: %d", adv_rc);
+    }
+
+    int rc = nimble_port_stop();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "nimble_port_stop failed: %d", rc);
+        s_pause_req = false;
+        s_paused_ack = false;
+        if (adv_rc == 0) {
+            /* Resume advertising through the app task if we stopped it. */
+            (void)ble_evt_push(BLE_EVT_ADV_RESTART, 0, 0, 0);
+        }
+        return ESP_FAIL;
+    }
+
+    /* The host task returns from nimble_port_run() once it services the stop
+     * event, then deletes itself in nimble_port_freertos_deinit(). Give it a
+     * moment before freeing the host structures it was using. */
+    vTaskDelay(pdMS_TO_TICKS(20));
+    esp_err_t err = nimble_port_deinit();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_deinit failed: %s", esp_err_to_name(err));
+    }
+
+    if (s_ble_task != NULL) {
+        vTaskDelete(s_ble_task);
+        s_ble_task = NULL;
+    }
+    s_pause_req = false;
+    s_paused_ack = false;
+    s_synced = false;
+    ble_session_clear(false);
+    ble_reset_session_state();
+    s_started = false;
+
+    ESP_LOGI(TAG, "BLE stopped, heap %lu",
+             (unsigned long)esp_get_free_heap_size());
+    return err;
 }

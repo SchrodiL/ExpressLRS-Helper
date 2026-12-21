@@ -113,9 +113,10 @@ static void test_frame(void)
 
 static void test_chunk_headers(void)
 {
-    uint8_t data[16];
+    uint8_t data[128];
     fill_pattern(data, sizeof(data), 0x11);
     uint8_t chunk[BLE_CHUNK_MAX_LEN];
+    uint8_t big_chunk[BLE_CHUNK_MAX_LEN_LARGE];
 
     TEST_ASSERT(ble_chunk_count_for_frame(0) == 0);
     TEST_ASSERT(ble_chunk_count_for_frame(1) == 1);
@@ -125,6 +126,16 @@ static void test_chunk_headers(void)
     TEST_ASSERT(ble_chunk_count_for_frame(100) == 7);
     TEST_ASSERT(ble_chunk_count_for_frame(512) == 32);
     TEST_ASSERT(ble_chunk_count_for_frame(513) == 0);
+
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(0, 16) == 0);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(1, 128) == 1);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(100, 64) == 2);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(512, 128) == 4);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(512, 16) == 32);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(512, 1) == 0); /* > 32 chunks */
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(100, 0) == 0);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(100, 129) == 0);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(513, 128) == 0);
 
     size_t n = ble_chunk_encode(5, 2, 7, data, 16, chunk, sizeof(chunk));
     TEST_ASSERT(n == 20);
@@ -154,8 +165,19 @@ static void test_chunk_headers(void)
     TEST_ASSERT(ble_chunk_encode(1, 0, 1, data, 4, chunk, 7) == 0);
     TEST_ASSERT(ble_chunk_encode(1, 0, 1, data, 1, NULL, sizeof(chunk)) == 0);
 
+    /* Negotiated large chunks carry up to 128 data bytes (132 total). */
+    fill_pattern(data, sizeof(data), 0x22);
+    n = ble_chunk_encode(9, 0, 1, data, 128, big_chunk, sizeof(big_chunk));
+    TEST_ASSERT(n == BLE_CHUNK_MAX_LEN_LARGE);
+    TEST_ASSERT(big_chunk[0] == BLE_CHUNK_MARKER);
+    TEST_ASSERT(ble_chunk_decode(big_chunk, n, &c));
+    TEST_ASSERT(c.msg_id == 9 && c.index == 0 && c.count == 1 && c.data_len == 128);
+    TEST_ASSERT(memcmp(c.data, data, 128) == 0);
+    TEST_ASSERT(ble_chunk_encode(9, 0, 1, data, 129, big_chunk, sizeof(big_chunk)) == 0);
+    TEST_ASSERT(ble_chunk_encode(9, 0, 1, data, 128, big_chunk, 131) == 0);
+
     /* Decoder rejects bad marker/length/count/index/msg id. */
-    uint8_t bad[BLE_CHUNK_MAX_LEN + 1];
+    uint8_t bad[BLE_CHUNK_MAX_LEN_LARGE + 1];
     memset(bad, 0, sizeof(bad));
     bad[0] = BLE_CHUNK_MARKER;
     bad[1] = 1;
@@ -166,7 +188,11 @@ static void test_chunk_headers(void)
     TEST_ASSERT(!ble_chunk_decode(bad, 4, &c));
     bad[0] = BLE_CHUNK_MARKER;
     TEST_ASSERT(!ble_chunk_decode(bad, 3, &c));
-    TEST_ASSERT(!ble_chunk_decode(bad, 21, &c));
+    TEST_ASSERT(ble_chunk_decode(bad, 21, &c));
+    TEST_ASSERT(c.data_len == 17);
+    TEST_ASSERT(ble_chunk_decode(bad, BLE_CHUNK_MAX_LEN_LARGE, &c));
+    TEST_ASSERT(c.data_len == BLE_CHUNK_DATA_MAX_LARGE);
+    TEST_ASSERT(!ble_chunk_decode(bad, BLE_CHUNK_MAX_LEN_LARGE + 1, &c));
     bad[1] = 0;
     TEST_ASSERT(!ble_chunk_decode(bad, 4, &c));
     bad[1] = 1;
@@ -242,6 +268,14 @@ static void test_reassembly(void)
     TEST_ASSERT(feed_frame_with_order(&r, 9, frame, 100, order, 7, &complete, &out_len, out));
     TEST_ASSERT(complete == 1 && out_len == 100 && memcmp(out, frame, 100) == 0);
 
+    /* A completed frame leaves the reassembler idle: an immediate second
+     * frame reusing the same msg_id and count must reassemble too. */
+    fill_pattern(frame, 100, 0x43);
+    complete = 0;
+    out_len = 0;
+    TEST_ASSERT(feed_frame_with_order(&r, 9, frame, 100, order, 7, &complete, &out_len, out));
+    TEST_ASSERT(complete == 1 && out_len == 100 && memcmp(out, frame, 100) == 0);
+
     /* Single-chunk frame completes immediately. */
     ble_reassembler_init(&r);
     static const uint8_t tiny[7] = { 1, 1, 1, 0, 0, 0xAA, 0xBB };
@@ -309,13 +343,14 @@ static void test_reassembly(void)
     uint8_t bad[4] = { 0x00, 7, 1, 3 };
     TEST_ASSERT(ble_reassembler_feed(&r, bad, sizeof(bad)) == BLE_REASM_IGNORED);
     TEST_ASSERT(ble_reassembler_feed(&r, bad, 3) == BLE_REASM_IGNORED);
-    uint8_t bad_len[BLE_CHUNK_MAX_LEN + 1];
+    uint8_t bad_len[BLE_CHUNK_MAX_LEN_LARGE + 1];
     memset(bad_len, 0, sizeof(bad_len));
     bad_len[0] = BLE_CHUNK_MARKER;
     bad_len[1] = 7;
     bad_len[2] = 1;
     bad_len[3] = 3;
-    TEST_ASSERT(ble_reassembler_feed(&r, bad_len, 21) == BLE_REASM_IGNORED);
+    TEST_ASSERT(ble_reassembler_feed(&r, bad_len, BLE_CHUNK_MAX_LEN_LARGE + 1) ==
+                BLE_REASM_IGNORED);
     bad_len[3] = 33; /* exceeds 512-byte frame limit */
     TEST_ASSERT(ble_reassembler_feed(&r, bad_len, 20) == BLE_REASM_IGNORED);
     feed_chunk(&r, 7, 1, 3, c1, 16, BLE_REASM_PROGRESS);
@@ -332,6 +367,32 @@ static void test_reassembly(void)
         size_t clen = ble_chunk_encode(200, i, 32, frame + off, 16, chunk, sizeof(chunk));
         TEST_ASSERT(clen == 20);
         TEST_ASSERT(ble_reassembler_feed(&r, chunk, clen) == exp);
+    }
+    TEST_ASSERT(r.len == 512 && memcmp(r.buf, frame, 512) == 0);
+
+    /* Negotiated large chunks: 100-byte frame as 64 + 36, out of order. */
+    fill_pattern(frame, 100, 0x77);
+    ble_reassembler_init(&r);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(100, 64) == 2);
+    uint8_t big_chunk[BLE_CHUNK_MAX_LEN_LARGE];
+    size_t blen = ble_chunk_encode(201, 1, 2, frame + 64, 36, big_chunk, sizeof(big_chunk));
+    TEST_ASSERT(blen == 40);
+    TEST_ASSERT(ble_reassembler_feed(&r, big_chunk, blen) == BLE_REASM_PROGRESS);
+    blen = ble_chunk_encode(201, 0, 2, frame, 64, big_chunk, sizeof(big_chunk));
+    TEST_ASSERT(blen == 68);
+    TEST_ASSERT(ble_reassembler_feed(&r, big_chunk, blen) == BLE_REASM_COMPLETE);
+    TEST_ASSERT(r.len == 100 && memcmp(r.buf, frame, 100) == 0);
+
+    /* A full 512-byte frame as 4 x 128 data bytes reassembles. */
+    fill_pattern(frame, 512, 0x66);
+    ble_reassembler_init(&r);
+    TEST_ASSERT(ble_chunk_count_for_frame_ex(512, 128) == 4);
+    for (uint8_t i = 0; i < 4; i++) {
+        blen = ble_chunk_encode(202, i, 4, frame + (size_t)i * 128, 128,
+                                big_chunk, sizeof(big_chunk));
+        TEST_ASSERT(blen == BLE_CHUNK_MAX_LEN_LARGE);
+        const ble_reasm_result_t exp = (i == 3) ? BLE_REASM_COMPLETE : BLE_REASM_PROGRESS;
+        TEST_ASSERT(ble_reassembler_feed(&r, big_chunk, blen) == exp);
     }
     TEST_ASSERT(r.len == 512 && memcmp(r.buf, frame, 512) == 0);
 
@@ -386,7 +447,7 @@ static void test_pong_status(void)
     size_t n = ble_build_pong(&p, buf, sizeof(buf));
     TEST_ASSERT(n == 7);
     TEST_ASSERT(buf[0] == 1 && buf[1] == 1 && buf[2] == 2 && buf[3] == 3);
-    TEST_ASSERT(buf[4] == 0x3F && buf[5] == 0x00 && buf[6] == 1);
+    TEST_ASSERT(buf[4] == 0xFF && buf[5] == 0x00 && buf[6] == 1);
     TEST_ASSERT(ble_build_pong(&p, buf, 6) == 0);
     TEST_ASSERT(ble_build_pong(NULL, buf, sizeof(buf)) == 0);
     ble_pong_payload_t po;

@@ -837,7 +837,8 @@ size_t crsf_params_build_request_frame(uint8_t device_id, uint8_t field_id, uint
 	}
 
 	// CRSF extended frame format (aligned with EdgeTX ELRS Lua):
-	// [0] = SYNC (0xC8)
+	// [0] = First byte 0xEE: EdgeTX crossfireTelemetryPush() emits the module
+	//       address as the leading byte (ELRS accepts 0xEE or 0xC8 sync).
 	// [1] = Length (payload bytes, excluding sync and length itself)
 	// [2] = Type (0x2C for param request)
 	// [3] = Destination device address (0xEE = module)
@@ -846,7 +847,7 @@ size_t crsf_params_build_request_frame(uint8_t device_id, uint8_t field_id, uint
 	// [6] = Chunk
 	// [7] = CRC
 	
-	out[0] = 0xC8;                      // SYNC
+	out[0] = 0xEE;                      // MODULE_ADDRESS (EdgeTX Lua framing)
 	out[1] = 6;                          // Length: type(1) + dest(1) + origin(1) + field(1) + chunk(1) + crc(1)
 	out[2] = CRSF_FRAMETYPE_PARAM_REQUEST;
 	out[3] = device_id;                  // Destination (0xEE)
@@ -870,7 +871,9 @@ size_t crsf_params_build_write_frame(uint8_t device_id, uint8_t field_id, const 
 		return 0;
 	}
 
-	out[0] = 0xC8;                      // SYNC
+	// Match EdgeTX crossfireTelemetryPush(): the leading byte is the module
+	// address 0xEE rather than 0xC8; ELRS accepts both.
+	out[0] = 0xEE;                      // MODULE_ADDRESS (EdgeTX Lua framing)
 	out[1] = (uint8_t)(5 + value_len);  // type + dest + origin + field + value + crc
 	out[2] = CRSF_FRAMETYPE_PARAM_WRITE;
 	out[3] = device_id;                 // Destination

@@ -31,6 +31,10 @@ extern "C" {
 #define BLE_CHUNK_HEADER_LEN          4
 #define BLE_CHUNK_DATA_MAX            16
 #define BLE_CHUNK_MAX_LEN             (BLE_CHUNK_HEADER_LEN + BLE_CHUNK_DATA_MAX) /* 20 */
+/* Large chunks are opt-in per connection (PING payload with the requested
+ * data size), capped at 128 data bytes, so legacy 16-byte peers keep working. */
+#define BLE_CHUNK_DATA_MAX_LARGE      128
+#define BLE_CHUNK_MAX_LEN_LARGE       (BLE_CHUNK_HEADER_LEN + BLE_CHUNK_DATA_MAX_LARGE) /* 132 */
 #define BLE_CHUNK_MAX_COUNT           32 /* ceil(BLE_PROTO_MAX_FRAME / 16) */
 
 /* ---- frame opcodes ---- */
@@ -44,6 +48,7 @@ extern "C" {
 #define BLE_OP_RELOAD_PARAMS          0x22
 #define BLE_OP_GET_UID                0x23
 #define BLE_OP_SET_BIND_PHRASE        0x24
+#define BLE_OP_SET_MODEL_ID           0x25
 #define BLE_OP_FC_FETCH_START         0x30
 #define BLE_OP_FC_FETCH_STATUS        0x31
 #define BLE_OP_FC_GET_MODE            0x32
@@ -58,6 +63,7 @@ extern "C" {
 #define BLE_OP_RELOAD_RESP            0xA2
 #define BLE_OP_GET_UID_RESP           0xA3
 #define BLE_OP_SET_BIND_PHRASE_RESP   0xA4
+#define BLE_OP_SET_MODEL_ID_RESP      0xA5
 #define BLE_OP_FC_FETCH_START_RESP    0xB0
 #define BLE_OP_FC_FETCH_STATUS_RESP   0xB1
 #define BLE_OP_FC_GET_MODE_RESP       0xB2
@@ -130,6 +136,17 @@ typedef struct {
     uint8_t uid[6];
 } ble_binding_uid_t;
 
+/* ---- model ID select (0x25; ELRS Model Match uses 0..63) ---- */
+#define BLE_MODEL_ID_MAX               63u
+
+enum {
+    BLE_MODEL_ID_OK = 0,
+    BLE_MODEL_ID_AUTH_REQUIRED = 1,
+    BLE_MODEL_ID_NOT_CONFIG = 2,
+    BLE_MODEL_ID_BAD_ARGS = 3,
+    BLE_MODEL_ID_FAILED = 4,
+};
+
 /* ---- flight-controller mode fetch (0x30..0x32) ---- */
 enum {
     BLE_FC_OK = 0,
@@ -168,7 +185,9 @@ enum {
 #define BLE_CAP_CONFIG_MODE_REQUEST   (1u << 3)
 #define BLE_CAP_RELOAD_PARAMS         (1u << 4)
 #define BLE_CAP_FC_MODES              (1u << 5)
-#define BLE_CAP_ALL                   (0x003Fu)
+#define BLE_CAP_LARGE_CHUNKS          (1u << 6)
+#define BLE_CAP_MODEL_ID_WRITE        (1u << 7)
+#define BLE_CAP_ALL                   (0x00FFu)
 
 typedef struct {
     uint8_t protocol_version;
@@ -380,11 +399,13 @@ typedef struct {
     uint8_t msg_id;   /* 1..255 */
     uint8_t index;    /* 0..count-1 */
     uint8_t count;    /* 1..255 */
-    uint8_t data_len; /* <= 16 */
+    uint8_t data_len; /* <= 128 (16 unless large chunks were negotiated) */
     const uint8_t *data;
 } ble_chunk_t;
 
 size_t ble_chunk_count_for_frame(size_t frame_len);
+/* Chunk count with an explicit data payload size (1..128), or 0 if invalid. */
+size_t ble_chunk_count_for_frame_ex(size_t frame_len, size_t data_max);
 size_t ble_chunk_encode(uint8_t msg_id, uint8_t index, uint8_t count,
                         const uint8_t *data, size_t data_len,
                         uint8_t *out, size_t out_cap);
@@ -400,7 +421,10 @@ typedef struct {
     uint8_t count;
     uint32_t received_mask;
     uint8_t chunk_len[BLE_CHUNK_MAX_COUNT];
+    uint16_t chunk_off[BLE_CHUNK_MAX_COUNT];
+    uint16_t staged_len;
     uint16_t len;
+    uint8_t staging[BLE_PROTO_MAX_FRAME];
     uint8_t buf[BLE_PROTO_MAX_FRAME];
 } ble_reassembler_t;
 
