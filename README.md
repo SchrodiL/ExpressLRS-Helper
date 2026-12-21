@@ -33,6 +33,8 @@ For a blank chip, short IO9 to GND while powering up to enter download mode; see
 
 For OTA, upload the built `build/elrshelper.bin` from the `http://10.0.0.1` web page.
 
+Browser install (no ESP-IDF needed): open <https://schrodil.github.io/ExpressLRS-Helper/flash.html> in desktop Chrome or Edge, connect the board over USB, and click **Install firmware**. It writes the bootloader, partition table, application and OTA data built from the same commit; theme assets and saved settings stay in place. For theme changes only, use the [Theme editor](https://schrodil.github.io/ExpressLRS-Helper/). To try the flasher locally, run `idf.py build`, then `node tools/flasher/pack-firmware.mjs`, and serve `tools/simulator`.
+
 ### Usage
 
 - Power the board from the radio module bay; it boots into forwarding/monitor mode.
@@ -86,6 +88,8 @@ idf.py -p COMx flash
 空白芯片首次烧录时，上电前将 IO9 短接到 GND 进入下载模式，详细步骤见 [HARDWARE.md](HARDWARE.md)。
 
 OTA 更新：在 `http://10.0.0.1` 页面上传编译生成的 `build/elrshelper.bin`。
+
+网页安装（无需 ESP-IDF）：用桌面版 Chrome 或 Edge 打开 <https://schrodil.github.io/ExpressLRS-Helper/flash.html>，用 USB 连接开发板，点击 **安装固件**。页面写入由同一提交构建的引导程序、分区表、应用固件和 OTA 数据；主题素材和已保存的设置会保留。只改主题请用[主题编辑器](https://schrodil.github.io/ExpressLRS-Helper/)。本地预览烧写页：先运行 `idf.py build`，再执行 `node tools/flasher/pack-firmware.mjs`，然后启动静态服务器打开 `tools/simulator`。
 
 ### 使用说明
 

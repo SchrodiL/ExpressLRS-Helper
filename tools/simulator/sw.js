@@ -32,7 +32,7 @@
  * the following launch.
  */
 
-const CACHE_NAME = 'elrs-theme-v5';
+const CACHE_NAME = 'elrs-theme-v6';
 // CacheStorage is shared by every app on the origin (schrodil.github.io hosts
 // all of the owner's Pages sites), so cleanup must only ever touch our own
 // caches. Deleting everything else would silently wipe a sibling app's data.
@@ -47,13 +47,16 @@ const SCOPE_URL = new URL('./', self.location).href;
 const SHELL = [
   './',
   './index.html',
+  './flash.html',
   './style.css',
   './manifest.webmanifest',
   './js/app.js',
   './js/anim-import.js',
   './js/bytes.js',
   './js/color.js',
+  './js/firmware.js',
   './js/flash.js',
+  './js/flasher.js',
   './js/fontbake.js',
   './js/format.js',
   './js/i18n.js',
@@ -82,13 +85,51 @@ function isCacheable(response) {
   return !!response && response.status === 200 && response.type === 'basic';
 }
 
+/**
+ * The firmware payload (flasher images + manifest.json) is built in CI and is
+ * not part of the static shell list because local checkouts do not have it.
+ * When a manifest is published, cache it and every image it names so the
+ * flasher also works offline; when there is no manifest (plain local server),
+ * skip it without breaking the editor's offline install.
+ */
+async function precacheFirmware(cache) {
+  const manifestUrl = new URL('firmware/manifest.json', SCOPE_URL).href;
+  let response;
+  try {
+    response = await fetch(manifestUrl, { cache: 'reload' });
+  } catch {
+    return; // no network during install; the shell addAll above already ran
+  }
+  if (!response.ok) return; // 404 locally: no firmware staged
+  let manifest;
+  try {
+    // Clone before parsing: the original response body is stored in the cache.
+    manifest = await response.clone().json();
+  } catch {
+    throw new Error('firmware/manifest.json is not valid JSON');
+  }
+  const urls = [manifestUrl];
+  for (const part of Array.isArray(manifest.parts) ? manifest.parts : []) {
+    if (!part || typeof part.path !== 'string' || !part.path) continue;
+    urls.push(new URL(`firmware/${part.path}`, SCOPE_URL).href);
+  }
+  await cache.put(manifestUrl, response);
+  for (const url of urls.slice(1)) {
+    const partResponse = await fetch(url, { cache: 'reload' });
+    if (!isCacheable(partResponse)) {
+      throw new Error(`firmware part unavailable: ${url}`);
+    }
+    await cache.put(url, partResponse);
+  }
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
       // addAll rejects the whole install if one file is missing, which is what
       // we want: a half-cached shell would fail offline in confusing ways.
-      .then((cache) => cache.addAll(SHELL))
+      .then((cache) => cache.addAll(SHELL).then(() => precacheFirmware(cache)))
       .then(() => self.skipWaiting()),
   );
 });

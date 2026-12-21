@@ -294,6 +294,33 @@ const cases = [
             write(root, 'manifest.webmanifest', JSON.stringify(manifest, null, 2));
         },
     },
+
+    // --- staged firmware payload ------------------------------------------
+    {
+        name: 'firmware manifest references a missing image',
+        apply: (root) => {
+            write(root, 'firmware/manifest.json', JSON.stringify({
+                name: 'ELRS Helper',
+                version: 'test',
+                chip: 'ESP32-C3',
+                flash: { mode: 'dio', freq: '80m', size: '4MB' },
+                parts: [{ path: 'bootloader.bin', offset: 0, size: 4, sha256: '0'.repeat(64) }],
+            }, null, 2));
+        },
+    },
+    {
+        name: 'firmware image hash does not match the manifest',
+        apply: (root) => {
+            write(root, 'firmware/bootloader.bin', Buffer.from([0xe9, 0, 0, 0]));
+            write(root, 'firmware/manifest.json', JSON.stringify({
+                name: 'ELRS Helper',
+                version: 'test',
+                chip: 'ESP32-C3',
+                flash: { mode: 'dio', freq: '80m', size: '4MB' },
+                parts: [{ path: 'bootloader.bin', offset: 0, size: 4, sha256: '0'.repeat(64) }],
+            }, null, 2));
+        },
+    },
 ];
 
 let failed = 0;

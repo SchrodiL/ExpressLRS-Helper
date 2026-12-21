@@ -79,3 +79,29 @@ test('preset names exist in both languages', () => {
   }
   setLang('en');
 });
+
+test('firmware flasher guidance exists in both languages', () => {
+  const keys = ['flashTitle', 'flashSubtitle', 'editorLink', 'firmwareHeading',
+    'firmwareLoading', 'firmwareMissing', 'firmwareLoadFailed', 'firmwareVersion',
+    'firmwareTarget', 'firmwareFlash', 'partName', 'partOffset', 'partSize',
+    'flashFirmware', 'flashNoSerial', 'flashSteps', 'flashStep1', 'flashStep2',
+    'flashStep3', 'flashNotes', 'flashThemeHint', 'flashOfflineNote',
+    'flashLoadingImage', 'flashStageConnecting', 'flashStageWriting',
+    'flashStageResetting', 'flashFirmwareDone', 'flashFirmwareFailed'];
+  for (const lang of ['en', 'zh']) {
+    setLang(lang);
+    for (const key of keys) {
+      assert.notEqual(t(key), key, `${lang}:${key}`);
+    }
+  }
+  setLang('en');
+  for (const key of ['flashSubtitle', 'flashNoSerial', 'flashStep1',
+    'flashStep2', 'flashStep3', 'flashNotes', 'flashThemeHint', 'flashOfflineNote']) {
+    for (const sentence of t(key).split(/(?<=[.!?…])\s+/)) {
+      const words = sentence.trim().split(/\s+/).filter(Boolean);
+      assert.ok(words.length <= 20, `${key}: ${words.length} words in "${sentence}"`);
+    }
+  }
+  const ready = t('firmwareReady', { version: 'abc1234' });
+  assert.match(ready, /abc1234/);
+});

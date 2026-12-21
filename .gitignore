@@ -31,6 +31,8 @@ build/
 *.bin
 *.elf
 *.map
+# Firmware payload staged for the browser flasher by tools/flasher/pack-firmware.mjs
+tools/simulator/firmware/
 # Checked-in bare-metal pieces used by the editor and RV32 tests
 !tools/rv32sim/prebuilt/*.elf
 !tools/simulator/vendor/*.elf

@@ -11,6 +11,13 @@
 // dependencies inlined, and it is imported lazily so the embedded Android
 // editor (which has no WebSerial and no Flash action) does not ship it.
 
+import {
+    assertSupportedChip,
+    buildFirmwareFlashRequest,
+    overallProgress,
+    verifyFirmwareParts,
+} from './firmware.js';
+
 export const ASSETS_ADDRESS = 0x360000;
 export const ASSETS_CAPACITY = 0xa0000;
 
@@ -86,6 +93,91 @@ export async function flashAssets(bytes, { onProgress, onLog } = {}) {
 
         await loader.after('hard_reset');
         log('assets written, device reset');
+        return chip;
+    } finally {
+        try {
+            await transport.disconnect();
+        } catch (error) {
+            log(`disconnect: ${error.message}`);
+        }
+    }
+}
+
+/**
+ * Erase and write a complete firmware image (bootloader, partition table,
+ * OTA data and application) at the offsets listed in the manifest, then
+ * hard-reset the device. Theme assets in 0x360000 and NVS are left untouched.
+ *
+ * Every part is size- and SHA-256-checked before the serial port is opened, so
+ * a truncated or swapped image never reaches flash. The optional hooks let
+ * callers inject a fake serial port and loader for tests.
+ *
+ * @param {object} manifest parsed manifest from parseFirmwareManifest()
+ * @param {Record<string, Uint8Array>|Map<string, Uint8Array>} files image bytes by path
+ * @param {{onProgress?:(frac:number)=>void, onLog?:(line:string)=>void,
+ *          onStage?:(stage:string)=>void, requestPort?:()=>Promise<any>,
+ *          loadEsptool?:()=>Promise<any>}} hooks
+ */
+export async function flashFirmware(manifest, files, {
+    onProgress,
+    onLog,
+    onStage,
+    requestPort,
+    loadEsptool,
+} = {}) {
+    await verifyFirmwareParts(manifest, files);
+    const fileArray = buildFirmwareFlashRequest(manifest, files);
+
+    const openPort = requestPort ?? (() => {
+        if (typeof navigator === 'undefined' || !('serial' in navigator)) {
+            throw new Error('WebSerial is unavailable; use Chrome or Edge, and serve the page over https or localhost');
+        }
+        return navigator.serial.requestPort();
+    });
+    const load = loadEsptool ?? (() => import('../vendor/esptool-js-0.7.1.js'));
+    const log = (line) => { if (onLog) onLog(String(line)); };
+    const stage = (name) => { if (onStage) onStage(name); };
+
+    stage('connecting');
+    const port = await openPort();
+    const { ESPLoader, Transport } = await load();
+    const transport = new Transport(port, true);
+    let loader;
+
+    try {
+        loader = new ESPLoader({
+            transport,
+            baudrate: 115200,
+            terminal: {
+                clean: () => {},
+                writeLine: log,
+                write: log,
+            },
+        });
+
+        const chip = await loader.main();
+        log(`connected: ${chip}`);
+        assertSupportedChip(chip);
+
+        stage('writing');
+        await loader.writeFlash({
+            fileArray,
+            flashMode: manifest.flash.mode,
+            flashFreq: manifest.flash.freq,
+            flashSize: manifest.flash.size,
+            eraseAll: false,
+            compress: true,
+            reportProgress: (index, written, total) => {
+                if (onProgress) {
+                    onProgress(overallProgress(manifest.parts, index, written, total));
+                }
+            },
+        });
+
+        stage('resetting');
+        await loader.after('hard_reset');
+        log('firmware written, device reset');
+        stage('done');
         return chip;
     } finally {
         try {

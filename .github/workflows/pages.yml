@@ -1,18 +1,25 @@
-name: Deploy theme editor
+name: Deploy theme editor and firmware flasher
 
-# Publishes tools/simulator as the installable editor at
+# Publishes tools/simulator as the installable editor and firmware flasher at
 # https://schrodil.github.io/ExpressLRS-Helper/
 #
-# The editor is a plain static app (no build step), so the workflow only has to
-# upload the folder. GitHub Pages serves it over https, which is what both
-# service workers and WebSerial require: navigator.serial is unavailable on
-# plain http and on file://.
+# The app is plain static files. CI also builds the ESP-IDF firmware from this
+# commit and stages its images under tools/simulator/firmware/, so the flasher
+# page always offers firmware built from the same revision it is served from.
+# GitHub Pages serves the site over https, which both service workers and
+# WebSerial require: navigator.serial is unavailable on plain http and file://.
 
 on:
   push:
     branches: [main]
     paths:
       - 'tools/simulator/**'
+      - 'tools/flasher/**'
+      - 'tools/tests/check-shell.mjs'
+      - 'main/**'
+      - 'CMakeLists.txt'
+      - 'partitions.csv'
+      - 'sdkconfig.defaults'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -41,6 +48,25 @@ jobs:
       # the manifest stops being installable. All four break the offline promise
       # without breaking the online page, so they cannot be caught by hand.
       - name: Check the installable shell
+        run: node tools/tests/check-shell.mjs tools/simulator
+
+      # Build with the same ESP-IDF release used on the desktop, inside the
+      # official container image, so no ESP-IDF install is needed on the runner.
+      - name: Build firmware
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/project" \
+            -w /project \
+            espressif/idf:v5.4.2 \
+            idf.py build
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+
+      - name: Stage browser flasher payload
+        run: node tools/flasher/pack-firmware.mjs --version "${GITHUB_SHA::7}"
+
+      # Re-run the static check with firmware staged: validates
+      # firmware/manifest.json (offsets, sizes, SHA-256) against the images.
+      - name: Check the staged firmware payload
         run: node tools/tests/check-shell.mjs tools/simulator
 
       - uses: actions/configure-pages@v5
