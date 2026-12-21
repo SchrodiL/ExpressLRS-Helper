@@ -1,6 +1,6 @@
 # ELRS Helper — Android BLE 客户端（协议 v1）
 
-原生 Android 应用：Kotlin + XML Views，`android.app.Activity` 单 Activity，**不使用 AndroidX / Compose / WebView / TTS / 网络权限**。
+原生 Android 应用：Kotlin + XML Views，`android.app.Activity` 单 Activity，**不使用 AndroidX / Compose / TTS / 网络权限**；主界面全部为原生 View，仅“主题编辑器”页使用 Android framework `WebView` 离线承载 `tools/simulator`。
 运行时依赖只有 Kotlin stdlib（`org.jetbrains.kotlin:kotlin-stdlib:2.0.21`，由 Kotlin 插件自动添加），其余全部是 Android framework API。
 
 对应固件协议：[`../docs/ble-protocol.md`](../docs/ble-protocol.md)（BLE GATT v1，权威规范）。  
@@ -78,6 +78,14 @@
    - 语音片段从中英两套 EdgeTX v2.12.3 语音包（GPL-2.0）离线生成，覆盖 49 个模式和通用开/关，共 298 个 16 kHz 单声道 16-bit WAV（`res/raw/mode_<zh|en>_<key>.wav` 为不带开/关后缀的仅模式音频，`mode_<zh|en>_<key>_<on|off>.wav` 为开/关音频，生成脚本 `tools/audio/build_mode_clips.py`，所有模式音频同样经 +6 dB 增益与峰值限制处理，峰值样本 32275）；全局可选中文/English 播报语言。新增覆盖 22 个 Betaflight/INAV 模式（`osd_off`、`telemetry`、`beeper`、`blackbox`、`blackbox_erase`、`failsafe`、`headfree`、`headadj`、`home_reset`、`auto_tune`、`fpv_angle_mix`、`lights`、`leds_off`、`gps_rescue`、`brake`、`pit_mode`、`loiter`、`servo_autotrim`、`auto_level_trim`、`stick_commands_disable`、`soaring`、`mission`），其中中文语音包缺少对应短语的新模式复用整段英文音频；未收录模式（如 CAMSTAB、GCS NAV、USER1..4、相机/云台控制）仍使用通用开/关音频并可手动改选。PREARM（预解锁）在 EdgeTX 语音包中没有单独的裸音频：仅模式/开使用 `preact.wav`，关使用 `off.wav`。功能块在“快捷设置”行提供三个按钮：“仅模式”“模式开/关”和“恢复默认”。“仅模式”批量把所有模式的播报样式设为仅模式、开启音频设为模式名（无后缀）、关闭音频设为不播报（未识别模式不播音频）；“模式开/关”批量设为模式开/关样式、进入播开、退出播关；两者只修改样式与音频片段，不改启用状态、播报方式/次数时长预设，也不锁定逐项选择框编辑（每个条目仍可用自己的“仅模式/模式开/关”下拉框单独覆盖）。“恢复默认”是一次性按钮，把所有可拖动触发范围恢复为从 FC 读取的原始 start/end（不改音频、样式、启用状态或次数时长）。设置与读取结果持久化在 `elrs_helper_prefs`（规则编码当前为 v3，兼容读取 v1/v2 旧数据），重连或重启后继续生效；切换状态只在链路有效时触发，修改设置/重新读取会静默重建基线。
    - 播报通过原有 `VoicePlayer`（模式播报优先级低于固定告警，可被告警打断；重复次数受总时长窗口约束）和 `VibrationPlayer`（按次数均匀分配脉冲）执行；AndroidManifest 增加 `VIBRATE` 权限。
 
+7. **主题编辑器（仅编辑 / 导出 `assets.bin`）**
+   - 主界面标题区“主题编辑器”按钮进入独立全屏 `ThemeEditorActivity`（锁定竖屏、黑色状态栏/导航栏；系统栏与输入法 inset 施加在 `FrameLayout` 容器上，由容器避让状态栏，避免 WebView 自身忽略 padding 导致顶栏压到状态栏）。
+   - 直接复用仓库 `tools/simulator` 网页编辑器，不维护第二份副本：Gradle `syncThemeEditorAssets` 在构建时把运行时文件同步到 `app/build/generated/themeEditorAssets/theme_editor` 并打包进 APK 的 `assets/theme_editor/`（排除 `test/`、`README.md`、`package.json`、`sw.js`、`vendor/ui.wasm`、`vendor/esptool-js-0.7.1.js`、`vendor/LICENSE-esptool-js.txt`）。
+   - 页面从虚拟 HTTPS 源 `https://appassets.androidplatform.net/theme_editor/index.html` 加载，由 `WebViewClient.shouldInterceptRequest` 从 APK assets 读取（不使用 `file://`，无需 `INTERNET` 权限）；ES 模块、`fetch('vendor/ui.rv32.elf')`、RV32 固件预览、图片/字体处理与容器导出逻辑沿用网页端。
+   - 文件导入使用 `WebChromeClient.onShowFileChooser` → 系统 `ACTION_OPEN_DOCUMENT` 多选（不请求存储权限）；导出由 JS 桥 `AndroidThemeEditor.exportAssets(base64, "assets.bin")` 交给 `ACTION_CREATE_DOCUMENT`，由系统文件选择器选择位置并写入 `assets.bin`（上限 640 KB，与固件 `assets` 分区一致）。
+   - App 内为**仅编辑 / 导出**模式：隐藏“烧写(Flash)”与 PWA 安装按钮，不加载 WebSerial / esptool-js；网页/PWA 端仍保留原有的直接 WebSerial 烧写。预览区五向控制改为五个可见按钮（上 / 左 / 确认 / 右 / 下），已移除摇杆与拖动映射；快捷页顺序除拖动外提供 ▲/▼ 按钮以适配触屏；工程自动保存在 WebView `localStorage`（清除应用数据会清空）。
+   - 左侧 7 个页面缩略图（设备页 + 6 个快捷页）由同一真实固件实例逐页抓取（`body[data-thumbnails="firmware"]`），主题/背景/配色/字体/页序变化后重建缓存，仅加载中或模拟器不可用时回退 `scenes.js` 静态绘制；五向按钮改为 10 px 圆角矩形，移除预览框向下投影，消除“上”按钮顶部黑色渐变。
+
 ### 告警规则（纯 Kotlin `AlertEngine`，`app/src/main/java/com/elrshelper/remote/alert/AlertEngine.kt`）
 
 调用约定：BLE READY 时 `setBleConnected(t, true)`，断开时 `setBleConnected(t, false)`；每个遥测通知调用 `feed(nowMs, telemetry)`；每个 STATUS 响应调用 `feedStatus(nowMs, moduleConnected)`；UI 每 250 ms 调用 `tick(nowMs)`。`feed` / `feedStatus` / `tick` 返回本次应播报的告警 ID 列表（按优先级排序）。
@@ -110,13 +118,14 @@ android/
 ├── gradlew / gradlew.bat / gradle/wrapper/*        (Gradle 8.9 wrapper)
 ├── .gitignore
 └── app/
-    ├── build.gradle.kts                           (AGP 8.7.3, Kotlin 2.0.21, no AndroidX)
+    ├── build.gradle.kts                           (AGP 8.7.3, Kotlin 2.0.21, no AndroidX; syncThemeEditorAssets 同步 tools/simulator)
     ├── proguard-rules.pro
     └── src/
         ├── main/
         │   ├── AndroidManifest.xml
         │   ├── java/com/elrshelper/remote/
         │   │   ├── MainActivity.kt                (UI + BLE/协议/参数/告警编排)
+        │   │   ├── ThemeEditorActivity.kt         (离线主题编辑器 WebView 宿主 + 文件选择/导出桥)
         │   │   ├── protocol/                      (纯 Kotlin，可 JVM 测试)
         │   │   │   ├── ProtocolConstants.kt       (UUID/opcode/能力位/常量)
         │   │   │   ├── Bytes.kt                   (LE 读写、十六进制)
@@ -137,7 +146,7 @@ android/
         │   │   ├── settings/FcModePrefs.kt        (FC 规则/朗读语言/FC 原始范围持久化 v3)
         │   │   └── ui/                            (ChannelBarsView, FullWidthTitleView, SettingsDialog, Ui 工具)
         │   └── res/
-        │       ├── layout/                        (activity_main + 4 个 section + spinner item)
+        │       ├── layout/                        (activity_main + activity_theme_editor + 4 个 section + spinner item)
         │       ├── drawable/ color/ mipmap-anydpi-v26/ values/
         │       └── raw/*.wav                      (10 个固定语音 + 298 个 FC 模式语音，共 308 个)
         └── test/java/com/elrshelper/remote/
@@ -173,6 +182,7 @@ cd android
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
+- `assembleDebug` 自动先运行 `:app:syncThemeEditorAssets`，把 `../tools/simulator` 的运行时文件同步到 `app/build/generated/themeEditorAssets/theme_editor` 并打包到 APK `assets/theme_editor/`；修改网页编辑器后重新构建即可，无需手动复制。
 - Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`
 - 单元测试报告：`android/app/build/reports/tests/testDebugUnitTest/index.html`
 - Lint 报告：`android/app/build/reports/lint-results-debug.html`
@@ -183,12 +193,13 @@ cd android
 
 | 检查 | 结果 |
 |---|---|
-| `gradlew.bat testDebugUnitTest --offline` | **BUILD SUCCESSFUL** — 147 个 JVM 测试全部通过（AlertEngine 30、ProtocolGolden 17、Param 14、ProtocolController 17、Messages 9、Telemetry 9、VoiceClip 3、ModeVoiceCatalog 7、FcRuleCodec 10、FcModeRulePreset 6、FcModeRange 6、FcModeAlertTiming 4、FcModeAlertEngine 12、FcModes 3） |
-| `gradlew.bat assembleDebug --offline` | **BUILD SUCCESSFUL** — `app-debug.apk` **15,898,902 字节（15.16 MiB）**（含 308 个未压缩 WAV，debug 签名） |
-| `gradlew.bat lintDebug --offline` | **0 errors**，163 warnings（HardcodedText / SetTextI18n / UnusedResources / Overdraw 等非阻断项；无 NewApi/InlinedApi 警告） |
+| `gradlew.bat testDebugUnitTest --offline` | **BUILD SUCCESSFUL** — 150 个 JVM 测试全部通过（AlertEngine 32、ProtocolGolden 17、Param 14、ProtocolController 17、Messages 10、Telemetry 9、VoiceClip 3、ModeVoiceCatalog 7、FcRuleCodec 10、FcModeRulePreset 6、FcModeRange 6、FcModeAlertTiming 4、FcModeAlertEngine 12、FcModes 3） |
+| `gradlew.bat assembleDebug --offline` | **BUILD SUCCESSFUL** — `app-debug.apk` **16,110,508 字节（15.36 MiB）**（含 308 个未压缩 WAV 与 28 个主题编辑器 assets 文件，debug 签名） |
+| `gradlew.bat lintDebug --offline` | **0 errors**，165 warnings（HardcodedText / SetTextI18n / UnusedResources / Overdraw 等非阻断项；无 NewApi/InlinedApi 警告；无 ThemeEditorActivity 相关告警） |
+| 主题编辑器检查 | Node 单测 86 个通过、`check-shell` PASS（30 个预缓存条目 / 28 个随包资源）、浏览器 smoke/持久化通过、PWA 离线/更新/Worker/poison/隔离测试通过（cache `elrs-theme-v5`）；RV32 固件测试通过（`test.mjs` 9/9、`test-interactive.mjs` 6/6）；`ui-live.mjs` PASS：左侧 7 张缩略图由真实固件抓取且与主预览一致（设备页像素匹配 92%，预设切换后重新抓取）、五个 64×44 圆角矩形按钮（10 px）及中/英标签、“上”按钮无顶部渐变/无预览框投影、Right/Left/Up/Down 点击驱动固件、Select 点击与指针点击后 Enter 行为正确、拖动空白区域无动作、焦点框与实时动画正常；headless Chrome 注入 `AndroidThemeEditor` 桥在 360×800 与 412×915 移动视口下验证：Flash 隐藏、导出按钮为 primary 并调用桥、▲/▼ 重排生效、无横向溢出；APK `assets/theme_editor/` 含 28 个文件（626,923 字节），不含 `sw.js` / esptool-js / `ui.wasm` / test / joystick |
 | 运行时依赖 | `:app:dependencies --configuration debugRuntimeClasspath` 仅 `org.jetbrains.kotlin:kotlin-stdlib:2.0.21`；测试仅 `junit:junit:4.13.2` |
 | 权限检查（`aapt2 dump badging`） | `BLUETOOTH_SCAN`（`neverForLocation`）、`BLUETOOTH_CONNECT`、`BLUETOOTH`/`BLUETOOTH_ADMIN`（maxSdk 30）、`ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION`（maxSdk 30）、`VIBRATE`；**没有 INTERNET 权限** |
-| APK 内容 | `classes*.dex` 共 8 个（主 dex 为 Kotlin stdlib，其余为应用类；debug 原生 multidex）；10 个固定告警 WAV + 298 个 FC 模式 WAV 全部 `method=0`（未压缩存储）并随包携带；无 AndroidX/Material 资源 |
+| APK 内容 | `classes*.dex` 共 8 个（主 dex 为 Kotlin stdlib，其余为应用类；debug 原生 multidex）；10 个固定告警 WAV + 298 个 FC 模式 WAV 全部 `method=0`（未压缩存储）并随包携带；`assets/theme_editor/` 为构建时从 `tools/simulator` 同步；无 AndroidX/Material 资源 |
 | DEX 兼容性检查 | 未引用 `BluetoothStatusCodes` 类（`SUCCESS` 常量已内联），API 26..30 设备不会因该类（API 31 引入）出现验证问题 |
 
 **黄金向量**：`ProtocolGoldenTest` / `TelemetryTest` / `ParamTest` / `MessagesTest` 中的十六进制向量由一份独立于 Kotlin 实现的参考脚本（按 `docs/ble-protocol.md` 的字段表编写，放在 `%TEMP%\opencode\golden\`，未提交）生成后硬编码到测试中，覆盖 CRC 检查值 `0x29B1`、PING/AUTH/GET_STATUS/ENTER_CONFIG/EXIT_CONFIG/GET_PARAM/WRITE_PARAM/RELOAD_PARAMS 各类帧、50 字节帧拆分为 4 个分片、502 字节最大负载帧（**7 + 502 = 509 字节**，默认 16 字节分片下 32 个分片）、大分片（128 字节数据 / 132 字节分片，最多 4 个分片）拆分与乱序重组、128 字节遥测、9 种参数描述符、PONG（含能力位 bit6）与 STATUS。
@@ -230,4 +241,5 @@ cd android
 - FC 功能读取依赖：FC 固件启用 `USE_MSP_OVER_TELEMETRY`（BF/INAV 常见目标默认启用）、接收机以 CRSF 协议输出到 FC、ELRS 链路已连接且遥测比例非 Off。读取在低遥测比例下可能需要数秒到数十秒；固件会按请求重试与超时。INAV 使用内置永久 ID 名称表（INAV 8/9 的稳定映射），未收录的新 ID 回退为 `MODE <id>`。`MSP_MODE_RANGES_EXTRA`（AND/联动模式逻辑）未读取，每个已分配区间独立作为一条规则；多区间同一模式会显示为多条规则（INAV 的 AND 逻辑多条件模式下需注意）。
 - `low_rssi` 以有源天线 RSSI 幅值（dBm 绝对值）判定：幅值 `> 阈值` 时告警，默认阈值 90（约 -90 dBm）；数值越大表示信号越弱。旧版本保存的 `threshold_low_rssi` 使用相反语义，升级后不再读取，首次启动使用新默认值 90。
 - 界面文案全部为中文并直接写在布局/Kotlin 中（单语言应用，Lint 有对应 HardcodedText/SetTextI18n 警告）。
+- 主题编辑器在 App 内仅支持编辑和导出 `assets.bin`，不包含 USB / BLE 烧写；写入设备仍需使用网页/PWA 版 WebSerial 烧写或其他 ESP32 烧写工具。WebView 宿主已通过编译、Lint 与 headless Chrome 注入桥接/360–412 px 视口检查，但尚未在真机系统 WebView 上验证；需要系统 WebView 支持 ES 模块、`fetch` 与（GIF 导入所需）`ImageDecoder`，过旧 WebView 请先更新。GIF 导入依赖 `ImageDecoder`，不支持时界面会提示改用新版 WebView/Chrome/Edge，PNG/JPEG/字体仍可正常编辑。
 - 仅构建 debug APK（使用 Android 默认 debug 签名）；release 未配置签名。

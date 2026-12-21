@@ -50,5 +50,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ThemeEditorActivity"
+            android:configChanges="keyboardHidden|keyboard|orientation|screenSize"
+            android:exported="false"
+            android:label="@string/theme_editor_title"
+            android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize"
+            tools:ignore="DiscouragedApi,LockedOrientationActivity" />
     </application>
 </manifest>

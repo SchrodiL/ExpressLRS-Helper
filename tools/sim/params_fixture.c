@@ -77,8 +77,6 @@ static const sim_field_t s_fields[] = {
     { 16, PARAM_FIELD_COMMAND, "ENABLE BACKPACK WIFI", 0, 0, 0, NULL, NULL },
     { 17, PARAM_FIELD_COMMAND, "ENABLE VRX WIFI", 0, 0, 0, NULL, NULL },
     { 18, PARAM_FIELD_COMMAND, "BLE JOYSTICK", 0, 0, 0, NULL, NULL },
-    /* The Binding page's BIND action looks this command up by name. */
-    { 27, PARAM_FIELD_COMMAND, "BIND", 0, 0, 0, NULL, NULL },
 
     /* --- page 5: backpack ------------------------------------------------ */
     { 19, PARAM_FIELD_SELECT, "BACKPACK", 0, 0, 0, "Off;On", NULL },
@@ -91,6 +89,11 @@ static const sim_field_t s_fields[] = {
     { 25, PARAM_FIELD_SELECT, "TELEMETRY", 0, 0, 0,
       "Off;ESPNow;MAVLink;Sport", NULL },
     { 26, PARAM_FIELD_INFO,   "VERSION", 0, 0, 0, NULL, NULL },
+    /* The Binding page's BIND action looks this command up by name. Keep id
+     * 27 (the highest id) last: the CRSF cache marks the load complete as soon
+     * as it sees field_id >= fields_count, so an earlier id 27 frame ended the
+     * load before these Backpack fields were parsed and hid quick page 5. */
+    { 27, PARAM_FIELD_COMMAND, "BIND", 0, 0, 0, NULL, NULL },
 };
 
 #define FIELD_COUNT ((uint8_t)(sizeof(s_fields) / sizeof(s_fields[0])))
@@ -179,7 +182,10 @@ static size_t build_field_frame(const sim_field_t *f, uint8_t *out)
 int load_params_fixture(void)
 {
     crsf_params_init();
-    crsf_params_start_load(MODULE_ID, FIELD_COUNT);
+    /* field_count is the highest field id (inclusive), not the entry count:
+     * ids skip 7 and BIND is id 27. Passing 26 ended the load at VERSION and
+     * dropped BIND. */
+    crsf_params_start_load(MODULE_ID, 27);
 
     uint8_t frame[128];
     for (uint8_t i = 0; i < FIELD_COUNT; i++) {

@@ -8,9 +8,8 @@
 // esptool-js is vendored (Apache-2.0, see vendor/LICENSE-esptool-js.txt) rather
 // than fetched from a CDN: the editor is installable and must keep flashing
 // with no network at all. The bundle is a single ES module with its
-// dependencies inlined, so the static import below needs no build step.
-
-import { ESPLoader, Transport } from '../vendor/esptool-js-0.7.1.js';
+// dependencies inlined, and it is imported lazily so the embedded Android
+// editor (which has no WebSerial and no Flash action) does not ship it.
 
 export const ASSETS_ADDRESS = 0x360000;
 export const ASSETS_CAPACITY = 0xa0000;
@@ -52,6 +51,7 @@ export async function flashAssets(bytes, { onProgress, onLog } = {}) {
         throw new Error('WebSerial is unavailable; use Chrome or Edge, and serve the page over https or localhost');
     }
 
+    const { ESPLoader, Transport } = await import('../vendor/esptool-js-0.7.1.js');
     const log = (line) => { if (onLog) onLog(String(line)); };
 
     const port = await navigator.serial.requestPort();

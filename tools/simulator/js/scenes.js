@@ -1,16 +1,18 @@
 /*
- * Live-preview scenes for the theme editor.
+ * Fallback scenes for the theme editor.
  *
- * Only pages the firmware can actually reach are listed. SC_DASH, SC_LINK,
- * SC_SCOPE and SC_HOPS are drawn by the firmware but unreachable from the
- * device page, so previewing them would mislead the user.
+ * The live preview and the left-hand page cards are normally rendered by the
+ * real firmware UI (vendor/ui.rv32.elf on the in-page RV32 CPU), so they agree
+ * with the device. These representative drawings are only used while that ELF
+ * is loading or if it cannot run at all. Only pages the firmware can actually
+ * reach are listed; SC_DASH, SC_LINK, SC_SCOPE and SC_HOPS are unreachable from
+ * the device page.
  *
- * Layouts are representative, not pixel-parity copies of v2_ui.c: the golden
- * test pins the raster primitives, while these pages show theme colours and
- * typography in a familiar arrangement. Both firmware UI styles are drawn:
+ * The layouts are representative, not pixel-parity copies of v2_ui.c: the
+ * golden test pins the raster primitives, while these pages show theme colours
+ * and typography in a familiar arrangement. Both firmware UI styles are drawn:
  * classic (dark chip header) and ELRS (full-width header bar, list rows, value
- * chips/tiles), using the selected theme palette so the left-hand page cards
- * change whenever the theme preset or colours change.
+ * chips/tiles), using the selected theme palette.
  */
 
 import {

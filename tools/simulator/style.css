@@ -292,8 +292,8 @@ h2::after {
   display: flex;
   flex-direction: column;
   /*
-   * Not justify-content: center. The panel holds the canvas plus the joystick,
-   * and on a short window the content is taller than the panel; centring then
+   * Not justify-content: center. The panel holds the canvas plus the five-way
+   * buttons, and on a short window the content is taller than the panel; centring then
    * pushes the top of the canvas above the viewport, where it is clipped and
    * cannot be scrolled back.
    */
@@ -484,7 +484,6 @@ h2::after {
   border: 1px solid #4a4a4a;
   border-radius: 0;
   box-shadow:
-    0 22px 60px rgba(0, 0, 0, 0.9),
     0 0 24px rgba(255, 176, 0, 0.06),
     inset 0 0 0 1px rgba(255, 255, 255, 0.04);
   padding: 10px;
@@ -533,133 +532,74 @@ h2::after {
 }
 
 /*
- * Five-way joystick, same physical-stick idea as the original editor shell:
- * recessed dish, faint gate detents, separate knob layer that JS translates
- * toward the held direction. The five real buttons sit on top as invisible hit
- * zones (they stay focusable for keyboard and screen-reader use).
+ * Five-way buttons: five real controls arranged as a compact D-pad. There is
+ * no stick, knob, or drag surface - each button is a normal tap/click target.
  */
-.joystick {
-  position: relative;
-  width: 120px;
-  height: 120px;
-  border-radius: 50%;
-  touch-action: none;
+.fiveway {
+  display: grid;
+  grid-template-columns: repeat(3, 64px);
+  grid-template-rows: repeat(3, 44px);
+  gap: 6px;
   user-select: none;
   -webkit-user-select: none;
 }
 
-.joystick-base {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background: radial-gradient(circle at 50% 38%, #232733 0, #161922 55%, #0c0e13 100%);
-  border: 1px solid #2e3340;
-  box-shadow:
-    inset 0 3px 12px rgba(0, 0, 0, 0.8),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
-    0 2px 6px rgba(0, 0, 0, 0.45);
-  pointer-events: none;
-}
-
-/* Four faint detents, so the contact points read as a stick's gate. */
-.joystick::before,
-.joystick::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  pointer-events: none;
-  background: #2a2f3b;
-  transform: translate(-50%, -50%);
-}
-
-.joystick::before {
-  width: 2px;
-  height: 86px;
-  opacity: 0.55;
-}
-
-.joystick::after {
-  width: 86px;
-  height: 2px;
-  opacity: 0.55;
-}
-
 .dpad {
-  position: absolute;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  font-size: 11px;
+  min-width: 0;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: #0a0a0a;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
   line-height: 1;
-  color: #565d6d;
-  background: transparent;
-  border: 0;
-  border-radius: 50%;
+  letter-spacing: 0.04em;
   cursor: pointer;
+  touch-action: manipulation;
   user-select: none;
-  transition: color 90ms ease, background 90ms ease;
+  -webkit-user-select: none;
 }
 
 .dpad:hover {
-  color: #c8c8d4;
-  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+  background: #141414;
+  border-color: var(--amber);
+  box-shadow: 0 0 10px rgba(255, 176, 0, 0.14);
+}
+
+.dpad:active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }
 
 .dpad:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  /* The knob is painted after the buttons, so the centre button's ring would be
-   * covered by it. Lifting the focused button is what makes the keyboard path
-   * visible at all. */
-  z-index: 2;
 }
 
-.dpad-up    { top: 1px;    left: 50%; margin-left: -17px; }
-.dpad-down  { bottom: 1px; left: 50%; margin-left: -17px; }
-.dpad-left  { left: 1px;   top: 50%;  margin-top: -17px; }
-.dpad-right { right: 1px;  top: 50%;  margin-top: -17px; }
-.dpad-center{ top: 50%; left: 50%; margin: -17px 0 0 -17px; color: #3c4250; }
-
-.joystick-knob {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 46px;
-  height: 46px;
-  margin: -23px 0 0 -23px;
-  border-radius: 50%;
-  pointer-events: none;
-  background: radial-gradient(circle at 38% 30%, #4d5364, #242831 68%, #1a1d25 100%);
-  border: 1px solid #474e5e;
-  box-shadow:
-    0 5px 12px rgba(0, 0, 0, 0.6),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2),
-    inset 0 -2px 4px rgba(0, 0, 0, 0.5);
-  transform: translate(var(--knob-x, 0), var(--knob-y, 0));
-  transition: transform 90ms ease-out;
-}
-
-.joystick[data-active] .joystick-knob {
-  transition-duration: 35ms;
-}
-
-.joystick[data-active="center"] .joystick-knob {
-  transform: scale(0.88);
-}
-
-/* The held direction lights up, matching the knob travel. */
-.joystick[data-active="up"] .dpad-up,
-.joystick[data-active="down"] .dpad-down,
-.joystick[data-active="left"] .dpad-left,
-.joystick[data-active="right"] .dpad-right,
-.joystick[data-active="center"] .dpad-center {
+.dpad-center {
   color: var(--accent);
-  background: rgba(255, 106, 44, 0.16);
+  border-color: var(--accent);
+  font-weight: 700;
+  letter-spacing: 0.08em;
 }
+
+.dpad-center:hover {
+  color: #ffffff;
+  background: #1c0d04;
+  border-color: #ff9a6d;
+}
+
+.dpad-up    { grid-column: 2; grid-row: 1; }
+.dpad-left  { grid-column: 1; grid-row: 2; }
+.dpad-center{ grid-column: 2; grid-row: 2; }
+.dpad-right { grid-column: 3; grid-row: 2; }
+.dpad-down  { grid-column: 2; grid-row: 3; }
 
 .device-hint {
   margin: 0;
@@ -982,6 +922,35 @@ h2::after {
   letter-spacing: 0.02em;
 }
 
+/* Touch-friendly reorder controls; the cards also stay draggable on desktop. */
+.mission-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.mission-move {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 32px;
+  padding: 0;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--muted);
+  background: #0c0c0c;
+  border: 1px solid var(--line);
+}
+
+.mission-move:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--amber);
+}
+
+.mission-move:disabled {
+  opacity: 0.28;
+}
+
 .mission-badge {
   padding: 1px 5px;
   border-radius: 0;
@@ -1229,7 +1198,7 @@ h2::after {
   }
 
   .layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     overflow: visible;
   }
 
@@ -1241,10 +1210,65 @@ h2::after {
     order: -1;
   }
 
+  .device {
+    width: 100%;
+  }
+
+  .device-bezel {
+    height: auto;
+    width: min(100%, 640px);
+    max-width: 100%;
+  }
+
   .bottom {
     position: sticky;
     bottom: 0;
     z-index: 10;
+  }
+}
+
+@media (max-width: 600px) {
+  .topbar {
+    padding: 14px 14px 12px 22px;
+  }
+
+  .layout {
+    gap: 10px;
+    padding: 8px 10px 14px;
+  }
+
+  .panel {
+    padding: 12px;
+  }
+
+  .bottom {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px 12px;
+    padding: 10px 14px 12px;
+  }
+
+  .bottom .budget {
+    grid-column: 1 / -1;
+  }
+
+  .bottom .actions {
+    grid-column: 1;
+  }
+
+  .bottom .actions button {
+    min-height: 40px;
+    padding: 8px 16px;
+  }
+
+  .bottom .lang {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+  }
+
+  .bottom .lang-btn {
+    min-height: 34px;
+    padding: 6px 10px;
   }
 }
 

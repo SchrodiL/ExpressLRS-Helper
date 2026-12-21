@@ -27,8 +27,14 @@ import { framesToAnimEntry, animFrameRgb565 } from './anim-import.js';
 import { bakeFont, rasteriseFont, validateAtlas } from './fontbake.js';
 import { flashAssets } from './flash.js';
 import { rleDecode } from './rle.js';
-import { joystickKey, knobOffset } from './joystick.js';
 import { rgb565, rgb565ToRgb } from './color.js';
+
+// ThemeEditorActivity in the Android app injects this bridge before the page
+// loads. It provides exportAssets(base64, filename) and has no WebSerial, so
+// the embedded editor hides Flash and routes Export through Android's document
+// picker. Browsers leave it undefined and keep the PWA/WebSerial behavior.
+const androidHost =
+  (typeof window !== 'undefined' && window.AndroidThemeEditor) || null;
 
 const byId = (id) => document.getElementById(id);
 
@@ -61,7 +67,6 @@ const elements = {
   speedRange: byId('speedRange'),
   speedValue: byId('speedValue'),
   curveSelect: byId('curveSelect'),
-  joystick: byId('joystick'),
   sceneHint: byId('sceneHint'),
   budgetText: byId('budgetText'),
   budgetFill: byId('budgetFill'),
@@ -71,6 +76,18 @@ const elements = {
   flashBtn: byId('flashBtn'),
   toast: byId('toast'),
 };
+
+if (androidHost) {
+  if (elements.flashBtn) elements.flashBtn.hidden = true;
+  if (elements.exportBtn) {
+    elements.exportBtn.classList.remove('secondary');
+    elements.exportBtn.classList.add('primary');
+  }
+  const dropHint = document.querySelector('[data-i18n="dropHint"]');
+  if (dropHint) dropHint.dataset.i18n = 'pickHint';
+  if (elements.budgetWarn) elements.budgetWarn.dataset.i18n = 'overBudgetExport';
+  document.body.dataset.host = 'android';
+}
 
 const FIT_LABEL = {
   cover: 'fitCover',
@@ -95,23 +112,104 @@ const model = createThemeModel();
 const raster = createRaster(PANEL_W, PANEL_H);
 
 /*
- * The device simulator runs the real firmware UI as a bare-metal RV32IMC ELF on
- * main preview; the Mission Control thumbnails keep using the JS raster because
- * seven extra CPU instances would cost more than the thumbnails are worth.
+ * The device simulator runs the real firmware UI as a bare-metal RV32IMC ELF
+ * for both the main preview and the Mission Control page cards. The page cards
+ * used to be approximate JS drawings, which made them disagree with the live
+ * module on the right; capturing them from the same firmware instance keeps the
+ * two in sync.
  *
- * If the RV32 ELF cannot load, the preview falls back to the old static renderer
- * rather than going blank: a preview that disagrees with the device is worse
- * than no preview, but a broken editor is worse than both, and the fallback is
- * visible in the status line.
+ * If the RV32 ELF cannot load, both the preview and the cards fall back to the
+ * old static renderer rather than going blank. The fallback is visible in the
+ * status line and in body[data-thumbnails="static"].
  */
 let simulator = null;
 let simulatorState = 'loading';   // loading | ready | failed
 let simulatorError = null;
+let simulatorElf = null;
+let simulatorElfPromise = null;
 // Boot is expensive and the firmware cannot be reset, so a fresh instance is
 // created when the theme changes rather than once per preview.
 let simulatorBooted = false;
 let simRebootTimer = 0;
 let simRebootSeq = 0;
+
+/*
+ * Real-firmware page captures, keyed by page id ('device', 'quick0'..'quick5').
+ * scenes.js remains the fallback while the ELF loads or when the simulator is
+ * unavailable.
+ */
+let thumbnailPixels = new Map();
+let thumbnailSignature = null;
+let thumbnailPending = true;
+const assetEntryIds = new WeakMap();
+let nextAssetEntryId = 1;
+
+async function loadSimulatorElf() {
+  if (simulatorElf) return simulatorElf;
+  if (!simulatorElfPromise) {
+    // Resolve against the page, not this module: app.js lives in js/, so a bare
+    // 'vendor/ui.rv32.elf' would resolve to js/vendor/ui.rv32.elf and 404.
+    const simUrl = new URL('vendor/ui.rv32.elf', document.baseURI).href;
+    simulatorElfPromise = fetch(simUrl)
+      .then((response) => {
+        if (!response.ok) throw new Error(`ui.rv32.elf: HTTP ${response.status}`);
+        return response.arrayBuffer();
+      })
+      .then((buffer) => {
+        simulatorElf = new Uint8Array(buffer);
+        return simulatorElf;
+      })
+      .catch((error) => {
+        simulatorElfPromise = null;
+        throw error;
+      });
+  }
+  return simulatorElfPromise;
+}
+
+function setThumbnailState(state) {
+  document.body.dataset.thumbnails = state;
+}
+
+function assetEntryId(entry) {
+  let id = assetEntryIds.get(entry);
+  if (!id) {
+    id = nextAssetEntryId++;
+    assetEntryIds.set(entry, id);
+  }
+  return id;
+}
+
+/*
+ * Signature of everything that changes the pixels of a page card. pageOrder is
+ * deliberately excluded: reordering cards moves them, not the firmware page
+ * they show. Motion timing is excluded too because the cards are stills
+ * captured after each page transition has settled.
+ */
+function thumbnailSignatureForModel() {
+  const parts = [
+    model.uiStyle,
+    model.fit,
+    model.fontIndex,
+    model.quickRows,
+    model.quickRowOrder.join(','),
+    model.sceneBg.join(','),
+    model.sceneDim.join(','),
+    Object.values(model.colors).join(','),
+  ];
+  for (const asset of model.assets) parts.push(assetEntryId(asset.entry));
+  return parts.join('|');
+}
+
+function syncThumbnailSignature() {
+  const signature = thumbnailSignatureForModel();
+  if (signature === thumbnailSignature) return false;
+  thumbnailSignature = signature;
+  thumbnailPixels = new Map();
+  thumbnailPending = true;
+  setThumbnailState(simulatorState === 'ready' && simulator ? 'pending' : 'static');
+  return true;
+}
 
 function simStatus(text, state = 'ready') {
   if (!elements.playStatus) return;
@@ -139,10 +237,7 @@ function simSceneOnScreen() {
 
 async function initSimulator() {
   try {
-    // Resolve against the page, not this module: app.js lives in js/, so a bare
-    // 'vendor/ui.rv32.elf' would resolve to js/vendor/ui.rv32.elf and 404.
-    const simUrl = new URL('vendor/ui.rv32.elf', document.baseURI).href;
-    simulator = await Simulator.load(simUrl);
+    simulator = Simulator.fromBytes(await loadSimulatorElf());
     simulatorState = 'ready';
     simStatus(t('simulatorReady'), 'ready');
     // Booting is deferred to the first render so it happens once, with the
@@ -151,6 +246,7 @@ async function initSimulator() {
   } catch (error) {
     simulatorState = 'failed';
     simulatorError = error;
+    setThumbnailState('static');
     console.error('simulator unavailable, falling back to the static preview', error);
     simStatus(t('simulatorUnavailable'), 'failed');
     renderPreview();
@@ -225,7 +321,11 @@ function renderSimulator() {
       // are the settings-mode pages, so step through the real confirmation
       // dialog to enter settings mode before painting the first frame.
       simulator.step(1400);
-      enterSettingsMode();
+      if (!enterSettingsMode()) {
+        scheduleSimulatorReboot();
+        return;
+      }
+      captureThumbnailsIfNeeded(simulator, sceneIdToSimScene(activeSceneId));
       simulatorBooted = true;
     }
     const want = sceneIdToSimScene(activeSceneId);
@@ -272,11 +372,17 @@ function enterSettingsMode() {
   if (!simulator) return false;
   if (simulator.ex.sim_monitor_mode() === 0) return true;
   const SC_MODE_CONFIRM = 15;
+  // The confirmation transition is 220 ms dissolve + 260 ms assemble at 100%
+  // animation speed. Scale that wait from the loaded theme so slow custom
+  // speeds finish the transition before we confirm or capture a page. At 100%
+  // this keeps the original 700 ms settle.
+  const speed = Math.max(1, simulator.ex.sim_theme_anim_speed() || 100);
+  const settle = Math.max(700, Math.ceil(480 * 100 / speed) + 80);
   simulator.longPress('center', simulator.now + 20);
-  simulator.step(simulator.now + 20 + 900 + 700);
+  simulator.step(simulator.now + 20 + 900 + settle);
   if (simulator.ex.sim_scene() !== SC_MODE_CONFIRM) return false;
   simulator.press('center', simulator.now + 20);
-  simulator.step(simulator.now + 20 + 120 + 700);
+  simulator.step(simulator.now + 20 + 120 + settle);
   return simulator.ex.sim_monitor_mode() === 0;
 }
 
@@ -310,7 +416,100 @@ function navigateToScene(target) {
   return simSceneOnScreen() === target;
 }
 
-/* The pre-simulator renderer, kept as the fallback and for the thumbnails. */
+function pressAndSettleThumbnail(sim, key) {
+  sim.press(key, sim.now + 20);
+  // keydown at +20 ms, keyup 120 ms later; give the firmware a tick to start
+  // the page dissolve, then step until the transition flag clears.
+  sim.step(sim.now + 170);
+  let guard = 0;
+  while (sim.ex.sim_slide_active() && guard++ < 300) {
+    sim.step(sim.now + 20);
+  }
+  // One settled frame so the whole page is in the panel buffer.
+  sim.step(sim.now + 20);
+}
+
+/*
+ * After capturing the carousel the simulator sits on the last quick page.
+ * LEFT/RIGHT form a cycle over [device, quick pages in pageOrder], so take the
+ * shorter direction back to the page the editor has selected.
+ */
+function moveSimToScene(sim, target) {
+  if (!target) return false;
+  const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT).map((page) => `quick${page}`);
+  const cycle = ['device', ...order];
+  const current = simSceneOnScreen();
+  const from = cycle.indexOf(current);
+  const to = cycle.indexOf(target);
+  if (from < 0 || to < 0) return false;
+  if (from === to) return true;
+  const rightSteps = (to - from + cycle.length) % cycle.length;
+  const leftSteps = (from - to + cycle.length) % cycle.length;
+  const key = rightSteps <= leftSteps ? 'right' : 'left';
+  const steps = Math.min(rightSteps, leftSteps);
+  for (let i = 0; i < steps; i++) pressAndSettleThumbnail(sim, key);
+  return simSceneOnScreen() === target;
+}
+
+function missionSceneIds() {
+  const order = model.pageOrder.slice(0, QUICK_PAGE_COUNT);
+  return [...new Set(['device', ...order.map((page) => `quick${page}`)])];
+}
+
+function repaintMissionThumbnails() {
+  if (!elements.pageGrid) return;
+  elements.pageGrid.querySelectorAll('.mission-card').forEach((card) => {
+    const canvas = card.querySelector('canvas');
+    if (canvas) drawThumbnail(canvas, card.dataset.scene);
+  });
+}
+
+function refreshThumbnailCanvases() {
+  syncThumbnailSignature();
+  repaintMissionThumbnails();
+}
+
+/*
+ * Capture every page card from the freshly booted firmware instance. This runs
+ * once per theme change, before the first main paint: the cards and the large
+ * preview then come from the same container and renderer. The sweep walks the
+ * configured carousel with real RIGHT presses, waits for each dissolve to
+ * settle, and returns to the active page.
+ */
+function captureThumbnailsIfNeeded(sim, targetScene) {
+  if (!thumbnailPending) return true;
+  try {
+    if (simSceneOnScreen() !== 'device') return false;
+    const captured = new Map();
+    captured.set('device', sim.readPanel());
+    for (let i = 0; i < QUICK_PAGE_COUNT; i++) {
+      pressAndSettleThumbnail(sim, 'right');
+      const scene = simSceneOnScreen();
+      if (!scene || scene === 'device') break;
+      if (!captured.has(scene)) captured.set(scene, sim.readPanel());
+    }
+    const expected = missionSceneIds();
+    if (!expected.every((id) => captured.has(id))) {
+      console.warn('thumbnail capture could not reach every page; using static previews');
+      thumbnailPending = false;
+      setThumbnailState('static');
+      return false;
+    }
+    thumbnailPixels = captured;
+    thumbnailPending = false;
+    setThumbnailState('firmware');
+    repaintMissionThumbnails();
+    moveSimToScene(sim, targetScene);
+    return true;
+  } catch (error) {
+    console.warn('thumbnail capture failed; using static previews', error);
+    thumbnailPending = false;
+    setThumbnailState('static');
+    return false;
+  }
+}
+
+/* The pre-simulator renderer, kept as the fallback for the preview and cards. */
 function renderStaticPreview() {
   const resolved = model.assetForBackground(model.sceneBgFor(activeSceneId));
   const dim = model.sceneDimFor(activeSceneId);
@@ -333,13 +532,7 @@ function renderStaticPreview() {
   ctx.putImageData(raster.flush(), 0, 0);
 }
 
-/*
- * Pages are presented as live thumbnails, not as tabs: clicking a thumbnail
- * previews that page, dragging a quick page onto another reorders the carousel.
- * The device page is the home screen and is not part of the carousel, so it is
- * pinned and not draggable.
- */
-function drawThumbnail(canvas, sceneId) {
+function drawStaticThumbnail(canvas, sceneId) {
   const thumb = createRaster(PANEL_W, PANEL_H);
   const resolved = model.assetForBackground(model.sceneBgFor(sceneId));
   const dim = model.sceneDimFor(sceneId);
@@ -356,6 +549,23 @@ function drawThumbnail(canvas, sceneId) {
   const sceneState = { palette: model.colors, uiStyle: model.uiStyle };
   drawScene(sceneId, thumb, painted ? { ...sceneState, paintedBackground: true } : sceneState);
   canvas.getContext('2d').putImageData(thumb.flush(), 0, 0);
+}
+
+/*
+ * Pages are presented as live thumbnails, not as tabs: clicking a thumbnail
+ * previews that page, dragging a quick page onto another reorders the carousel.
+ * The device page is the home screen and is not part of the carousel, so it is
+ * pinned and not draggable. The cards use the firmware capture whenever it is
+ * available so they match the large preview, with the JS scene renderer as the
+ * loading/error fallback.
+ */
+function drawThumbnail(canvas, sceneId) {
+  const pixels = thumbnailPixels.get(sceneId);
+  if (pixels) {
+    paintPanel(canvas, pixels);
+    return;
+  }
+  drawStaticThumbnail(canvas, sceneId);
 }
 
 function renderPresetPicker() {
@@ -402,9 +612,11 @@ function missionPages() {
 function renderMission() {
   const grid = elements.pageGrid;
   if (!grid) return;
+  syncThumbnailSignature();
   grid.replaceChildren();
 
-  for (const entry of missionPages()) {
+  const pages = missionPages();
+  pages.forEach((entry, position) => {
     const card = document.createElement('div');
     card.className = 'mission-card';
     card.classList.toggle('active', entry.id === activeSceneId);
@@ -426,6 +638,32 @@ function renderMission() {
       badge.className = 'mission-badge';
       badge.textContent = t('homeBadge');
       label.append(badge);
+    } else {
+      const quickPos = position - 1;
+      const actions = document.createElement('div');
+      actions.className = 'mission-actions';
+
+      const makeMove = (delta, glyph, labelKey, disabled) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'mission-move';
+        button.textContent = glyph;
+        button.disabled = disabled;
+        button.title = t(labelKey);
+        button.setAttribute('aria-label', `${t(labelKey)} ${sceneLabel(entry.id)}`);
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          model.movePage(quickPos, quickPos + delta);
+          refreshAll();
+        });
+        return button;
+      };
+
+      actions.append(
+        makeMove(-1, '▲', 'moveUp', quickPos <= 0),
+        makeMove(1, '▼', 'moveDown', quickPos >= QUICK_PAGE_COUNT - 1),
+      );
+      label.append(actions);
     }
 
     card.append(canvas, label);
@@ -460,7 +698,7 @@ function renderMission() {
     }
 
     grid.append(card);
-  }
+  });
 }
 function renderAssetList() {
   elements.assetList.replaceChildren();
@@ -698,8 +936,8 @@ function simFrameTick(ts) {
   try {
     simulator.step(simulator.now + advance);
     paintPanel(elements.canvas, simulator.readPanel());
-    // A held joystick can move the firmware to another page; the page list has
-    // to follow the screen during the hold, not only after a scripted tap.
+    // The firmware can move to another page on its own or from a key press;
+    // the page list has to follow the screen, not only after a scripted edit.
     const scene = simSceneOnScreen();
     if (scene !== simFrameScene) {
       simFrameScene = scene;
@@ -716,72 +954,7 @@ function simFrameTick(ts) {
   }
 }
 
-/* ------------------------------------------------------- five-way joystick */
-
-/*
- * Pointer input is a live hold, not a tap: the level stays on the rung of the
- * resistor ladder for as long as the stick is deflected, and the firmware's own
- * debounce (3 samples), auto-repeat (500 ms, then every 140 ms) and long-press
- * (800 ms) run at their real timings while the clock loop above advances.
- *
- * The five buttons stay in the DOM as the accessible and keyboard path; a mouse
- * press is handled here and its synthetic click is ignored (click.detail is 0
- * only for keyboard and assistive activation).
- */
-let joyPointer = null;
-let joyKey = null;
-
-function setJoystickVisual(key) {
-  const el = elements.joystick;
-  if (!el) return;
-  if (!key) {
-    delete el.dataset.active;
-    el.style.setProperty('--knob-x', '0px');
-    el.style.setProperty('--knob-y', '0px');
-    return;
-  }
-  const offset = knobOffset(key);
-  el.dataset.active = key;
-  el.style.setProperty('--knob-x', `${offset.x}px`);
-  el.style.setProperty('--knob-y', `${offset.y}px`);
-}
-
-function holdJoystickKey(key) {
-  if (simulatorState !== 'ready' || !simulator) return;
-  if (key === joyKey) return;
-  try {
-    if (joyKey) simulator.keyUp();
-    joyKey = key;
-    simulator.keyDown(key);
-    setJoystickVisual(key);
-  } catch (error) {
-    simulatorState = 'failed';
-    simulatorError = error;
-    console.error('joystick hold failed', error);
-    simStatus(t('simulatorUnavailable'), 'failed');
-  }
-}
-
-function releaseJoystickKey() {
-  joyPointer = null;
-  setJoystickVisual(null);
-  if (!joyKey) return;
-  joyKey = null;
-  try {
-    simulator?.keyUp();
-    syncActiveSceneFromSimulator();
-  } catch (error) {
-    console.error('joystick release failed', error);
-  }
-}
-
-function joystickOffset(event) {
-  const rect = elements.joystick.getBoundingClientRect();
-  return {
-    dx: event.clientX - (rect.left + rect.width / 2),
-    dy: event.clientY - (rect.top + rect.height / 2),
-  };
-}
+/* ------------------------------------------------------- five-way buttons */
 
 /*
  * The screen is the source of truth for which page is showing: after a key
@@ -963,6 +1136,7 @@ elements.bgSelect.addEventListener('change', () => {
   model.assign(activeSceneId, value === NO_BG ? null : value);
   updateSceneHint();
   saveProject();
+  refreshThumbnailCanvases();
   // The firmware parses the container at boot; a background change needs a new
   // instance or the live preview keeps showing the old theme.
   scheduleSimulatorReboot();
@@ -985,6 +1159,7 @@ elements.dimRange.addEventListener('input', () => {
   model.setSceneDim(activeSceneId, value);
   elements.dimValue.textContent = String(value);
   saveProject();
+  refreshThumbnailCanvases();
   // Longer debounce: the slider fires many input events while dragging.
   scheduleSimulatorReboot(160);
 });
@@ -1037,11 +1212,7 @@ function scheduleSimulatorReboot(delayMs = 70) {
   const seq = ++simRebootSeq;
   simRebootTimer = setTimeout(async () => {
     try {
-      // The old instance is about to be thrown away; a knob still shown as
-      // tilted would belong to a key the new firmware never saw.
-      releaseJoystickKey();
-      const simUrl = new URL('vendor/ui.rv32.elf', document.baseURI).href;
-      const fresh = await Simulator.load(simUrl);
+      const fresh = Simulator.fromBytes(await loadSimulatorElf());
       if (seq !== simRebootSeq) return;   // a newer edit superseded this one
       simulator = fresh;
       simulatorBooted = false;
@@ -1049,6 +1220,7 @@ function scheduleSimulatorReboot(delayMs = 70) {
     } catch (error) {
       simulatorState = 'failed';
       simulatorError = error;
+      setThumbnailState('static');
       console.error('simulator reboot failed', error);
       simStatus(t('simulatorUnavailable'), 'failed');
     }
@@ -1056,40 +1228,16 @@ function scheduleSimulatorReboot(delayMs = 70) {
 }
 
 /*
- * Mouse/pen/touch: the pointer position picks one of the five contacts, and the
- * level is held until the pointer is released. Keyboard and assistive
- * activation reach the same keys through the buttons' click event, which fires
- * with detail 0 - so the two paths never double-fire.
+ * Each five-way button is a normal tap/click and queues one key press. There
+ * is no drag or pointer-capture mapping; keyboard activation and the global
+ * arrow-key handler remain as alternative input paths.
  */
-elements.joystick?.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || joyPointer !== null) return;
-  event.preventDefault();
-  joyPointer = event.pointerId;
-  elements.joystick.setPointerCapture(event.pointerId);
-  const { dx, dy } = joystickOffset(event);
-  holdJoystickKey(joystickKey(dx, dy));
-});
-
-elements.joystick?.addEventListener('pointermove', (event) => {
-  if (event.pointerId !== joyPointer) return;
-  const { dx, dy } = joystickOffset(event);
-  holdJoystickKey(joystickKey(dx, dy));
-});
-
-for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-  elements.joystick?.addEventListener(type, (event) => {
-    if (event.pointerId !== undefined && joyPointer !== null &&
-        event.pointerId !== joyPointer) return;
-    releaseJoystickKey();
-  });
-}
-
 document.querySelectorAll('.dpad').forEach((button) => {
   button.addEventListener('click', (event) => {
-    // detail !== 0 means a pointer produced this click; pointerdown already
-    // held the key for the duration of the press.
-    if (event.detail !== 0) return;
     pressKey(button.dataset.key);
+    // Pointer taps should not leave the button focused: otherwise a later
+    // Enter would re-activate that button instead of the global Select key.
+    if (event.detail !== 0) button.blur();
   });
 });
 
@@ -1105,10 +1253,11 @@ document.addEventListener('keydown', (event) => {
   // Do not steal keys from form controls.
   const tag = document.activeElement?.tagName;
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-  // A focused dpad button turns Space/Enter into its own click; letting the
-  // global handler run too would press two keys at once.
-  if (document.activeElement?.classList?.contains('dpad') &&
-      (event.key === 'Enter' || event.key === ' ')) return;
+  // Let a focused button or link handle its own Enter/Space activation (a
+  // dpad button's click already presses its own key); arrow keys still drive
+  // the global five-way.
+  if ((event.key === 'Enter' || event.key === ' ') &&
+      (tag === 'BUTTON' || tag === 'A')) return;
   event.preventDefault();
   pressKey(key, event.shiftKey ? 900 : 0);
 });
@@ -1118,11 +1267,6 @@ document.addEventListener('keydown', (event) => {
 document.addEventListener('visibilitychange', () => {
   simFrameTs = 0;
 });
-
-// If the window loses focus mid-drag (Alt+Tab, a modal), the pointerup may never
-// arrive. Releasing here is what keeps the firmware from seeing a stuck key and
-// auto-repeating forever.
-window.addEventListener('blur', releaseJoystickKey);
 
 simFrame = requestAnimationFrame(simFrameTick);
 
@@ -1148,10 +1292,24 @@ elements.dropZone.addEventListener('drop', (event) => {
 window.addEventListener('dragover', (event) => event.preventDefault());
 window.addEventListener('drop', (event) => event.preventDefault());
 
-// Task 14 replaces these two stubs with the WebSerial implementation.
+// Export the packed container. In a browser this downloads assets.bin; in the
+// Android app the native bridge opens the system document picker instead.
 elements.exportBtn.addEventListener('click', () => {
   try {
     const bytes = model.buildContainer();
+    const budget = model.budget();
+    if (budget.used > budget.capacity) {
+      showToast(t(androidHost ? 'overBudgetExport' : 'overBudget'), 'error');
+      return;
+    }
+    if (androidHost && typeof androidHost.exportAssets === 'function') {
+      if (androidHost.exportAssets(toBase64(bytes), 'assets.bin')) {
+        showToast(t('exportPickLocation'));
+      } else {
+        showToast(t('exportFailed'), 'error');
+      }
+      return;
+    }
     const blob = new Blob([bytes], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1161,7 +1319,7 @@ elements.exportBtn.addEventListener('click', () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast(t('exported'));
   } catch (error) {
-    showToast(t('importFailed') + ': ' + error.message, 'error');
+    showToast(t('exportFailed') + ': ' + error.message, 'error');
   }
 });
 
@@ -1445,7 +1603,7 @@ if (!params.has('selftest') && !params.has('seed')) {
  * Registration is skipped for the self test and seed probes: those run in a
  * throwaway profile and must not leave a cache behind.
  */
-if ('serviceWorker' in navigator && !params.has('selftest') && !params.has('seed')) {
+if (!androidHost && 'serviceWorker' in navigator && !params.has('selftest') && !params.has('seed')) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('sw.js').catch((error) => {
       console.warn('offline cache unavailable', error);
@@ -1460,14 +1618,17 @@ if ('serviceWorker' in navigator && !params.has('selftest') && !params.has('seed
  */
 let installEvent = null;
 const installBtn = byId('installBtn');
+if (androidHost && installBtn) installBtn.hidden = true;
 
-window.addEventListener('beforeinstallprompt', (event) => {
-  event.preventDefault();
-  installEvent = event;
-  if (installBtn) installBtn.hidden = false;
-});
+if (!androidHost) {
+  window.addEventListener('beforeinstallprompt', (event) => {
+    event.preventDefault();
+    installEvent = event;
+    if (installBtn) installBtn.hidden = false;
+  });
+}
 
-if (installBtn) {
+if (installBtn && !androidHost) {
   installBtn.addEventListener('click', async () => {
     if (!installEvent) return;
     installEvent.prompt();

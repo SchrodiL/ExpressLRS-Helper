@@ -105,9 +105,9 @@ if ($chrome) {
     node (Join-Path $root "tools\tests\html-freshness-control.mjs") $chrome (Join-Path $root "tools\simulator") 8881
     if ($LASTEXITCODE -ne 0) { throw "a deploy does not reach index.html" }
 
-    # The preview must behave like a module on a desk: the five-way responds to
-    # a dragged stick (held, not tapped) and the screen animates with no input.
-    Write-Host "`n=== live module preview (joystick and clock) ==="
+    # The preview must behave like a module on a desk: the five-way buttons
+    # respond to clicks and the screen animates with no input.
+    Write-Host "`n=== live module preview (five-way buttons and clock) ==="
     node (Join-Path $root "tools\tests\ui-live.mjs") $chrome (Join-Path $root "tools\simulator") 8871
     if ($LASTEXITCODE -ne 0) { throw "the live preview does not respond like the device" }
 } else {

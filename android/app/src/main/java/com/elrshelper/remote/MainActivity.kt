@@ -147,6 +147,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     // ---- views: header ----
     private lateinit var btnMute: Button
     private lateinit var btnSettings: Button
+    private lateinit var btnThemeEditor: Button
 
     // ---- views: connection ----
     private lateinit var tvBleState: TextView
@@ -576,6 +577,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun bindViews() {
         btnMute = findViewById(R.id.btnMute)
         btnSettings = findViewById(R.id.btnSettings)
+        btnThemeEditor = findViewById(R.id.btnThemeEditor)
 
         tvBleState = findViewById(R.id.tvBleState)
         tvDeviceName = findViewById(R.id.tvDeviceName)
@@ -672,6 +674,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 updateAlertLine()
                 toast("告警阈值已保存")
             }
+        }
+        btnThemeEditor.setOnClickListener {
+            startActivity(Intent(this, ThemeEditorActivity::class.java))
         }
     }
 

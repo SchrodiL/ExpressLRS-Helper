@@ -1,23 +1,21 @@
 /*
- * Browser-level test for the virtual five-way joystick and the live module
+ * Browser-level test for the virtual five-way buttons and the live module
  * clock, driven over the Chrome DevTools Protocol.
  *
  * What this has to prove, and why each check cannot pass vacuously:
  *   - the preview advances with no input at all, so the module animates the way
  *     the real one does (compare canvas hashes over time);
- *   - a pointer drag deflects the stick and the contact is held down, not
- *     tapped (data-active and the knob transform while the button is down);
- *   - the held level reaches the firmware, not just the CSS (the device page
- *     leaves home, which only a real key event does);
- *   - releasing clears the contact (the panel must not stay stuck);
- *   - losing window focus mid-hold releases it too, because Alt-Tab never
- *     delivers a pointerup and the firmware would otherwise repeat forever;
+ *   - the control is five visible buttons, with no joystick or drag surface;
+ *   - clicking each direction button reaches the firmware (Right/Left cycle
+ *     pages, Up/Down open and close Profile), not just the CSS;
+ *   - dragging empty space does not move the selection;
  *   - the keyboard still drives the same five-way;
+ *   - the focused button paints its focus ring;
  *   - the page logs no errors.
  *
  * The wasm tests already prove the firmware's debounce, auto-repeat and
- * long-press timings. This file owns the browser half: pointer mapping,
- * hold/release, and the requestAnimationFrame clock.
+ * long-press timings. This file owns the browser half: button clicks and
+ * the requestAnimationFrame clock.
  *
  * Usage: node ui-live.mjs <chrome> <simulator dir> [port] [base path]
  */
@@ -227,6 +225,29 @@ try {
         () => evaluate(`document.getElementById('playStatus')?.textContent ?? ''`));
     check('the simulator runs the real firmware',
         /Device simulation is on|设备模拟已开启/.test(status), status);
+    await waitFor('firmware-rendered page thumbnails',
+        () => evaluate(`document.body.dataset.thumbnails === 'firmware'`), 60000);
+    const thumbMatch = await evaluate(`(() => {
+        const thumb = document.querySelector('.mission-card[data-scene="device"] canvas');
+        const main = document.getElementById('preview');
+        const a = thumb?.getContext('2d').getImageData(0, 0, 240, 135).data;
+        const b = main.getContext('2d').getImageData(0, 0, 240, 135).data;
+        if (!a || !b) return { ok: false, state: document.body.dataset.thumbnails };
+        let same = 0;
+        for (let i = 0; i < a.length; i += 4) {
+            if (a[i] === b[i] && a[i + 1] === b[i + 1] && a[i + 2] === b[i + 2]) same++;
+        }
+        return {
+            ok: true,
+            state: document.body.dataset.thumbnails,
+            cards: document.querySelectorAll('.mission-card canvas').length,
+            same: same / (240 * 135),
+        };
+    })()`);
+    check('page thumbnails are captured from the real firmware and match the preview',
+        thumbMatch.ok && thumbMatch.state === 'firmware' && thumbMatch.cards === 7
+        && thumbMatch.same >= 0.8,
+        JSON.stringify(thumbMatch));
     await sleep(600);
 
     /* ------------------------------------------------------------ keyboard */
@@ -269,140 +290,140 @@ try {
     check('the keyboard is back on the device page',
         (await evaluate(`document.querySelector('.mission-card.active')?.dataset.scene ?? null`)) === 'device');
 
-    /* ---------------------------------------------------------- joystick */
-    const geom = await evaluate(`(() => {
-        const joy = document.getElementById('joystick');
-        const rect = joy.getBoundingClientRect();
+    /* ----------------------------------------------------- five-way buttons */
+    const fivewayInfo = await evaluate(`(() => {
+        const fiveway = document.getElementById('fiveway');
+        const rect = fiveway.getBoundingClientRect();
+        const buttons = [...fiveway.querySelectorAll('button.dpad')];
         return {
             x: rect.left, y: rect.top, w: rect.width, h: rect.height,
-            keys: [...joy.querySelectorAll('.dpad')].map((b) => b.dataset.key),
-            knob: getComputedStyle(joy.querySelector('.joystick-knob')).transform,
+            keys: buttons.map((b) => b.dataset.key),
+            labels: buttons.map((b) => b.textContent.trim()),
+            lang: document.documentElement.lang,
+            sizes: buttons.map((b) => {
+                const r = b.getBoundingClientRect();
+                return [Math.round(r.width), Math.round(r.height)];
+            }),
+            visible: buttons.every((b) => {
+                const r = b.getBoundingClientRect();
+                const style = getComputedStyle(b);
+                return r.width > 0 && r.height > 0
+                    && style.visibility !== 'hidden' && style.display !== 'none';
+            }),
+            hasJoystick: !!document.getElementById('joystick'),
+            hasKnob: document.querySelector('.joystick-knob, .joystick-base') !== null,
+            role: fiveway.getAttribute('role'),
+            radii: buttons.map((b) => parseFloat(getComputedStyle(b).borderTopLeftRadius)),
+            bezelShadow: getComputedStyle(document.querySelector('.device-bezel')).boxShadow,
         };
     })()`);
-    check('the joystick is a round, visible control',
-        geom.w > 0 && Math.round(geom.w) === Math.round(geom.h),
-        `${geom.w}x${geom.h} at ${Math.round(geom.x)},${Math.round(geom.y)}`);
-    check('all five contacts exist as real buttons',
-        JSON.stringify(geom.keys) === JSON.stringify(['up', 'left', 'center', 'right', 'down']),
-        geom.keys.join(','));
-    check('the knob starts centred', geom.knob === 'matrix(1, 0, 0, 1, 0, 0)', geom.knob);
+    const labelSets = [
+        ['上', '左', '确认', '右', '下'],
+        ['Up', 'Left', 'Select', 'Right', 'Down'],
+    ];
+    check('the five-way control is five visible, labelled buttons, not a joystick',
+        fivewayInfo.role === 'group' && fivewayInfo.visible
+        && !fivewayInfo.hasJoystick && !fivewayInfo.hasKnob
+        && JSON.stringify(fivewayInfo.keys) === JSON.stringify(['up', 'left', 'center', 'right', 'down'])
+        && labelSets.some((set) => JSON.stringify(set) === JSON.stringify(fivewayInfo.labels))
+        && fivewayInfo.sizes.every(([w, h]) => w >= 40 && h >= 40)
+        && fivewayInfo.radii.every((r) => r >= 8),
+        JSON.stringify(fivewayInfo));
 
-    const cx = geom.x + geom.w / 2;
-    const cy = geom.y + geom.h / 2;
-    await mouse('mousePressed', cx, cy, 1);
-    await mouse('mouseMoved', cx, cy - 20, 1);
-    await mouse('mouseMoved', cx, cy - 46, 1);
-    await sleep(120);
-
-    const held = await evaluate(`(() => {
-        const joy = document.getElementById('joystick');
+    // The bezel used to cast a large black shadow over the top of the Up
+    // button. Sample inside that button away from the glyph: the background
+    // must be flat from top to bottom.
+    const upRect = await evaluate(`(() => {
+        const r = document.querySelector('#fiveway .dpad-up').getBoundingClientRect();
+        return { x: r.left, y: r.top, w: r.width, h: r.height };
+    })()`);
+    const upShot = await cdp.send('Page.captureScreenshot', {
+        format: 'png',
+        clip: { x: upRect.x, y: upRect.y, width: upRect.w, height: upRect.h, scale: 1 },
+    });
+    const upSamples = await evaluate(`(async () => {
+        const image = new Image();
+        image.src = 'data:image/png;base64,${upShot.data}';
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext('2d');
+        context.drawImage(image, 0, 0);
+        const sample = (x, y) => [...context.getImageData(x, y, 1, 1).data].slice(0, 3);
+        const x = 12;
         return {
-            active: joy.dataset.active ?? null,
-            pressed: joy.matches('[data-active="up"]'),
-            knob: getComputedStyle(joy.querySelector('.joystick-knob')).transform,
-            x: joy.style.getPropertyValue('--knob-x'),
-            y: joy.style.getPropertyValue('--knob-y'),
+            top: sample(x, 3),
+            mid: sample(x, Math.floor(image.height / 2)),
+            bottom: sample(x, image.height - 4),
+            shadow: getComputedStyle(document.querySelector('.device-bezel')).boxShadow,
         };
     })()`);
-    check('a pointer drag tilts the stick and holds the contact',
-        held.active === 'up' && held.pressed && held.y === '-20px' && held.x === '0px'
-        && held.knob === 'matrix(1, 0, 0, 1, 0, -20)',
-        JSON.stringify(held));
+    const upFlat = Math.max(
+        ...upSamples.top.map((v, i) => Math.abs(v - upSamples.mid[i])),
+        ...upSamples.bottom.map((v, i) => Math.abs(v - upSamples.mid[i])),
+    ) <= 2;
+    check('the Up button has a flat background with no bezel shadow gradient',
+        upFlat && !/22px/.test(upSamples.shadow),
+        JSON.stringify(upSamples));
 
-    const holdStart = await evaluate(HASH);
-    await sleep(900);
-    const holdEnd = await evaluate(HASH);
-    check('the panel keeps running while the stick is held', holdStart !== holdEnd,
-        `${holdStart} -> ${holdEnd}`);
+    const buttonCenter = (key) => evaluate(`(() => {
+        const r = document.querySelector('#fiveway .dpad[data-key="${key}"]').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    const clickButton = async (key) => {
+        const p = await buttonCenter(key);
+        await mouse('mousePressed', p.x, p.y, 1);
+        await mouse('mouseReleased', p.x, p.y, 0);
+        await sleep(500);
+    };
+    const activeCard = () => evaluate(
+        `document.querySelector('.mission-card.active')?.dataset.scene ?? null`);
 
-    // UP on the device page opens a settings page, so leaving the device card
-    // proves the level reached the firmware rather than only the CSS.
-    const afterHold = await evaluate(`document.querySelector('.mission-card.active')?.dataset.scene ?? null`);
-    check('the held level reached the firmware', afterHold === null, `active card: ${afterHold}`);
+    await clickButton('right');
+    const afterRightClick = await activeCard();
+    check('clicking the Right button moves to a quick page',
+        /^quick\d+$/.test(afterRightClick ?? ''), `active card: ${afterRightClick}`);
+    await pressKey('Enter', 'Enter', 13);
+    await sleep(500);
+    check('Enter after a pointer click acts as Select, not the clicked button',
+        (await activeCard()) === afterRightClick,
+        `active card: ${await activeCard()}`);
+    await clickButton('center');
+    check('clicking the Select button operates on the quick page',
+        (await activeCard()) === afterRightClick);
+    await clickButton('left');
+    check('clicking the Left button returns to the device page',
+        (await activeCard()) === 'device');
 
-    await mouse('mouseReleased', cx, cy - 46, 0);
-    // The knob animates home over 90 ms; a fixed delay measured the transform
-    // mid-transition and failed on a fast machine. Wait for the end state.
-    const released = await waitFor('the knob to settle', async () => {
-        const state = await evaluate(`(() => {
-            const joy = document.getElementById('joystick');
-            return {
-                active: joy.dataset.active ?? null,
-                knob: getComputedStyle(joy.querySelector('.joystick-knob')).transform,
-            };
-        })()`);
-        return state.active === null && state.knob === 'matrix(1, 0, 0, 1, 0, 0)' ? state : null;
-    }, 3000);
-    check('releasing clears the contact and centres the knob',
-        released.active === null && released.knob === 'matrix(1, 0, 0, 1, 0, 0)',
-        JSON.stringify(released));
+    await clickButton('up');
+    const afterUpClick = await activeCard();
+    check('clicking the Up button reaches the firmware (Profile page)',
+        afterUpClick === null, `active card: ${afterUpClick}`);
+    await clickButton('down');
+    check('clicking the Down button returns to the device page',
+        (await activeCard()) === 'device');
 
-    /* ------------------------------------------------- a real focus change */
-    /*
-     * Alt-Tab while holding a direction never delivers a pointerup, and the
-     * firmware would auto-repeat that level forever. The page releases the
-     * contact on blur; this activates a second tab, which is a real focus loss
-     * rather than a synthesized event, so the check fails if the guard is gone.
-     *
-     * The stick is grabbed at the top rather than at the centre: a press on the
-     * centre is itself a key, and this test is about the hold.
-     */
-    await mouse('mousePressed', cx, cy - 46, 1);
-    await sleep(150);
-    check('a second hold is active before the focus change',
-        (await evaluate(`document.getElementById('joystick').dataset.active ?? null`)) === 'up');
-
-    const otherTab = await cdp.send('Target.createTarget', { url: 'about:blank' });
-    await cdp.send('Target.activateTarget', { targetId: otherTab.targetId });
-    // A hidden document does not advance CSS transitions, so the knob stays at
-    // its last computed offset here; only the contact state can be asserted.
-    const blurred = await waitFor('the stick to release on blur', async () => {
-        const state = await evaluate(`(() => {
-            const joy = document.getElementById('joystick');
-            return {
-                focused: document.hasFocus(),
-                visible: document.visibilityState,
-                active: joy.dataset.active ?? null,
-            };
-        })()`);
-        return state.focused === false && state.active === null ? state : null;
-    }, 5000);
-    check('losing focus releases the held contact', blurred.focused === false && blurred.active === null,
-        JSON.stringify(blurred));
-
-    await cdp.send('Target.closeTarget', { targetId: otherTab.targetId });
-    await cdp.send('Target.activateTarget', { targetId: target.id });
-    await waitFor('the app to regain focus', async () => (await evaluate('document.hasFocus()')) === true);
-    // The pointerup is delivered here, after the guard already fired: a second
-    // release must be harmless.
-    await mouse('mouseReleased', cx, cy - 46, 0);
-    const settled = await waitFor('the knob to settle after focus returns', async () => {
-        const knob = await evaluate(`getComputedStyle(document.getElementById('joystick').querySelector('.joystick-knob')).transform`);
-        return knob === 'matrix(1, 0, 0, 1, 0, 0)' ? knob : null;
-    }, 3000);
-    check('the knob settles back once the tab is visible again', settled === 'matrix(1, 0, 0, 1, 0, 0)', settled);
-
-    // Pointer input has to work again once the tab is back in front.
-    await mouse('mousePressed', cx, cy, 1);
-    await sleep(120);
-    const recovered = await evaluate(`document.getElementById('joystick').dataset.active ?? null`);
-    await mouse('mouseReleased', cx, cy, 0);
-    check('the stick responds again after the tab regains focus', recovered === 'center',
-        `active: ${recovered}`);
+    // The empty corner of the 3x3 grid is just background now: dragging from
+    // there must not behave like a joystick.
+    const gapX = fivewayInfo.x + 10;
+    const gapY = fivewayInfo.y + 10;
+    await mouse('mousePressed', gapX, gapY, 1);
+    await mouse('mouseMoved', gapX + fivewayInfo.w / 2, gapY + fivewayInfo.h / 2, 1);
+    await mouse('mouseReleased', gapX + fivewayInfo.w / 2, gapY + fivewayInfo.h / 2, 0);
+    await sleep(300);
+    check('dragging empty space does not move the selection',
+        (await activeCard()) === 'device');
 
     /* --------------------------------------------- keyboard focus ring */
-    /*
-     * The five contacts are the keyboard and screen-reader path, and the knob
-     * paints after the buttons: the centre contact's ring would be covered by
-     * it. Count accent-coloured pixels around the centre, because the ring is a
-     * painted pixel, not a property. Idle there are none.
-     */
     const ring = await evaluate(`(() => {
-        const joy = document.getElementById('joystick').getBoundingClientRect();
+        const r = document.querySelector('#fiveway .dpad-center').getBoundingClientRect();
         return {
-            x: Math.round(joy.left + joy.width / 2 - 24),
-            y: Math.round(joy.top + joy.height / 2 - 24),
-            width: 48, height: 48, scale: 1,
+            x: Math.round(r.left - 8),
+            y: Math.round(r.top - 8),
+            width: Math.round(r.width + 16),
+            height: Math.round(r.height + 16),
+            scale: 1,
         };
     })()`);
     const accentPixels = async () => {
@@ -434,7 +455,7 @@ try {
     await sleep(200);
     const ringBefore = await accentPixels();
     const focusState = await evaluate(`(() => {
-        const button = document.querySelector('#joystick .dpad-center');
+        const button = document.querySelector('#fiveway .dpad-center');
         button.focus();
         return {
             focused: document.activeElement === button,
@@ -443,8 +464,8 @@ try {
     })()`);
     await sleep(250);
     const ringAfter = await accentPixels();
-    check('the focused centre contact paints its ring over the knob',
-        focusState.focused && focusState.visible && ringBefore < 20 && ringAfter > 100,
+    check('the focused Select button paints its focus ring',
+        focusState.focused && focusState.visible && ringAfter > ringBefore + 150,
         `${JSON.stringify(focusState)} accent pixels ${ringBefore} -> ${ringAfter}`);
     await evaluate(`document.activeElement?.blur()`);
 
@@ -516,6 +537,29 @@ try {
         && presets.topGunSpeed === 120 && presets.topGunCurve === 3
         && presets.topGunAccent === 0xfd80 && presets.active === 'topgun',
         JSON.stringify(presets));
+    await waitFor('firmware-rendered thumbnails after the theme change',
+        () => evaluate(`document.body.dataset.thumbnails === 'firmware'`), 60000);
+    const recaptured = await evaluate(`(() => {
+        const thumb = document.querySelector('.mission-card[data-scene="device"] canvas');
+        const main = document.getElementById('preview');
+        const a = thumb?.getContext('2d').getImageData(0, 0, 240, 135).data;
+        const b = main.getContext('2d').getImageData(0, 0, 240, 135).data;
+        if (!a || !b) return { ok: false, state: document.body.dataset.thumbnails };
+        let same = 0;
+        for (let i = 0; i < a.length; i += 4) {
+            if (a[i] === b[i] && a[i + 1] === b[i + 1] && a[i + 2] === b[i + 2]) same++;
+        }
+        return {
+            ok: true,
+            state: document.body.dataset.thumbnails,
+            cards: document.querySelectorAll('.mission-card canvas').length,
+            same: same / (240 * 135),
+        };
+    })()`);
+    check('theme changes are re-captured from the firmware and still match the preview',
+        recaptured.ok && recaptured.state === 'firmware' && recaptured.cards === 7
+        && recaptured.same >= 0.8,
+        JSON.stringify(recaptured));
 
     /* ------------------------------------------------------------ errors */
     const errors = cdp.events
@@ -527,7 +571,7 @@ try {
     check('the page logged no errors', errors.length === 0, errors.join(' | '));
 
     if (failures > 0) fail(`${failures} check(s) failed`);
-    console.log('ui: PASS - the joystick and the live module clock work in a real browser');
+    console.log('ui: PASS - the five-way buttons and the live module clock work in a real browser');
     cleanup();
     process.exit(0);
 } catch (error) {

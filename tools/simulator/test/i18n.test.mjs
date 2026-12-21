@@ -8,7 +8,7 @@ test('t switches between English and Chinese dictionaries', () => {
   assert.equal(t('scenes'), 'Pages');
   assert.equal(t('dropHint'), 'Drop PNG, JPEG, GIF, TTF, or OTF files here.');
   assert.equal(t('pagesHint'),
-    'Select a page to show it in the preview. To change the quick page order, drag a quick page to a new position.');
+    'Select a page to show it in the preview. To change the quick page order, drag a quick page or use its arrow buttons.');
 
   setLang('zh');
   assert.equal(t('scenes'), '页面');
@@ -57,7 +57,7 @@ test('every translated scene id has a label', () => {
 test('English guidance uses short imperative sentences', () => {
   setLang('en');
   // One instruction per sentence, at most 20 words each.
-  for (const key of ['pagesHint', 'joystickHint', 'overBudget', 'subtitle',
+  for (const key of ['pagesHint', 'fivewayHint', 'overBudget', 'subtitle',
     'noBackground', 'simulatorUnavailable', 'flashHint']) {
     for (const sentence of t(key).split(/(?<=[.!?])\s+/)) {
       const words = sentence.trim().split(/\s+/).filter(Boolean);

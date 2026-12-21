@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">ELRS Helper</string>
+    <string name="theme_editor_title">主题编辑器</string>
 </resources>

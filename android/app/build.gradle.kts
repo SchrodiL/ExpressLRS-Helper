@@ -1,6 +1,29 @@
+import org.gradle.api.tasks.Sync
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val repoRoot = rootProject.projectDir.parentFile
+val themeEditorAssetsDir = layout.buildDirectory.dir("generated/themeEditorAssets")
+
+// The web theme editor in tools/simulator is the single source of truth. Copy
+// the runtime files into the APK assets at build time, omitting PWA-only files
+// and the WebSerial/esptool bundle that the app's export-only editor never uses.
+val syncThemeEditorAssets by tasks.registering(Sync::class) {
+    from(repoRoot.resolve("tools/simulator")) {
+        exclude(
+            "test/**",
+            "README.md",
+            "package.json",
+            "sw.js",
+            "vendor/ui.wasm",
+            "vendor/esptool-js-0.7.1.js",
+            "vendor/LICENSE-esptool-js.txt",
+        )
+    }
+    into(themeEditorAssetsDir.map { it.dir("theme_editor") })
 }
 
 android {
@@ -40,9 +63,24 @@ android {
         noCompress += listOf("wav")
     }
 
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(themeEditorAssetsDir)
+        }
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+}
+
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) {
+        dependsOn(syncThemeEditorAssets)
+    }
+}
+tasks.named("preBuild") {
+    dependsOn(syncThemeEditorAssets)
 }
 
 dependencies {
