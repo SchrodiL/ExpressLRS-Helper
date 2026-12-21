@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.elrshelper.remote.alert.FcAlertKind
 import com.elrshelper.remote.alert.FcAlertTiming
+import com.elrshelper.remote.alert.FcModeAudioPreset
 import com.elrshelper.remote.alert.FcModeRule
 import com.elrshelper.remote.voice.ModeVoiceCatalog
 import com.elrshelper.remote.voice.VoiceLanguage
@@ -19,7 +20,8 @@ data class FcConfigMeta(
 
 /** Pure Kotlin persistence codec for fetched FC rules (unit tested on the JVM). */
 object FcRuleCodec {
-    private const val VERSION = "v2"
+    private const val VERSION = "v3"
+    private const val V2_VERSION = "v2"
     private const val LEGACY_VERSION = "v1"
     private const val MAX_RULES = 40
 
@@ -40,23 +42,31 @@ object FcRuleCodec {
             append(r.vibrateRepeat).append('|')
             append(r.vibrateSeconds).append('|')
             append(r.alertKind.name).append('|')
-            append(r.alertTiming.name).append('\n')
+            append(r.alertTiming.name).append('|')
+            append(r.fcStartStep).append('|')
+            append(r.fcEndStep).append('|')
+            append(r.alertStyle.name).append('\n')
         }
     }
 
     fun decodeRules(text: String?): List<FcModeRule> {
         if (text.isNullOrBlank()) return emptyList()
         val lines = text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-        if (lines.isEmpty() || (lines[0] != VERSION && lines[0] != LEGACY_VERSION)) return emptyList()
+        if (lines.isEmpty() ||
+            (lines[0] != VERSION && lines[0] != V2_VERSION && lines[0] != LEGACY_VERSION)
+        ) return emptyList()
         val legacy = lines[0] == LEGACY_VERSION
+        val v2 = lines[0] == V2_VERSION
         val result = ArrayList<FcModeRule>()
         for (line in lines.drop(1)) {
             if (result.size >= MAX_RULES) break
             val parts = line.split('|')
             if (legacy) {
                 if (parts.size != 13) continue
-            } else {
+            } else if (v2) {
                 if (parts.size != 15) continue
+            } else {
+                if (parts.size != 18) continue
             }
             val index = parts[0].toIntOrNull()?.takeIf { it in 0..255 } ?: continue
             val permanentId = parts[1].toIntOrNull()?.takeIf { it in 0..255 } ?: continue
@@ -87,6 +97,25 @@ object FcRuleCodec {
             } else {
                 FcAlertTiming.entries.firstOrNull { it.name == parts[14] } ?: FcAlertTiming.X1
             }
+            val fcStartStep = if (legacy || v2) {
+                startStep
+            } else {
+                parts[15].toIntOrNull()?.takeIf { it in 0..48 } ?: startStep
+            }
+            val fcEndStep = if (legacy || v2) {
+                endStep
+            } else {
+                parts[16].toIntOrNull()?.takeIf { it in 0..48 } ?: endStep
+            }
+            val style = if (legacy || v2) {
+                deriveStyle(name, onClip, offClip)
+            } else {
+                FcModeAudioPreset.entries.firstOrNull { it.name == parts[17] }
+                    ?: deriveStyle(name, onClip, offClip)
+            }
+            // Corrupt/inverted stored FC range: fall back to the editable range.
+            val validFcStart = if (fcStartStep < fcEndStep) fcStartStep else startStep
+            val validFcEnd = if (fcStartStep < fcEndStep) fcEndStep else endStep
             result.add(
                 FcModeRule(
                     index = index,
@@ -103,11 +132,24 @@ object FcRuleCodec {
                     vibrateRepeat = vibrateRepeat,
                     vibrateSeconds = vibrateSeconds,
                     alertKind = alertKind,
-                    alertTiming = alertTiming
+                    alertTiming = alertTiming,
+                    fcStartStep = validFcStart,
+                    fcEndStep = validFcEnd,
+                    alertStyle = style
                 )
             )
         }
         return result
+    }
+
+    /** Derive the per-row style from pre-v3 clip IDs. */
+    private fun deriveStyle(name: String, onClip: String, offClip: String): FcModeAudioPreset {
+        val modeOnlyOn = ModeVoiceCatalog.modeOnlyClipId(name) ?: ModeVoiceCatalog.NO_CLIP
+        return if (offClip == ModeVoiceCatalog.NO_CLIP && onClip == modeOnlyOn) {
+            FcModeAudioPreset.MODE_ONLY
+        } else {
+            FcModeAudioPreset.ON_OFF
+        }
     }
 
     /** Best-effort mapping of old v1 repeat/seconds fields onto the inline presets. */

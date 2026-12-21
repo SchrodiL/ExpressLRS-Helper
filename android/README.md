@@ -21,8 +21,9 @@
    - PIN 输入框默认 `123456`，`AUTH` 以 u32 LE 发送；错误映射 `BAD_PIN` / `LOCKED`（5 次失败锁定到断开）。
 
 2. **实时遥测**（Telemetry 通知 `0xE0`，128 字节）
-   - 链路：RSSI1、RSSI2、LQ、SNR、有源天线（0/1 → 1/2）、RF 模式索引、TX 功率索引、好/坏包计数、下行 RSSI/LQ/SNR。
-   - ELRS：已连接/未连接、已解锁/未解锁、型号匹配/不匹配、状态消息。
+   - 链路：RSSI1、RSSI2、LQ、SNR、有源天线（0/1 → 1/2）、RF 模式索引、TX 功率索引、好/坏包计数、下行 RSSI/LQ/SNR。RSSI 使用正 dBm 幅值：ELRS 线值是有符号负 int8（如 -48 编码为 0xD0=208），固件与 `TelemetryCodec.rssiMagnitude` 都归一化为幅值（raw=0 → 0，raw≥128 → 256−raw，否则 raw），界面显示为 `-N` / `--`（下行 `-N dBm` / `--`）。
+   - ELRS：已连接/未连接、已解锁/未解锁、型号匹配/不匹配、状态消息。型号不匹配时在 ELRS 行显示 `型号不匹配（RX Model ID: N/Off/未知）`，其中 RX Model ID 来自遥测字节 126（`0xFF` 表示尚未读到；`0xFE` 显示 Off）；固件在配置/设置模式下通过 CRSF 直连 RX 地址 `0xEC` 读取接收机参数 `Model Id` 并保留最近一次读到的值。
+   - 顶部标题横向铺满（标题区不再放按钮）；告警开关与阈值按钮位于“实时遥测”卡片右上角。
    - 电池：电压 V、电流 A、剩余 %、电芯数、单芯电压、已用容量 mAh。
    - GPS：纬度/经度（度，6 位小数）、卫星数、高度 m（原始值 − 1000）、速度 km/h、航向 °。
    - 姿态与飞行模式：俯仰/横滚/偏航（rad×10000 → 度）、飞行模式文本。
@@ -38,8 +39,13 @@
    - 失败状态完整映射：`AUTH_REQUIRED` / `BUSY`（物理界面占用）/ `NO_MODULE` / `FAILED` / `NOT_OWNER`。
 
 4. **参数读写**
-   - 在 AUTH + CONFIG + `params_loaded` 后，按设备 ID（STATUS `device_id`，通常 `0xEE`）顺序 `GET_PARAM` 读取字段 `0 .. param_count-1`（上限 64）。
-   - 按 `parent_id` 构建树（DFS 前序）并按层级缩进显示；文件夹/设备行带背景与标题色；`INFO` 显示说明文本；`BACK` 为只读标签；`hidden` 字段（类型字节 bit7）以弱化样式只读显示；`UINT64`/`INT64`/未知类型只读显示。
+   - 在 AUTH + CONFIG + `params_loaded` 后，按设备 ID（STATUS `device_id`，通常 `0xEE`）顺序 `GET_PARAM` 读取字段 `1 .. param_count-1`（上限 64）；字段 0 是模块未使用的根目录，固件返回 `NOT_FOUND`，应用不再请求或显示。单个字段遇到 `TIMEOUT` / `SEND_FAILED` / 可重试状态或格式错误时最多重试 3 次（间隔 180 ms）；`NOT_FOUND` 跳过该字段继续读取其余字段；全部字段读完才替换参数树。
+   - 参数行只显示 label（不再显示类型、选项数量或范围副标题），右侧显示当前值/编辑控件；`INFO` 行仍在 label 下方显示说明文本。
+   - 按 `parent_id` 构建树（DFS 前序）并按层级缩进显示；文件夹/设备行带背景与标题色；`BACK` 为只读标签；`UINT64`/`INT64`/未知类型只读显示。
+   - `hidden` 字段（类型字节 bit7）及其子树（父级 hidden 的子孙）直接隐藏，不占列表项；模块在写入后重读参数树并改变 hidden 标志时，应用通过 `params_revision` 刷新整棵树，隐藏项重新出现时会重建对应行。
+   - **Model ID / Model Match**：从 Model Match 参数的 unit ` (ID: NN)` 解析出合成 `Model ID` 行（值显示 `ID: NN`）放在列表最上方，原 Model Match 参数紧随其下并用原生 `Switch` 呈现（对应 Off/On 选项索引写入）；原位置的 Model Match 不再重复显示。
+   - **Binding Phrase**：在 `Bind` 行下方插入合成 `Binding Phrase` 行（显示上次设置/清除的短语或“未设置”，右侧“设置”按钮）。对话框限制 1–16 字节 UTF-8（留空表示清除），通过 `0x24 SET_BIND_PHRASE` 发送；成功后在本地 `elrs_helper_prefs` 保存 `bind_phrase_last`（模块不提供短语回读，`0x23 GET_UID` 可读取模块绑定 UID）。需要 ELRS 4.1+ 模块固件，写入后模块约 200 ms 重启并重新绑定，CRSF 链路/CONFIG 会短暂断开。
+   - **选项过滤**：SELECT 选项中的空占位项不显示；`HT Start Channel` 的 `EdgeTX` 选项不显示（保留其余选项的原始线索引，写回仍使用原索引）；如果当前值正好是被过滤掉的选项，则在下拉列表首位显示不可写的占位项（`EdgeTX（不可选）` 或 `(当前值 #N)`），用户选择其他选项即可正常写入。
    - 编辑控件：
      | 类型 | 控件 | WRITE_PARAM 值字节 |
      |---|---|---|
@@ -54,20 +60,21 @@
    - `GET_PARAM` 失败时错误映射：`AUTH_REQUIRED` / `NOT_CONFIG` / `NOT_LOADED` / `NOT_FOUND`（单个字段缺失会跳过继续）/ `BAD_ARGS`。
    - `WRITE_PARAM` 状态映射：`QUEUED` 后 350 ms 与 1500 ms 各回读一次该字段；`AUTH_REQUIRED` / `NOT_CONFIG` / `NOT_LOADED` / `NOT_FOUND` / `BAD_VALUE` / `TX_QUEUE_FULL` / `BAD_ARGS` 在参数状态行显示红色错误并 Toast；写失败时 Spinner 恢复原值。
    - `重载参数` 按钮发送 `RELOAD_PARAMS`，成功后等待 `params_loaded` 再重新读取。
-   - `GET_STATUS` 发现 `params_revision` 变化时，防抖 450 ms 后自动重新读取整棵参数树（覆盖模块确认写入后的缓存更新）；`params_loaded` 清除时清空参数列表并等待重新加载。
+   - `GET_STATUS` 发现 `params_revision` 变化时，防抖 450 ms 后自动重新读取整棵参数树；`params_loaded` 清除时清空参数列表并等待重新加载。固件在每次成功写入后 800 ms 防抖触发一次完整 CRSF 参数树重载（重载期间旧缓存保持可读），完成时递增 `params_revision`，因此写入后隐藏项、动态选项列表和值会自动刷新。
    - 参数状态行 / 空占位文本覆盖：未连接、未认证、监控模式、等待 `params_loaded`、读取进度 `x/N`、读取失败自动重试（约 5 秒）、重载中、已加载字段数与修订号等。
 
 5. **固定语音告警（无 TTS、无网络）**
    - 10 个 WAV 原样复制自 `../shared/voice/raw/` 到 `app/src/main/res/raw/`（16 kHz 单声道 16-bit PCM，`aapt` 不压缩存储），并已逐字节校验一致。
    - `VoicePlayer`：`SoundPool`（`maxStreams = 1`）启动时预加载 10 个音频并解析 WAV `data/byteRate` 计算时长；`AudioAttributes(USAGE_MEDIA, CONTENT_TYPE_SPEECH)`；播放前请求 `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`（API 26+ `AudioFocusRequest`），播放结束或丢失焦点时放弃焦点/停止。
    - 同一时间只播一个音频；更高优先级的新告警会打断正在播放的低优先级告警；否则按优先级排队（同级先进先出、同音频去重）；排队的告警在播放前若条件已恢复则丢弃。
-   - 静音开关（顶部按钮，持久化到 SharedPreferences）立即停止当前音频并丢弃队列，同时屏蔽新的语音（包括配置进入/退出提示音）。
+   - 静音开关（实时遥测卡片右上角按钮，持久化到 SharedPreferences）立即停止当前音频并丢弃队列，同时屏蔽新的语音（包括配置进入/退出提示音）。
    - 阈值设置对话框（`阈值` 按钮）：低 LQ 阈值（默认 70%）、低 RSSI 阈值（默认 90，幅值越大越弱）、低电量百分比（默认 25%）、低电量单芯电压（默认 3.50 V）、严重低电量百分比（默认 10%）、严重低电量单芯电压（默认 3.30 V）、告警冷却（默认 10 s）、严重低电量冷却（默认 15 s）；带输入校验与“恢复默认”，保存到 `elrs_helper_prefs` 并立即应用到正在运行的 `AlertEngine`。
 
 6. **FC 通道功能读取与播报（MSP-over-CRSF）**
    - 固件在监控/RC 转发模式下通过 ELRS 的 MSP-over-CRSF 隧道读取 BF/INAV 的 `FC_VARIANT`、`API_VERSION`、`FC_VERSION`、`RX_MAP`、`MODE_RANGES`；BF 额外读取 `BOXIDS`/`BOXNAMES`（含分页与校验），INAV 跳过 `BOXIDS`/`BOXNAMES` 并按内置 INAV 永久模式 ID 表解析名称（INAV 无分页且 MSP 遥测响应缓冲可能放不下完整 BOXNAMES）。结果异步逐条缓存（最多 40 个模式范围）；BLE 新增 `0x30 FC_FETCH_START`、`0x31 FC_FETCH_STATUS`、`0x32 FC_GET_MODE` 与能力位 bit5。
-   - 应用“通道功能播报”卡片：显示读取进度、FC 类型/固件/API/RX 映射与模式列表；读取结果参照 Betaflight/INAV Configurator 的 Modes/Auxiliary 页样式呈现：模式信息块按状态着色（实时通道落入区间为橙色 ON，未激活/无遥测为中性 OFF/—，播报关闭为暗红），下方显示 AUX 通道、Min/Max（μs）、900–2100 µs 区间滑条、200 µs 刻度与实时通道位置标记（`ModeRangeBarView` 自绘，不使用 WebView）。区间条按 BF Configurator 交互支持拖动：左右端点分别修改 Min/Max，拖动橙色区间整体平移，25 µs 步进吸附、最小宽度 25 µs 并限制在 900–2100 µs；拖动时 Min/Max 与激活状态实时更新，松手后写入本地规则（不写回 FC；读取 FC 只是单次导入，后续配置本地可改）。每个模式（AUX 通道 + 25 µs 步进区间，换算与 BF/INAV `crsfReadRawRC` 一致）在信息块内提供两个下拉选择框：播报方式（语音 / 振动）与次数/时长预设（1x/2x/3x/4x/5x/1s/2s/3s/4s/5s；`Nx` 播报 N 次，语音窗口 N×4 秒、振动在 1 秒内脉冲 N 次；`Ns` 语音在 N 秒内最多重复 10 次、振动持续 N 秒）。新读取规则默认“语音 + 1x”并启用，读取完成或修改下拉选项后不会立即播报：规则会以之后收到的第一帧新鲜遥测建立静默基线，首次实际发生模式变化时才触发。静音同时关闭语音与振动。
-   - 语音片段从中英两套 EdgeTX v2.12.3 语音包（GPL-2.0）离线生成，覆盖 26 个常见模式和通用开/关，共 160 个 16 kHz 单声道 16-bit WAV（`res/raw/mode_<zh|en>_<key>.wav` 为不带开/关后缀的仅模式音频，`mode_<zh|en>_<key>_<on|off>.wav` 为开/关音频，生成脚本 `tools/audio/build_mode_clips.py`）；全局可选中文/English 播报语言。未识别模式使用通用开/关音频并可手动改选。功能块提供“仅模式”和“模式开/关”两个快捷设置按钮：前者批量把所有模式的开启音频设为模式名（无后缀）、关闭音频设为不播报（未识别模式不播音频）；后者批量设为进入播开、退出播关；两者只修改音频片段，不改启用状态、播报方式/次数时长预设和旧版时间字段，也不锁定逐项选择框编辑。设置与读取结果持久化在 `elrs_helper_prefs`，重连或重启后继续生效；切换状态只在链路有效时触发，修改设置/重新读取会静默重建基线。
+   - 读取可靠性：应用对每个 FC 请求单独重试最多 3 次（250–400 ms 间隔，覆盖 BLE 超时/发送失败和 FC `TIMEOUT`/`BAD_RESPONSE` 等瞬态错误），整个读取流程在瞬态失败（含 BLE 超时/发送失败、FC 超时/错误响应、解码失败、`NOT_READY`/`BUSY`/`IDLE`）时自动整体重试最多 2 次（间隔 700 ms）；重试期间状态行提示剩余重试次数。
+   - 应用“通道功能播报”卡片：显示读取进度、FC 类型/固件/API/RX 映射与模式列表；读取结果参照 Betaflight/INAV Configurator 的 Modes/Auxiliary 页样式呈现：模式信息块按状态着色（实时通道落入区间为橙色 ON，未激活/无遥测为中性 OFF/—，播报关闭为暗红），下方显示 AUX 通道、Min/Max（μs）、900–2100 µs 区间滑条、200 µs 刻度与实时通道位置标记（`ModeRangeBarView` 自绘，不使用 WebView）。区间条按 BF Configurator 交互支持拖动：左右端点分别修改 Min/Max，拖动橙色区间整体平移，25 µs 步进吸附、最小宽度 25 µs 并限制在 900–2100 µs；拖动时 Min/Max 与激活状态实时更新，松手后写入本地规则（不写回 FC；读取 FC 只是单次导入，后续配置本地可改；同时保存 FC 原始范围用于恢复默认；再次读取 FC 时未拖动过的范围跟随 FC 新值，已拖动过的范围保留，并把 FC 原始范围更新为本次读取值供“恢复默认”使用）。每个模式（AUX 通道 + 25 µs 步进区间，换算与 BF/INAV `crsfReadRawRC` 一致）在信息块内提供三个下拉选择框：播报方式（语音 / 振动）、次数/时长预设（1x/2x/3x/4x/5x/1s/2s/3s/4s/5s；`Nx` 播报 N 次，语音窗口 N×4 秒、振动在 1 秒内脉冲 N 次；`Ns` 语音在 N 秒内最多重复 10 次、振动持续 N 秒），以及位于语音/次数后面的单独播报样式（仅模式 / 模式开/关）。新读取规则默认“语音 + 1x + 模式开/关”并启用，读取完成或修改下拉选项后不会立即播报：规则会以之后收到的第一帧新鲜遥测建立静默基线，首次实际发生模式变化时才触发。静音同时关闭语音与振动。
+   - 语音片段从中英两套 EdgeTX v2.12.3 语音包（GPL-2.0）离线生成，覆盖 27 个常见模式和通用开/关，共 166 个 16 kHz 单声道 16-bit WAV（`res/raw/mode_<zh|en>_<key>.wav` 为不带开/关后缀的仅模式音频，`mode_<zh|en>_<key>_<on|off>.wav` 为开/关音频，生成脚本 `tools/audio/build_mode_clips.py`）；全局可选中文/English 播报语言。PREARM（预解锁）在 EdgeTX 语音包中没有单独的裸音频：仅模式/开使用 `preact.wav`，关使用 `off.wav`。未识别模式使用通用开/关音频并可手动改选。功能块在“快捷设置”行提供三个按钮：“仅模式”“模式开/关”和“恢复默认”。“仅模式”批量把所有模式的播报样式设为仅模式、开启音频设为模式名（无后缀）、关闭音频设为不播报（未识别模式不播音频）；“模式开/关”批量设为模式开/关样式、进入播开、退出播关；两者只修改样式与音频片段，不改启用状态、播报方式/次数时长预设，也不锁定逐项选择框编辑（每个条目仍可用自己的“仅模式/模式开/关”下拉框单独覆盖）。“恢复默认”是一次性按钮，把所有可拖动触发范围恢复为从 FC 读取的原始 start/end（不改音频、样式、启用状态或次数时长）。设置与读取结果持久化在 `elrs_helper_prefs`（规则编码当前为 v3，兼容读取 v1/v2 旧数据），重连或重启后继续生效；切换状态只在链路有效时触发，修改设置/重新读取会静默重建基线。
    - 播报通过原有 `VoicePlayer`（模式播报优先级低于固定告警，可被告警打断；重复次数受总时长窗口约束）和 `VibrationPlayer`（按次数均匀分配脉冲）执行；AndroidManifest 增加 `VIBRATE` 权限。
 
 ### 告警规则（纯 Kotlin `AlertEngine`，`app/src/main/java/com/elrshelper/remote/alert/AlertEngine.kt`）
@@ -120,23 +127,33 @@ android/
         │   │   │   ├── Messages.kt                (PONG/STATUS/状态枚举/请求负载)
         │   │   │   └── ProtocolController.kt      (请求队列/seq/msg_id/匹配/3s 超时)
         │   │   ├── alert/AlertEngine.kt           (纯 Kotlin 告警规则引擎 + AlertThresholds)
+        │   │   ├── alert/FcModeRule.kt            (FC 模式规则/播报样式/快捷预设/范围恢复)
         │   │   ├── ble/BleClient.kt               (扫描/连接/GATT 串行队列/分片写/通知重组/重连)
         │   │   ├── voice/VoiceClip.kt             (10 个固定音频及优先级)
         │   │   ├── voice/VoicePlayer.kt           (SoundPool 预加载/优先级打断/音频焦点)
+        │   │   ├── voice/ModeVoiceCatalog.kt      (FC 模式音频目录/中英片段/PREARM/别名)
         │   │   ├── settings/AlertPrefs.kt         (阈值/静音 SharedPreferences)
+        │   │   ├── settings/FcModePrefs.kt        (FC 规则/朗读语言/FC 原始范围持久化 v3)
         │   │   └── ui/                            (ChannelBarsView, SettingsDialog, Ui 工具)
         │   └── res/
         │       ├── layout/                        (activity_main + 4 个 section + spinner item)
         │       ├── drawable/ color/ mipmap-anydpi-v26/ values/
-        │       └── raw/*.wav                      (10 个固定语音，源 shared/voice/raw)
+        │       └── raw/*.wav                      (10 个固定语音 + 166 个 FC 模式语音)
         └── test/java/com/elrshelper/remote/
             ├── protocol/ProtocolGoldenTest.kt     (CRC/帧/分片黄金向量与重组规则)
-            ├── protocol/TelemetryTest.kt          (遥测黄金向量与边界)
+            ├── protocol/TelemetryTest.kt          (遥测黄金向量/RSSI 归一化/RX Model ID)
             ├── protocol/ParamTest.kt              (描述符黄金向量/写值编码/范围/字符串/错误码)
-            ├── protocol/MessagesTest.kt           (PONG/STATUS 黄金向量/状态码/能力位)
+            ├── protocol/MessagesTest.kt           (PONG/STATUS 黄金向量/状态码/能力位/BindingCodec)
             ├── protocol/ProtocolControllerTest.kt (队列/匹配/超时/断连/序号回绕)
+            ├── protocol/FcModesTest.kt            (FC 模式响应解码)
             ├── alert/AlertEngineTest.kt           (27 条规则/冷却/优先级/重连测试)
-            └── voice/VoiceClipTest.kt             (10 个 ID 映射与优先级一致性)
+            ├── alert/FcModeRulePresetTest.kt      (快捷预设/逐项样式/FC 范围恢复)
+            ├── alert/FcModeRangeTest.kt           (区间换算/匹配/拖动范围)
+            ├── alert/FcModeAlertEngineTest.kt     (模式播报触发/静默基线)
+            ├── alert/FcModeAlertTimingTest.kt     (次数/时长窗口)
+            ├── settings/FcRuleCodecTest.kt        (规则 v1/v2/v3 编解码与迁移)
+            ├── voice/VoiceClipTest.kt             (10 个 ID 映射与优先级一致性)
+            └── voice/ModeVoiceCatalogTest.kt      (84 个模式音频选项/中英映射/PREARM)
 ```
 
 ---
@@ -161,16 +178,16 @@ cd android
 
 本次在临时目录安装的便携工具链（`%TEMP%\opencode\android-tools`、`%TEMP%\opencode\android-sdk`、`%TEMP%\opencode\gradle-home`）仅用于构建，没有进入仓库；项目本身不需要代理配置。
 
-### 本次验证结果（2026-12-18）
+### 本次验证结果（2026-12-21）
 
 | 检查 | 结果 |
 |---|---|
-| `gradlew.bat testDebugUnitTest` | **BUILD SUCCESSFUL** — 84 个 JVM 测试全部通过（AlertEngine 27、ProtocolGolden 15、Param 14、ProtocolController 10、Messages 8、Telemetry 7、VoiceClip 3） |
-| `gradlew.bat assembleDebug` | **BUILD SUCCESSFUL** — `app-debug.apk` **2,256,382 字节（2.15 MiB）**，已用 `apksigner verify` 验证 debug 签名（APK Signature Scheme v2，Android Debug 证书） |
-| `gradlew.bat lintDebug` | **0 errors**，145 warnings（97 HardcodedText / 31 SetTextI18n / 7 UnusedResources / Overdraw 等非阻断项；无 NewApi/InlinedApi 警告） |
+| `gradlew.bat testDebugUnitTest --offline` | **BUILD SUCCESSFUL** — 136 个 JVM 测试全部通过（AlertEngine 27、ProtocolGolden 15、Param 14、ProtocolController 11、Messages 9、Telemetry 9、VoiceClip 3、ModeVoiceCatalog 7、FcRuleCodec 10、FcModeRulePreset 6、FcModeRange 6、FcModeAlertTiming 4、FcModeAlertEngine 12、FcModes 3） |
+| `gradlew.bat assembleDebug --offline` | **BUILD SUCCESSFUL** — `app-debug.apk` **9,695,786 字节（9.25 MiB）**（含 176 个未压缩 WAV，debug 签名） |
+| `gradlew.bat lintDebug --offline` | **0 errors**，164 warnings（HardcodedText / SetTextI18n / UnusedResources / Overdraw 等非阻断项；无 NewApi/InlinedApi 警告） |
 | 运行时依赖 | `:app:dependencies --configuration debugRuntimeClasspath` 仅 `org.jetbrains.kotlin:kotlin-stdlib:2.0.21`；测试仅 `junit:junit:4.13.2` |
-| 权限检查（`aapt2 dump badging`） | `BLUETOOTH_SCAN`（`neverForLocation`）、`BLUETOOTH_CONNECT`、`BLUETOOTH`/`BLUETOOTH_ADMIN`（maxSdk 30）、`ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION`（maxSdk 30）；**没有 INTERNET 权限** |
-| APK 内容 | `classes.dex` 1 个；10 个 `res/raw/*.wav` 全部 `method=0`（未压缩存储）并随包携带；无 AndroidX/Material 资源 |
+| 权限检查（`aapt2 dump badging`） | `BLUETOOTH_SCAN`（`neverForLocation`）、`BLUETOOTH_CONNECT`、`BLUETOOTH`/`BLUETOOTH_ADMIN`（maxSdk 30）、`ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION`（maxSdk 30）、`VIBRATE`；**没有 INTERNET 权限** |
+| APK 内容 | `classes*.dex` 共 9 个（主 dex 为 Kotlin stdlib，其余为应用类；debug 原生 multidex）；10 个固定告警 WAV + 166 个 FC 模式 WAV 全部 `method=0`（未压缩存储）并随包携带；无 AndroidX/Material 资源 |
 | DEX 兼容性检查 | 未引用 `BluetoothStatusCodes` 类（`SUCCESS` 常量已内联），API 26..30 设备不会因该类（API 31 引入）出现验证问题 |
 
 **黄金向量**：`ProtocolGoldenTest` / `TelemetryTest` / `ParamTest` / `MessagesTest` 中的十六进制向量由一份独立于 Kotlin 实现的参考脚本（按 `docs/ble-protocol.md` 的字段表编写，放在 `%TEMP%\opencode\golden\`，未提交）生成后硬编码到测试中，覆盖 CRC 检查值 `0x29B1`、PING/AUTH/GET_STATUS/ENTER_CONFIG/EXIT_CONFIG/GET_PARAM/WRITE_PARAM/RELOAD_PARAMS 各类帧、50 字节帧拆分为 4 个分片、502 字节最大负载帧（**7 + 502 = 509 字节**，32 个分片）、128 字节遥测、9 种参数描述符、PONG 与 STATUS。
@@ -202,7 +219,9 @@ cd android
 - 锁定竖屏（manifest `screenOrientation="portrait"` + `configChanges`）；不支持横屏布局。
 - 单设备单连接；仅内存保存状态，进程被杀后需重新连接与认证。
 - 自动重连最多 3 次（1.5 秒间隔），失败后需手动“扫描”或“认证 / 重连”；重新连接后需要重新 PIN 认证（使用“认证 / 重连”按钮时会自动认证）。
-- 参数类型 `UINT64` / `INT64` 与未知类型仅只读展示；`hidden` 字段弱化只读展示；`BACK` 仅作为只读标签显示；`SELECT` 无选项时显示占位项且不会写入。
+- 参数类型 `UINT64` / `INT64` 与未知类型仅只读展示；`hidden` 字段及其子树隐藏不显示（模块刷新后可见时再出现）；`BACK` 仅作为只读标签显示；`SELECT` 无选项时显示占位项且不会写入。
+- Binding Phrase 设置需要 ELRS 4.1+ 模块固件；短语保存在本机上次输入值，模块无法回读短语；写入后模块重启约 200 ms，BLE/CRSF 会短暂断开并需重新进入配置模式。
+- RX Model ID 只有固件处于配置/设置模式时才会通过 CRSF 从接收机参数读取；从未进入配置模式的全新连接在型号不匹配时显示 `RX Model ID: 未知`，进入过一次配置模式后保留最近一次读取值并持续用于监视模式遥测。
 - 参数范围依赖固件下发的 `min`/`max`/`float_min`/`float_max`：`min == max == 0` 的整数描述符或 `float_min == float_max == 0` 的浮点描述符按“未提供范围”处理（仅按 CRSF 类型范围校验/不限制浮点范围）；`string_max_len == 0` 时回退到 57 字节上限。
 - `RF 模式`、`TX 功率` 直接显示协议原始索引值（未内置 CRSF 表映射为具体速率/功率文本）；高度、速度、航向、姿态仅做规范规定的单位换算。
 - FC 功能读取依赖：FC 固件启用 `USE_MSP_OVER_TELEMETRY`（BF/INAV 常见目标默认启用）、接收机以 CRSF 协议输出到 FC、ELRS 链路已连接且遥测比例非 Off。读取在低遥测比例下可能需要数秒到数十秒；固件会按请求重试与超时。INAV 使用内置永久 ID 名称表（INAV 8/9 的稳定映射），未收录的新 ID 回退为 `MODE <id>`。`MSP_MODE_RANGES_EXTRA`（AND/联动模式逻辑）未读取，每个已分配区间独立作为一条规则；多区间同一模式会显示为多条规则（INAV 的 AND 逻辑多条件模式下需注意）。

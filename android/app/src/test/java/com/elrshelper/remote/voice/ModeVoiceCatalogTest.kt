@@ -11,18 +11,18 @@ class ModeVoiceCatalogTest {
 
     @Test
     fun catalogHasBothLanguagesForEveryChoice() {
-        assertEquals(81, ModeVoiceCatalog.choices.size)
-        assertEquals(81, ModeVoiceCatalog.clipIds.size)
+        assertEquals(84, ModeVoiceCatalog.choices.size)
+        assertEquals(84, ModeVoiceCatalog.clipIds.size)
         assertTrue(ModeVoiceCatalog.isNoClip(ModeVoiceCatalog.NO_CLIP))
         assertNotNull(ModeVoiceCatalog.rawResources(VoiceLanguage.ZH))
         val zh = ModeVoiceCatalog.rawResources(VoiceLanguage.ZH)
         val en = ModeVoiceCatalog.rawResources(VoiceLanguage.EN)
-        assertEquals(80, zh.size)
-        assertEquals(80, en.size)
+        assertEquals(83, zh.size)
+        assertEquals(83, en.size)
         assertTrue(zh.all { it != 0 })
         assertTrue(en.all { it != 0 })
-        assertEquals(80, zh.toSet().size)
-        assertEquals(80, en.toSet().size)
+        assertEquals(83, zh.toSet().size)
+        assertEquals(83, en.toSet().size)
         // Every non-silent choice resolves in both languages and is a distinct WAV.
         val all = HashSet<Int>()
         for (choice in ModeVoiceCatalog.choices) {
@@ -39,7 +39,7 @@ class ModeVoiceCatalogTest {
             assertTrue(all.add(rEn!!))
             assertFalse(choice.label.isEmpty())
         }
-        assertEquals(160, all.size)
+        assertEquals(166, all.size)
     }
 
     @Test
@@ -75,7 +75,8 @@ class ModeVoiceCatalogTest {
             "NAV LAUNCH" to "launch",
             "TURTLE" to "turtle",
             "NAV CRUISE" to "nav_cruise",
-            "NAV COURSE HOLD" to "nav_course_hold"
+            "NAV COURSE HOLD" to "nav_course_hold",
+            "PREARM" to "prearm"
         )
         for ((name, key) in expected) {
             assertEquals(name, key, ModeVoiceCatalog.modeKeyForName(name))
@@ -86,13 +87,17 @@ class ModeVoiceCatalogTest {
         // INAV-only modes without a dedicated EdgeTX mode clip fall back to generic.
         assertEquals(null, ModeVoiceCatalog.modeOnlyClipId("AUTO TUNE"))
         assertEquals(ModeVoiceCatalog.GENERIC_ON, ModeVoiceCatalog.defaultOnClipId("AUTO TUNE"))
-        assertEquals(ModeVoiceCatalog.GENERIC_OFF, ModeVoiceCatalog.defaultOffClipId("PREARM"))
+        assertEquals(ModeVoiceCatalog.GENERIC_OFF, ModeVoiceCatalog.defaultOffClipId("AUTO TUNE"))
+        // PREARM has dedicated clips (EdgeTX preact.wav for mode/on, off.wav for off).
+        assertEquals("prearm_mode", ModeVoiceCatalog.modeOnlyClipId("PREARM"))
+        assertEquals("prearm_on", ModeVoiceCatalog.defaultOnClipId("PREARM"))
+        assertEquals("prearm_off", ModeVoiceCatalog.defaultOffClipId("PREARM"))
     }
 
     @Test
     fun everyModeChoiceHasModeOnlyVariantWithBundledAudio() {
         val onChoices = ModeVoiceCatalog.choices.filter { it.kind == ModeClipKind.MODE && it.id.endsWith("_on") }
-        assertEquals(26, onChoices.size)
+        assertEquals(27, onChoices.size)
         for (on in onChoices) {
             val base = on.id.removeSuffix("_on")
             val modeId = "${base}_mode"

@@ -42,6 +42,8 @@ extern "C" {
 #define BLE_OP_GET_PARAM              0x20
 #define BLE_OP_WRITE_PARAM            0x21
 #define BLE_OP_RELOAD_PARAMS          0x22
+#define BLE_OP_GET_UID                0x23
+#define BLE_OP_SET_BIND_PHRASE        0x24
 #define BLE_OP_FC_FETCH_START         0x30
 #define BLE_OP_FC_FETCH_STATUS        0x31
 #define BLE_OP_FC_GET_MODE            0x32
@@ -54,6 +56,8 @@ extern "C" {
 #define BLE_OP_PARAM_RESP             0xA0
 #define BLE_OP_WRITE_RESP             0xA1
 #define BLE_OP_RELOAD_RESP            0xA2
+#define BLE_OP_GET_UID_RESP           0xA3
+#define BLE_OP_SET_BIND_PHRASE_RESP   0xA4
 #define BLE_OP_FC_FETCH_START_RESP    0xB0
 #define BLE_OP_FC_FETCH_STATUS_RESP   0xB1
 #define BLE_OP_FC_GET_MODE_RESP       0xB2
@@ -108,6 +112,23 @@ enum {
     BLE_RELOAD_NOT_CONFIG = 2,
     BLE_RELOAD_FAILED = 3,
 };
+
+/* ---- ELRS binding / UID (0x23, 0x24; ELRS 4.1+ modules) ---- */
+#define BLE_BIND_PHRASE_MAX            16
+
+enum {
+    BLE_BINDING_OK = 0,
+    BLE_BINDING_AUTH_REQUIRED = 1,
+    BLE_BINDING_NOT_CONFIG = 2,
+    BLE_BINDING_BAD_ARGS = 3,
+    BLE_BINDING_QUEUE_FULL = 4,
+};
+
+typedef struct {
+    uint8_t status;      /* BLE_BINDING_* */
+    uint8_t uid_valid;   /* 1 when uid holds a value read from the module */
+    uint8_t uid[6];
+} ble_binding_uid_t;
 
 /* ---- flight-controller mode fetch (0x30..0x32) ---- */
 enum {
@@ -192,7 +213,7 @@ typedef struct {
 #define BLE_PARAM_TYPE_MASK            0x7Fu
 #define BLE_PARAM_HIDDEN_FLAG          0x80u
 #define BLE_PARAM_NAME_MAX             31
-#define BLE_PARAM_UNIT_MAX             7
+#define BLE_PARAM_UNIT_MAX             16
 #define BLE_PARAM_TEXT_MAX             320
 #define BLE_PARAM_VALUE_MAX            57
 
@@ -268,6 +289,11 @@ typedef struct {
 #define BLE_ELRS_FLAG_ARMED            (1u << 1)
 #define BLE_ELRS_FLAG_MODEL_MISMATCH   (1u << 2)
 
+/* Byte 126 of the telemetry payload: receiver Model ID read from the RX
+ * CRSF parameter "Model Id" (0..254, 0xFE = Off, 0xFF = unknown). */
+#define BLE_TELEMETRY_RX_MODEL_ID_UNKNOWN 0xFFu
+#define BLE_TELEMETRY_RX_MODEL_ID_OFF     0xFEu
+
 typedef struct {
     uint8_t flags;
     uint8_t mode;
@@ -302,6 +328,7 @@ typedef struct {
     int16_t attitude_yaw;
     char flight_mode[BLE_TELEMETRY_FLIGHT_MODE_LEN];
     uint16_t channels[BLE_TELEMETRY_CHANNELS];
+    uint8_t rx_model_id;
 } ble_telemetry_payload_t;
 
 /* ---- FC fetch status/mode payloads ---- */

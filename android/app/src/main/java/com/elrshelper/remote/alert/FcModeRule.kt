@@ -3,12 +3,12 @@ package com.elrshelper.remote.alert
 import com.elrshelper.remote.protocol.FcModeInfo
 import com.elrshelper.remote.voice.ModeVoiceCatalog
 
-/** Quick audio presets for all imported rules; they only rewrite clip IDs and never lock editing. */
-enum class FcModeAudioPreset {
+/** Per-rule audio style; the quick buttons batch-apply it without locking individual rows. */
+enum class FcModeAudioPreset(val label: String) {
     /** Trigger only: play the mode name without on/off suffix; no audio on exit. */
-    MODE_ONLY,
+    MODE_ONLY("仅模式"),
     /** Play the mode's on/off clips on both enter and exit. */
-    ON_OFF
+    ON_OFF("模式开/关")
 }
 
 /** Per-mode alert modality selected in the inline dropdown. */
@@ -54,13 +54,19 @@ data class FcModeRule(
     val vibrateRepeat: Int,
     val vibrateSeconds: Int,
     val alertKind: FcAlertKind = FcAlertKind.VOICE,
-    val alertTiming: FcAlertTiming = FcAlertTiming.X1
+    val alertTiming: FcAlertTiming = FcAlertTiming.X1,
+    /** FC-original trigger range; "恢复默认" restores startStep/endStep to these. */
+    val fcStartStep: Int = startStep,
+    val fcEndStep: Int = endStep,
+    /** Per-row 仅模式 / 模式开/关 selector; set by quick presets but still editable. */
+    val alertStyle: FcModeAudioPreset = FcModeAudioPreset.ON_OFF
 ) {
     /** CRSF channel number 1..16 (AUX1 = CH5). */
     val channel: Int get() = auxIndex + 5
     val startUs: Int get() = 900 + 25 * startStep
     val endUs: Int get() = 900 + 25 * endStep
     val rangeText: String get() = "AUX${auxIndex + 1} (CH$channel) $startUs–$endUs μs"
+    val isRangeDefault: Boolean get() = startStep == fcStartStep && endStep == fcEndStep
 
     val matchKey: String
         get() = "$permanentId|$auxIndex|$startStep|$endStep|${ModeVoiceCatalog.normalizeModeName(name)}"
@@ -112,11 +118,13 @@ data class FcModeRule(
     fun withAudioPreset(preset: FcModeAudioPreset): FcModeRule = when (preset) {
         FcModeAudioPreset.MODE_ONLY -> copy(
             onClipId = ModeVoiceCatalog.modeOnlyClipId(name) ?: ModeVoiceCatalog.NO_CLIP,
-            offClipId = ModeVoiceCatalog.NO_CLIP
+            offClipId = ModeVoiceCatalog.NO_CLIP,
+            alertStyle = preset
         )
         FcModeAudioPreset.ON_OFF -> copy(
             onClipId = ModeVoiceCatalog.defaultOnClipId(name),
-            offClipId = ModeVoiceCatalog.defaultOffClipId(name)
+            offClipId = ModeVoiceCatalog.defaultOffClipId(name),
+            alertStyle = preset
         )
     }
 
@@ -126,8 +134,13 @@ data class FcModeRule(
         name = info.name,
         auxIndex = info.auxIndex,
         startStep = info.startStep,
-        endStep = info.endStep
+        endStep = info.endStep,
+        fcStartStep = info.startStep,
+        fcEndStep = info.endStep
     )
+
+    /** Restore the draggable trigger range to the latest values read from the FC. */
+    fun withDefaultRange(): FcModeRule = copy(startStep = fcStartStep, endStep = fcEndStep)
 
     companion object {
         const val CRSF_RAW_MIN = 172
@@ -165,7 +178,15 @@ data class FcModeRule(
         fun applyAudioPreset(rules: List<FcModeRule>, preset: FcModeAudioPreset): List<FcModeRule> =
             rules.map { it.withAudioPreset(preset) }
 
-        /** Keep user edits for unchanged mode entries when re-fetching from the FC. */
+        /** One-shot restore of every rule's trigger range to its FC-original range. */
+        fun resetRangesToFc(rules: List<FcModeRule>): List<FcModeRule> =
+            rules.map { it.withDefaultRange() }
+
+        /**
+         * Keep user edits for unchanged mode entries when re-fetching from the FC.
+         * An untouched range follows the FC range; a user-dragged range is preserved
+         * while fcStartStep/fcEndStep track the latest FC range for "恢复默认".
+         */
         fun mergeFetched(modes: List<FcModeInfo>, existing: List<FcModeRule>): List<FcModeRule> {
             return modes.map { info ->
                 val infoKey = "${info.permanentId}|${info.auxIndex}|${info.startStep}|${info.endStep}|" +
@@ -177,7 +198,19 @@ data class FcModeRule(
                             ModeVoiceCatalog.normalizeModeName(prev.name) == normalizedName
                     }
                 if (matched != null) {
-                    matched.withModeInfo(info).copy(
+                    val merged = if (matched.isRangeDefault) {
+                        matched.withModeInfo(info)
+                    } else {
+                        matched.copy(
+                            index = info.index,
+                            permanentId = info.permanentId,
+                            name = info.name,
+                            auxIndex = info.auxIndex,
+                            fcStartStep = info.startStep,
+                            fcEndStep = info.endStep
+                        )
+                    }
+                    merged.copy(
                         onClipId = ModeVoiceCatalog.repairClipId(matched.onClipId, info.name, on = true),
                         offClipId = ModeVoiceCatalog.repairClipId(matched.offClipId, info.name, on = false)
                     )

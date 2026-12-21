@@ -19,7 +19,29 @@
         <TextView
             android:id="@+id/tvTelemetryChip"
             style="@style/Chip"
+            android:layout_marginEnd="6dp"
             android:text="等待数据" />
+
+        <Button
+            android:id="@+id/btnMute"
+            style="@style/BtnGhostSmall"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:text="告警 开"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnSettings"
+            style="@style/BtnGhostSmall"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:text="阈值"
+            android:textSize="11sp" />
     </LinearLayout>
 
     <TextView

@@ -49,7 +49,15 @@ class FcModeRulePresetTest {
         assertEquals(5, updated.vibrateSeconds)
         assertEquals(FcAlertKind.VIBRATE, updated.alertKind)
         assertEquals(FcAlertTiming.X3, updated.alertTiming)
-        assertEquals(original.copy(onClipId = "poshold_mode", offClipId = ModeVoiceCatalog.NO_CLIP), updated)
+        assertEquals(FcModeAudioPreset.MODE_ONLY, updated.alertStyle)
+        assertEquals(
+            original.copy(
+                onClipId = "poshold_mode",
+                offClipId = ModeVoiceCatalog.NO_CLIP,
+                alertStyle = FcModeAudioPreset.MODE_ONLY
+            ),
+            updated
+        )
     }
 
     @Test
@@ -63,6 +71,7 @@ class FcModeRulePresetTest {
         val updated = original.withAudioPreset(FcModeAudioPreset.ON_OFF)
         assertEquals("nav_rth_on", updated.onClipId)
         assertEquals("nav_rth_off", updated.offClipId)
+        assertEquals(FcModeAudioPreset.ON_OFF, updated.alertStyle)
         assertFalse(updated.enabled)
         assertEquals(3, updated.audioRepeat)
         assertEquals(2, updated.vibrateRepeat)
@@ -81,8 +90,10 @@ class FcModeRulePresetTest {
         val modeOnly = unknown.withAudioPreset(FcModeAudioPreset.MODE_ONLY)
         assertEquals(ModeVoiceCatalog.NO_CLIP, modeOnly.onClipId)
         assertEquals(ModeVoiceCatalog.NO_CLIP, modeOnly.offClipId)
+        assertEquals(FcModeAudioPreset.MODE_ONLY, modeOnly.alertStyle)
 
         val onOff = unknown.withAudioPreset(FcModeAudioPreset.ON_OFF)
+        assertEquals(FcModeAudioPreset.ON_OFF, onOff.alertStyle)
         assertEquals(ModeVoiceCatalog.GENERIC_ON, onOff.onClipId)
         assertEquals(ModeVoiceCatalog.GENERIC_OFF, onOff.offClipId)
     }
@@ -110,6 +121,7 @@ class FcModeRulePresetTest {
         assertEquals(rules.map { it.vibrateSeconds }, modeOnly.map { it.vibrateSeconds })
         assertEquals(rules.map { it.alertKind }, modeOnly.map { it.alertKind })
         assertEquals(rules.map { it.alertTiming }, modeOnly.map { it.alertTiming })
+        assertTrue(modeOnly.all { it.alertStyle == FcModeAudioPreset.MODE_ONLY })
 
         val onOff = FcModeRule.applyAudioPreset(rules, FcModeAudioPreset.ON_OFF)
         assertEquals(
@@ -121,5 +133,40 @@ class FcModeRulePresetTest {
             onOff.map { it.offClipId }
         )
         assertEquals(listOf(true, false, true), onOff.map { it.enabled })
+        assertTrue(onOff.all { it.alertStyle == FcModeAudioPreset.ON_OFF })
+    }
+
+    @Test
+    fun perRuleStyleIsEditableAfterQuickPreset() {
+        // Quick preset only sets the style; a single rule can switch style back independently.
+        val rules = listOf(
+            rule(name = "ANGLE").withAudioPreset(FcModeAudioPreset.MODE_ONLY),
+            rule(name = "HORIZON").withAudioPreset(FcModeAudioPreset.MODE_ONLY)
+        )
+        val edited = rules.mapIndexed { i, r ->
+            if (i == 0) r.withAudioPreset(FcModeAudioPreset.ON_OFF) else r
+        }
+        assertEquals(FcModeAudioPreset.ON_OFF, edited[0].alertStyle)
+        assertEquals("angle_on", edited[0].onClipId)
+        assertEquals("angle_off", edited[0].offClipId)
+        assertEquals(FcModeAudioPreset.MODE_ONLY, edited[1].alertStyle)
+        assertEquals("horizon_mode", edited[1].onClipId)
+        assertEquals(ModeVoiceCatalog.NO_CLIP, edited[1].offClipId)
+    }
+
+    @Test
+    fun resetRangesRestoresFcOriginalsOnly() {
+        val original = rule(name = "ANGLE").copy(
+            startStep = 10, endStep = 30, fcStartStep = 8, fcEndStep = 32
+        )
+        val dragged = original.copy(startStep = 12, endStep = 40, enabled = false)
+        assertFalse(dragged.isRangeDefault)
+        val reset = FcModeRule.resetRangesToFc(listOf(dragged, original))
+        assertEquals(8, reset[0].startStep)
+        assertEquals(32, reset[0].endStep)
+        assertTrue(reset[0].isRangeDefault)
+        assertFalse(reset[0].enabled)
+        assertEquals(original.copy(startStep = 8, endStep = 32, enabled = false), reset[0])
+        assertTrue(reset[1].isRangeDefault)
     }
 }

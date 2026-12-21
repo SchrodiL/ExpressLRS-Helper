@@ -44,7 +44,11 @@ sealed class RequestOutcome {
  * Serializes protocol requests over the chunk transport:
  *  - one outstanding request at a time, FIFO queue for the rest
  *  - sequence and msg_id counters wrap 1..255 (0 is reserved for events)
- *  - response must echo seq and carry opcode == request | 0x80
+ *  - response must echo seq and carry opcode == request | 0x80; a matching
+ *    response is accepted even if its write callback is still pending (the
+ *    firmware can answer before Android reports the last chunk written)
+ *  - the next request's transport write waits for the previous write callback
+ *    so transports with a single active send (BleClient) never reject it
  *  - 3 s timeout after the last chunk was written
  *  - bad/invalid response frames are ignored
  *
@@ -67,11 +71,12 @@ class ProtocolController(
         val msgId: Int
     ) {
         var timeout: Cancellable? = null
-        var sent: Boolean = false
     }
 
     private val queue = ArrayDeque<Pending>()
     private var inFlight: InFlight? = null
+    /** Token of the frame currently being written by the transport, until onSent runs. */
+    private var transportSend: Any? = null
     private var nextSeq = 1
     private var nextMsgId = 1
     private var generation = 0
@@ -90,7 +95,6 @@ class ProtocolController(
     fun onResponseFrame(frameBytes: ByteArray) {
         val frame = FrameCodec.decode(frameBytes) ?: return
         val current = inFlight ?: return
-        if (!current.sent) return
         if (frame.seq != current.seq) return
         if (frame.opcode != Opcodes.responseFor(current.pending.opcode)) return
         current.timeout?.cancel()
@@ -109,6 +113,7 @@ class ProtocolController(
         val queued = queue.toList()
         queue.clear()
         inFlight = null
+        transportSend = null
         nextSeq = 1
         nextMsgId = 1
         if (current != null) {
@@ -122,7 +127,7 @@ class ProtocolController(
     }
 
     private fun pump() {
-        if (inFlight != null) return
+        if (inFlight != null || transportSend != null) return
         val pending = queue.removeFirstOrNull() ?: return
         val seq = nextSeq
         nextSeq = if (nextSeq >= 255) 1 else nextSeq + 1
@@ -134,16 +139,31 @@ class ProtocolController(
         val current = InFlight(pending, seq, msgId)
         inFlight = current
         val myGeneration = generation
+        val sendToken = Any()
+        transportSend = sendToken
 
         transport.sendFrame(msgId, chunks) { ok ->
-            if (myGeneration != generation || inFlight !== current) return@sendFrame
+            // Ignore callbacks from a superseded send (duplicate, late, or
+            // belonging to a previous connection).
+            if (transportSend !== sendToken) return@sendFrame
+            transportSend = null
+            if (myGeneration != generation) {
+                pump()
+                return@sendFrame
+            }
+            if (inFlight !== current) {
+                // A matching response already completed this request before the
+                // transport reported the last chunk written. The write slot is
+                // free now, so start the next queued request.
+                pump()
+                return@sendFrame
+            }
             if (!ok) {
                 inFlight = null
                 pending.callback(RequestOutcome.Failure(RequestOutcome.FailureReason.SEND_FAILED))
                 pump()
                 return@sendFrame
             }
-            current.sent = true
             current.timeout = scheduler.postDelayed(requestTimeoutMs) {
                 if (myGeneration != generation || inFlight !== current) return@postDelayed
                 inFlight = null

@@ -76,7 +76,7 @@ static uint8_t s_tx_count = 0;
 
 // Passive-parser frames queued in forwarding mode and fed to the CRSF driver
 // after the critical module -> radio transmissions have been started.
-#define BRIDGE_PARSEQ_LEN 16
+#define BRIDGE_PARSEQ_LEN 32
 static bridge_frame_t s_parseq[BRIDGE_PARSEQ_LEN];
 static uint8_t s_parse_head = 0;
 static uint8_t s_parse_tail = 0;

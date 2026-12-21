@@ -43,7 +43,13 @@ static const char *TAG = "ble_app";
 #define BLE_APP_TASK_PRIO 5
 
 #define BLE_CMD_RING_LEN 32
-#define BLE_EVT_RING_LEN 8
+#define BLE_EVT_RING_LEN 16
+#define BLE_NOTIFY_RESPONSE_WAIT_MS 500u
+#define BLE_NOTIFY_TELEMETRY_WAIT_MS 20u
+/* After a write, silently re-read the module's whole parameter tree so value
+ * echoes, option lists and hidden/visible flags (ELRS visibility depends on
+ * other fields) are refreshed; the revision bump tells the app to refetch. */
+#define BLE_PARAM_REFRESH_DELAY_MS 800u
 
 /* ------------------------------------------------------------------------- */
 /* GATT layout                                                               */
@@ -126,6 +132,7 @@ static TickType_t s_next_telemetry_tick;
 static bool s_telemetry_now;
 static TickType_t s_next_load_tick;
 static TickType_t s_next_status_tick;
+static TickType_t s_param_refresh_due;
 /* Command reassembler is for phone -> firmware. Response and telemetry carry
  * their own ble_msg_id_t counters (separate chunk streams); the matching RX
  * reassemblers live on the phone side. */
@@ -393,49 +400,56 @@ static void ble_start_advertising(void)
     }
 }
 
-static bool ble_notify_chunk(uint16_t val_handle, const uint8_t *data, size_t len)
+static bool ble_notify_chunk(uint16_t val_handle, const uint8_t *data,
+                             size_t len, uint32_t wait_ms)
 {
     if (!s_connected || s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
         return false;
     }
     /*
-     * The NimBLE MSYS pools are small to keep DRAM free for WiFi OTA. When a
-     * burst of chunks temporarily fills the host TX queue, wait briefly for
-     * the NimBLE host task to drain completed HCI packets instead of dropping
-     * a chunk and corrupting the reassembled frame.
+     * GATT notifications allocate an MSYS mbuf; only
+     * CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT of them exist and a telemetry frame
+     * alone uses 9 chunks. Responses wait longer for a free buffer so a
+     * telemetry burst cannot silently drop an AUTH/STATUS reply, while
+     * telemetry gives up quickly and backs off when the link is congested.
      */
-    struct os_mbuf *om = NULL;
-    for (int attempt = 0; attempt < 50; attempt++) {
-        om = ble_hs_mbuf_from_flat(data, (uint16_t)len);
-        if (om != NULL) {
-            break;
+    const uint32_t attempts = wait_ms / 2u + 1u;
+    int last_rc = 0;
+    for (uint32_t attempt = 0; attempt < attempts; attempt++) {
+        if (!s_connected || s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+            return false;
         }
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(data, (uint16_t)len);
+        if (om == NULL) {
+            last_rc = BLE_HS_ENOMEM;
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        /* ble_gatts_notify_custom consumes the mbuf regardless of the
+         * outcome, so a transient failure needs a fresh mbuf for the retry. */
+        const int rc = ble_gatts_notify_custom(s_conn_handle, val_handle, om);
+        if (rc == 0) {
+            return true;
+        }
+        last_rc = rc;
         vTaskDelay(pdMS_TO_TICKS(2));
     }
-    if (!om) {
-        ESP_LOGW(TAG, "notify mbuf alloc failed");
-        return false;
-    }
-    /* ble_gatts_notify_custom consumes the mbuf regardless of the outcome. */
-    const int rc = ble_gatts_notify_custom(s_conn_handle, val_handle, om);
-    if (rc != 0) {
-        ESP_LOGD(TAG, "notify failed: %d", rc);
-        return false;
-    }
-    return true;
+    ESP_LOGW(TAG, "notify failed after %u attempts: %d",
+             (unsigned)attempts, last_rc);
+    return false;
 }
 
-static void ble_send_frame_chunked(uint16_t val_handle, ble_msg_id_t *ids,
+static bool ble_send_frame_chunked(uint16_t val_handle, ble_msg_id_t *ids,
                                    const uint8_t *frame, size_t frame_len,
-                                   bool subscribed)
+                                   bool subscribed, uint32_t wait_ms)
 {
     if (!subscribed || !s_connected || frame_len == 0 ||
         frame_len > BLE_PROTO_MAX_FRAME) {
-        return;
+        return false;
     }
     const uint8_t count = (uint8_t)ble_chunk_count_for_frame(frame_len);
     if (count == 0) {
-        return;
+        return false;
     }
     const uint8_t msg_id = ble_msg_id_next(ids);
     for (uint8_t i = 0; i < count; i++) {
@@ -448,12 +462,13 @@ static void ble_send_frame_chunked(uint16_t val_handle, ble_msg_id_t *ids,
         const size_t clen = ble_chunk_encode(msg_id, i, count, frame + off, dl,
                                              chunk, sizeof(chunk));
         if (clen == 0) {
-            return;
+            return false;
         }
-        if (!ble_notify_chunk(val_handle, chunk, clen)) {
-            return; /* phone drops the partial frame on the next msg_id */
+        if (!ble_notify_chunk(val_handle, chunk, clen, wait_ms)) {
+            return false; /* phone drops the partial frame on the next msg_id */
         }
     }
+    return true;
 }
 
 static void ble_send_response(uint8_t opcode, uint8_t seq,
@@ -466,7 +481,7 @@ static void ble_send_response(uint8_t opcode, uint8_t seq,
         return;
     }
     ble_send_frame_chunked(s_resp_val_handle, &s_resp_msg_id, frame, flen,
-                           s_resp_subscribed);
+                           s_resp_subscribed, BLE_NOTIFY_RESPONSE_WAIT_MS);
 }
 
 static void ble_send_u8_response(uint8_t opcode, uint8_t seq, uint8_t status)
@@ -483,6 +498,7 @@ static void ble_exit_config(bool notify_ui)
 {
     const bool was_owned = s_config_owned;
     s_config_owned = false;
+    s_param_refresh_due = 0;
     if (was_owned) {
         v2_bridge_ble_config_exit();
         if (notify_ui) {
@@ -499,6 +515,7 @@ static void ble_session_clear(bool notify_ui)
     }
     s_connected = false;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_param_refresh_due = 0;
     s_authenticated = false;
     s_auth_failures = 0;
     s_auth_locked = false;
@@ -750,7 +767,9 @@ static void ble_handle_get_param(const ble_frame_t *frame)
         return;
     }
     crsf_param_field_t field;
-    if (field_id >= crsf_params_get_count(device_id) ||
+    // Field 0 is the module's unused root folder; ELRS no longer populates it
+    // and the helper cache leaves it zeroed, so never expose a phantom row.
+    if (field_id == 0 || field_id >= crsf_params_get_count(device_id) ||
         !crsf_params_get_field_snapshot(device_id, field_id, &field)) {
         ble_send_u8_response(BLE_OP_PARAM_RESP, frame->seq, BLE_PARAM_NOT_FOUND);
         return;
@@ -810,7 +829,8 @@ static void ble_handle_write_param(const ble_frame_t *frame)
         status = BLE_WRITE_NOT_LOADED;
     } else {
         crsf_param_field_t field;
-        if (req.field_id >= crsf_params_get_count(req.device_id) ||
+        if (req.field_id == 0 ||
+            req.field_id >= crsf_params_get_count(req.device_id) ||
             !crsf_params_get_field_snapshot(req.device_id, req.field_id, &field)) {
             status = BLE_WRITE_NOT_FOUND;
         } else {
@@ -822,6 +842,11 @@ static void ble_handle_write_param(const ble_frame_t *frame)
                 } else {
                     crsf_params_apply_write(req.device_id, req.field_id,
                                             req.value, req.value_len);
+                    /* Debounce: reload the tree once edits settle so hidden
+                     * flags and dependent option lists follow the new value. */
+                    s_param_refresh_due =
+                        xTaskGetTickCount() +
+                        pdMS_TO_TICKS(BLE_PARAM_REFRESH_DELAY_MS);
                 }
             }
         }
@@ -838,14 +863,65 @@ static void ble_handle_reload_params(const ble_frame_t *frame)
         status = BLE_RELOAD_NOT_CONFIG;
     } else if (frame->payload_len != 0) {
         return;
+    } else if (crsf_driver_param_load_active()) {
+        /* Coalesce with the in-flight load instead of failing the request: its
+         * completion bumps params_revision. Keep a pending post-write refresh
+         * armed so it still runs after the active load finishes. */
+        s_next_load_tick = xTaskGetTickCount() + pdMS_TO_TICKS(BLE_PARAM_LOAD_RETRY_MS);
+        status = BLE_RELOAD_OK;
     } else if (!crsf_driver_trigger_param_load()) {
         status = BLE_RELOAD_FAILED;
     } else {
         /* A manual reload may refresh an already-loaded cache; poll revision. */
         s_next_load_tick = xTaskGetTickCount() + pdMS_TO_TICKS(BLE_PARAM_LOAD_RETRY_MS);
+        s_param_refresh_due = 0;
         status = BLE_RELOAD_OK;
     }
     ble_send_u8_response(BLE_OP_RELOAD_RESP, frame->seq, status);
+}
+
+static void ble_handle_get_uid(const ble_frame_t *frame)
+{
+    ble_binding_uid_t resp;
+    memset(&resp, 0, sizeof(resp));
+    if (!s_authenticated) {
+        resp.status = BLE_BINDING_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        resp.status = BLE_BINDING_NOT_CONFIG;
+    } else if (frame->payload_len != 0) {
+        return;
+    } else {
+        resp.status = BLE_BINDING_OK;
+        crsf_status_t st;
+        crsf_driver_get_status_snapshot(&st);
+        resp.uid_valid = st.uid_valid ? 1u : 0u;
+        memcpy(resp.uid, st.uid, sizeof(resp.uid));
+        if (!st.uid_valid) {
+            /* Ask the module over MSP-over-CRSF; the app polls again shortly. */
+            (void)crsf_driver_request_uid();
+        }
+    }
+    uint8_t payload[1 + 1 + 6];
+    payload[0] = resp.status;
+    payload[1] = resp.uid_valid;
+    memcpy(&payload[2], resp.uid, 6);
+    ble_send_response(BLE_OP_GET_UID_RESP, frame->seq, payload, sizeof(payload));
+}
+
+static void ble_handle_set_bind_phrase(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_BINDING_OK;
+    if (!s_authenticated) {
+        status = BLE_BINDING_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        status = BLE_BINDING_NOT_CONFIG;
+    } else if (frame->payload_len > BLE_BIND_PHRASE_MAX) {
+        status = BLE_BINDING_BAD_ARGS;
+    } else if (!crsf_driver_set_bind_phrase((const char *)frame->payload,
+                                            frame->payload_len)) {
+        status = BLE_BINDING_QUEUE_FULL;
+    }
+    ble_send_u8_response(BLE_OP_SET_BIND_PHRASE_RESP, frame->seq, status);
 }
 
 static uint8_t ble_fc_state_to_wire(fc_msp_state_t state)
@@ -990,6 +1066,8 @@ static bool ble_is_request_opcode(uint8_t opcode)
     case BLE_OP_GET_PARAM:
     case BLE_OP_WRITE_PARAM:
     case BLE_OP_RELOAD_PARAMS:
+    case BLE_OP_GET_UID:
+    case BLE_OP_SET_BIND_PHRASE:
     case BLE_OP_FC_FETCH_START:
     case BLE_OP_FC_FETCH_STATUS:
     case BLE_OP_FC_GET_MODE:
@@ -1033,6 +1111,12 @@ static void ble_handle_frame(const ble_frame_t *frame)
     case BLE_OP_RELOAD_PARAMS:
         ble_handle_reload_params(frame);
         break;
+    case BLE_OP_GET_UID:
+        ble_handle_get_uid(frame);
+        break;
+    case BLE_OP_SET_BIND_PHRASE:
+        ble_handle_set_bind_phrase(frame);
+        break;
     case BLE_OP_FC_FETCH_START:
         ble_handle_fc_fetch_start(frame);
         break;
@@ -1070,10 +1154,10 @@ static void ble_process_cmd_chunk(const ble_cmd_chunk_t *chunk)
 /* Telemetry event 0xE0                                                      */
 /* ------------------------------------------------------------------------- */
 
-static void ble_send_telemetry(void)
+static bool ble_send_telemetry(void)
 {
     if (!s_tlm_subscribed || !s_connected) {
-        return;
+        return true;
     }
     crsf_status_t st;
     crsf_driver_get_status_snapshot(&st);
@@ -1182,20 +1266,23 @@ static void ble_send_telemetry(void)
     for (size_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
         t.channels[i] = mon.channels[i];
     }
+    t.rx_model_id = st.rx_model_id_valid ? st.rx_model_id
+                                          : BLE_TELEMETRY_RX_MODEL_ID_UNKNOWN;
 
     uint8_t payload[BLE_TELEMETRY_PAYLOAD_LEN];
     const size_t plen = ble_build_telemetry(&t, payload, sizeof(payload));
     if (plen != BLE_TELEMETRY_PAYLOAD_LEN) {
-        return;
+        return false;
     }
     uint8_t frame[BLE_PROTO_MAX_FRAME];
     const size_t flen = ble_frame_encode(BLE_OP_TELEMETRY_EVENT, 0, payload,
                                          plen, frame, sizeof(frame));
     if (flen == 0) {
-        return;
+        return false;
     }
-    ble_send_frame_chunked(s_tlm_val_handle, &s_tlm_msg_id, frame, flen,
-                           s_tlm_subscribed);
+    return ble_send_frame_chunked(s_tlm_val_handle, &s_tlm_msg_id, frame, flen,
+                                  s_tlm_subscribed,
+                                  BLE_NOTIFY_TELEMETRY_WAIT_MS);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1273,6 +1360,23 @@ static void ble_periodic(TickType_t now)
         }
     }
 
+    /* Refresh the whole parameter tree once writes settle. The revision bump
+     * at load completion makes the app refetch visibility/options. */
+    if (s_param_refresh_due != 0 && ble_tick_due(now, s_param_refresh_due)) {
+        if (st.connected && st.device_info_ready && loaded && settings_active) {
+            if (crsf_driver_trigger_param_load()) {
+                ESP_LOGI(TAG, "refreshing CRSF params after write");
+                s_param_refresh_due = 0;
+                s_next_load_tick =
+                    now + pdMS_TO_TICKS(BLE_PARAM_LOAD_RETRY_MS);
+            } else {
+                s_param_refresh_due = now + pdMS_TO_TICKS(150);
+            }
+        } else {
+            s_param_refresh_due = 0;
+        }
+    }
+
     /* Ask the module for ELRS status once parsing is done; a pending write
      * would otherwise take a slot from the parameter tree loader. */
     if (st.connected && st.device_info_ready && loaded && settings_active &&
@@ -1306,9 +1410,13 @@ static void ble_app_task(void *arg)
         if (s_connected && s_tlm_subscribed) {
             if (s_telemetry_now || ble_tick_due(now, s_next_telemetry_tick)) {
                 s_telemetry_now = false;
-                ble_send_telemetry();
+                const bool ok = ble_send_telemetry();
+                /* Back off when the link is congested so telemetry does not
+                 * starve the MSYS mbufs needed for command responses. */
+                const uint32_t period_ms =
+                    ok ? BLE_TELEMETRY_PERIOD_MS : BLE_TELEMETRY_PERIOD_MS * 2u;
                 s_next_telemetry_tick =
-                    xTaskGetTickCount() + pdMS_TO_TICKS(BLE_TELEMETRY_PERIOD_MS);
+                    xTaskGetTickCount() + pdMS_TO_TICKS(period_ms);
             }
         }
     }

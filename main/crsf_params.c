@@ -815,6 +815,10 @@ void crsf_params_handle_response(const uint8_t *frame, size_t frame_len)
 		if (field_id >= g_param_request.field_count && g_param_request.device_id == device_id) {
 			device->loaded = true;
 			g_param_request.in_progress = false;
+			// A refresh changes values/visibility without going through
+			// apply_field, so bump the revision here too: the app uses it to
+			// pick up hidden/visible changes and option list updates.
+			g_params_revision++;
 			loaded_now = true;
 		}
 		portEXIT_CRITICAL(&s_params_lock);

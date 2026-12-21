@@ -181,6 +181,44 @@ class TelemetryTest {
     }
 
     @Test
+    fun signedWireRssiIsNormalizedToPositiveMagnitude() {
+        // ELRS puts a signed negative int8 on the wire: -48 -> 0xD0 (208), -70 -> 0xBA, -120 -> 0x88.
+        assertEquals(48, TelemetryCodec.rssiMagnitude(0xD0))
+        assertEquals(70, TelemetryCodec.rssiMagnitude(0xBA))
+        assertEquals(120, TelemetryCodec.rssiMagnitude(0x88))
+        assertEquals(0, TelemetryCodec.rssiMagnitude(0))
+        assertEquals(58, TelemetryCodec.rssiMagnitude(58))
+        assertEquals(127, TelemetryCodec.rssiMagnitude(127))
+
+        val p = ByteArray(128)
+        p[0] = 0x01
+        p[8] = 0xD0.toByte() // -48 raw
+        p[9] = 0xBA.toByte() // -70 raw
+        p[15] = 0x88.toByte() // -120 raw
+        val t = TelemetryCodec.decode(p)!!
+        assertEquals(48, t.uplinkRssi1)
+        assertEquals(70, t.uplinkRssi2)
+        assertEquals(120, t.downlinkRssi)
+    }
+
+    @Test
+    fun rxModelIdFieldAndMismatchText() {
+        val p = ByteArray(128)
+        p[2] = 0x04 // model mismatch bit
+        p[126] = 5
+        val t = TelemetryCodec.decode(p)!!
+        assertTrue(t.elrsModelMismatch)
+        assertEquals(5, t.rxModelIdRaw)
+        assertEquals("5", t.rxModelIdText)
+
+        p[126] = Telemetry.RX_MODEL_ID_OFF.toByte()
+        assertEquals("Off", TelemetryCodec.decode(p)!!.rxModelIdText)
+
+        p[126] = Telemetry.RX_MODEL_ID_UNKNOWN.toByte()
+        assertNull(TelemetryCodec.decode(p)!!.rxModelIdText)
+    }
+
+    @Test
     fun wrongPayloadLengthsAreRejected() {
         val good = hexToBytes(golden)
         assertNull(TelemetryCodec.decode(ByteArray(0)))

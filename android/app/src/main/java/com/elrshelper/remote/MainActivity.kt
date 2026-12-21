@@ -35,6 +35,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.elrshelper.remote.alert.AlertEngine
@@ -49,6 +50,8 @@ import com.elrshelper.remote.ble.BleClient
 import com.elrshelper.remote.ble.BleState
 import com.elrshelper.remote.ble.ScanEntry
 import com.elrshelper.remote.protocol.AuthStatus
+import com.elrshelper.remote.protocol.BindingCodec
+import com.elrshelper.remote.protocol.BindingStatus
 import com.elrshelper.remote.protocol.Cancellable
 import com.elrshelper.remote.protocol.EnterConfigStatus
 import com.elrshelper.remote.protocol.ExitConfigStatus
@@ -113,9 +116,13 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val valueText: TextView?,
         val spinner: Spinner?,
         val adapter: ArrayAdapter<String>?,
-        val actionButton: Button?
+        val actionButton: Button?,
+        val switchView: Switch?
     ) {
         var spinnerShownIndex: Int = -1
+        /** Displayed spinner position -> original CRSF option index. */
+        var optionWireIndices: List<Int> = emptyList()
+        var updatingSwitch: Boolean = false
     }
 
     private class FcModeRowHolder(
@@ -125,6 +132,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val state: TextView,
         val kindSpinner: Spinner,
         val timingSpinner: Spinner,
+        val styleSpinner: Spinner,
         val rangeBar: ModeRangeBarView,
         val minView: TextView,
         val maxView: TextView
@@ -213,6 +221,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private lateinit var btnFcFetch: Button
     private lateinit var btnFcModeOnly: Button
     private lateinit var btnFcModeOnOff: Button
+    private lateinit var btnFcDefault: Button
     private lateinit var pbFc: ProgressBar
     private lateinit var tvFcStatus: TextView
     private lateinit var tvFcSummary: TextView
@@ -285,7 +294,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var fetchingParams = false
     private var fetchToken = 0
     private var fetchCount = 0
-    private var fetchIndex = 0
+    private var fetchIndex = 1
+    private var fetchEndField = 0
+    private var fetchRetries = 0
     private var fetchDeviceId = ProtocolConstants.DEFAULT_DEVICE_ID
     private var fetchCollected: TreeMap<Int, ParamDescriptor> = TreeMap()
     private val descriptors = TreeMap<Int, ParamDescriptor>()
@@ -293,6 +304,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var refetchRunnable: Runnable? = null
     private var paramOverrideText: String? = null
     private var paramOverrideIsError = false
+    private var bindPhraseLast: String = ""
 
     // ---- telemetry UI state ----
     private var lastTelemetry: Telemetry? = null
@@ -320,6 +332,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var fcErrorText: String? = null
     private var fcFetchToken = 0
     private var fcPolling = false
+    private var fcAutoRetriesLeft = 0
+    private var fcRequestRetries = 0
+    private var fcRetryHint: String? = null
     private var modeBaselineArmed = false
     private val fcModeRows = ArrayList<FcModeRowHolder>()
 
@@ -377,6 +392,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         bindViews()
 
         prefs = AlertPrefs(this)
+        bindPhraseLast = getSharedPreferences(AlertPrefs.PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_BIND_PHRASE_LAST, "") ?: ""
         engine = AlertEngine(prefs.loadThresholds())
         muted = prefs.muted
         fcPrefs = FcModePrefs(this)
@@ -609,6 +626,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnFcFetch = findViewById(R.id.btnFcFetch)
         btnFcModeOnly = findViewById(R.id.btnFcModeOnly)
         btnFcModeOnOff = findViewById(R.id.btnFcModeOnOff)
+        btnFcDefault = findViewById(R.id.btnFcDefault)
         pbFc = findViewById(R.id.pbFc)
         tvFcStatus = findViewById(R.id.tvFcStatus)
         tvFcSummary = findViewById(R.id.tvFcSummary)
@@ -728,6 +746,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnFcFetch.setOnClickListener { startFcFetch() }
         btnFcModeOnly.setOnClickListener { applyFcModePreset(FcModeAudioPreset.MODE_ONLY) }
         btnFcModeOnOff.setOnClickListener { applyFcModePreset(FcModeAudioPreset.ON_OFF) }
+        btnFcDefault.setOnClickListener { resetFcRangesToDefault() }
     }
 
     // =============================================================================================
@@ -876,8 +895,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun handleServiceReady(mtu: Int) {
         val autoAuth = pendingReconnectAuth
         pendingReconnectAuth = false
-        effectiveMtu = mtu
         resetProtocolSession()
+        effectiveMtu = mtu
         engine.setBleConnected(now(), true)
         tvConnMessage.text = "已连接，通知已启用（MTU $mtu）。${if (autoAuth) "正在自动认证…" else "认证后可进入配置模式并读取参数。"}"
         updateConnectionUi()
@@ -887,6 +906,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun handleLinkDown(reason: String, willRetry: Boolean) {
         val wasConfig = currentMode == 1
         if (!willRetry) pendingReconnectAuth = false
+        // Drop in-flight/queued requests from the dead link immediately so their
+        // late timeouts/send failures cannot surface on the next connection.
+        controller.onDisconnected()
         resetProtocolSession()
         engine.setBleConnected(now(), false)
         voice.stopAll()
@@ -1113,7 +1135,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     // AUTH / config mode
     // =============================================================================================
 
-    private fun authenticate() {
+    private fun authenticate(retried: Boolean = false) {
         if (destroyed || bleState != BleState.READY) return
         if (authInFlight) return
         val pin = etPin.text.toString().trim().toLongOrNull()
@@ -1161,8 +1183,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     }
                 }
                 is RequestOutcome.Failure -> {
-                    tvConnMessage.text = "认证失败：${failureText(outcome.reason)}"
-                    toast("认证失败：${failureText(outcome.reason)}")
+                    if (!retried && outcome.reason != RequestOutcome.FailureReason.DISCONNECTED) {
+                        // AUTH is idempotent for the firmware; retry once when the
+                        // reply was lost/delayed so a transient BLE hiccup does not
+                        // look like a failed PIN.
+                        authenticate(retried = true)
+                    } else {
+                        tvConnMessage.text = "认证失败：${failureText(outcome.reason)}"
+                        toast("认证失败：${failureText(outcome.reason)}")
+                    }
                 }
             }
         }
@@ -1326,9 +1355,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         cancelPendingRefetch()
         fetchingParams = true
         fetchToken++
-        fetchCount = paramCount.coerceIn(0, MAX_PARAMS)
+        fetchCount = (paramCount - 1).coerceIn(0, MAX_PARAMS - 1)
+        fetchEndField = fetchCount
         fetchDeviceId = deviceId
-        fetchIndex = 0
+        fetchIndex = 1 // field 0 is the ELRS root folder; real fields are 1..paramCount-1
+        fetchRetries = 0
         fetchCollected = TreeMap()
         reloadRequested = false
         paramsState = ParamsState.LOADING
@@ -1336,7 +1367,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         paramOverrideText = null
         paramOverrideIsError = false
         clearParamRows()
-        if (fetchCount == 0) {
+        if (fetchEndField < fetchIndex) {
             completeFetchSuccess(fetchToken)
             return
         }
@@ -1346,7 +1377,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun requestNextParam(token: Int) {
         if (destroyed || token != fetchToken || bleState != BleState.READY) return
-        if (fetchIndex >= fetchCount) {
+        if (fetchIndex > fetchEndField) {
             completeFetchSuccess(token)
             return
         }
@@ -1357,24 +1388,60 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             when (outcome) {
                 is RequestOutcome.Success -> when (val response = ParamResponseCodec.parse(outcome.payload)) {
                     is ParamResponse.Ok -> {
-                        fetchCollected[response.descriptor.fieldId] = response.descriptor
+                        if (response.descriptor.fieldId != fieldId) {
+                            retryFetchField(token, fieldId, "字段编号不匹配")
+                            return@request
+                        }
+                        fetchCollected[fieldId] = response.descriptor
+                        fetchRetries = 0
                         fetchIndex++
                         requestNextParam(token)
                     }
                     is ParamResponse.Error -> {
                         if (response.status == ParamStatus.NOT_FOUND.code) {
                             // Skip a single missing field; keep reading the rest of the tree.
+                            fetchRetries = 0
                             fetchIndex++
                             requestNextParam(token)
+                        } else if (isRetryableParamError(response.status)) {
+                            retryFetchField(token, fieldId, paramErrorText(response.status))
                         } else {
                             failFetch(token, "读取字段 $fieldId 失败：${paramErrorText(response.status)}")
                         }
                     }
-                    null -> failFetch(token, "读取字段 $fieldId 失败：描述符格式错误")
+                    null -> retryFetchField(token, fieldId, "描述符格式错误")
                 }
-                is RequestOutcome.Failure -> failFetch(token, "读取字段 $fieldId 失败：${failureText(outcome.reason)}")
+                is RequestOutcome.Failure -> {
+                    if (outcome.reason == RequestOutcome.FailureReason.TIMEOUT ||
+                        outcome.reason == RequestOutcome.FailureReason.SEND_FAILED
+                    ) {
+                        retryFetchField(token, fieldId, failureText(outcome.reason))
+                    } else {
+                        failFetch(token, "读取字段 $fieldId 失败：${failureText(outcome.reason)}")
+                    }
+                }
             }
         }
+    }
+
+    private fun isRetryableParamError(statusCode: Int): Boolean =
+        statusCode != ParamStatus.NOT_FOUND.code && statusCode != ParamStatus.AUTH_REQUIRED.code &&
+            statusCode != ParamStatus.NOT_CONFIG.code
+
+    /** Transient BLE/loader failure: retry the same field before aborting the whole tree. */
+    private fun retryFetchField(token: Int, fieldId: Int, reason: String) {
+        if (token != fetchToken) return
+        if (fetchRetries >= MAX_FIELD_RETRIES) {
+            failFetch(token, "读取字段 $fieldId 失败（已重试 $MAX_FIELD_RETRIES 次）：$reason")
+            return
+        }
+        fetchRetries++
+        setParamOverride("读取字段 $fieldId 重试 ${fetchRetries}/$MAX_FIELD_RETRIES：$reason", false)
+        handler.postDelayed({
+            if (destroyed || token != fetchToken || bleState != BleState.READY) return@postDelayed
+            if (!authenticated || currentMode != 1) return@postDelayed
+            requestNextParam(token)
+        }, 180L)
     }
 
     private fun completeFetchSuccess(token: Int) {
@@ -1382,7 +1449,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fetchingParams = false
         descriptors.clear()
         for ((id, d) in fetchCollected) {
-            if (id in 0 until paramCount) descriptors[id] = d
+            if (id in 1 until paramCount) descriptors[id] = d
         }
         paramsState = ParamsState.LOADED
         paramsError = null
@@ -1561,11 +1628,14 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun applyUpdatedDescriptor(newDescriptor: ParamDescriptor) {
         val old = descriptors[newDescriptor.fieldId] ?: return
         descriptors[newDescriptor.fieldId] = newDescriptor
-        val holder = rowHolders[newDescriptor.fieldId] ?: return
-        val needsRebuild = old.type != newDescriptor.type ||
+        val holder = rowHolders[newDescriptor.fieldId]
+        val needsRebuild = holder == null ||
+            old.type != newDescriptor.type ||
             old.hidden != newDescriptor.hidden ||
             old.name != newDescriptor.name ||
             old.selectOptions() != newDescriptor.selectOptions() ||
+            (old.type == ParamType.SELECT && newDescriptor.type == ParamType.SELECT &&
+                selectDisplayOptions(old) != selectDisplayOptions(newDescriptor)) ||
             old.stringMaxLen != newDescriptor.stringMaxLen ||
             old.decimals != newDescriptor.decimals ||
             old.unit != newDescriptor.unit ||
@@ -1574,8 +1644,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 old.type != ParamType.COMMAND && (old.min != newDescriptor.min || old.max != newDescriptor.max)) ||
             (old.type == ParamType.FLOAT && (old.floatMin != newDescriptor.floatMin || old.floatMax != newDescriptor.floatMax))
         if (needsRebuild) {
+            // Also handles a hidden row becoming visible again (holder == null).
             rebuildParamList()
-        } else {
+        } else if (holder != null) {
             holder.descriptor = newDescriptor
             updateRowValue(holder)
         }
@@ -1585,29 +1656,99 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     // Parameter tree / dynamic rows
     // =============================================================================================
 
+    private fun isModelMatchDescriptor(d: ParamDescriptor): Boolean =
+        d.name.trim().equals("Model Match", ignoreCase = true)
+
+    private fun isBindDescriptor(d: ParamDescriptor): Boolean =
+        d.name.trim().equals("Bind", ignoreCase = true)
+
+    private fun hasHiddenAncestor(id: Int): Boolean {
+        var parent = descriptors[id]?.parentId ?: return false
+        var guard = 0
+        while (parent != 0 && parent != id && guard++ < 32) {
+            val p = descriptors[parent] ?: break
+            if (p.hidden) return true
+            parent = p.parentId
+        }
+        return false
+    }
+
+    private fun parseModelIdText(modelMatch: ParamDescriptor): String {
+        val match = Regex("""\(ID:\s*(\d+)\)""", RegexOption.IGNORE_CASE).find(modelMatch.unit)
+            ?: return "—"
+        return "ID: ${match.groupValues.getOrNull(1) ?: return "—"}"
+    }
+
+    private fun modelIdDescriptor(modelMatch: ParamDescriptor): ParamDescriptor =
+        modelMatch.copy(
+            fieldId = SYNTH_MODEL_ID_FIELD,
+            parentId = 0,
+            typeCode = ParamType.INFO.code,
+            type = ParamType.INFO,
+            hidden = false,
+            value = 0,
+            name = "Model ID",
+            unit = "",
+            text = parseModelIdText(modelMatch)
+        )
+
+    private fun bindPhraseDescriptor(bind: ParamDescriptor): ParamDescriptor =
+        bind.copy(
+            fieldId = SYNTH_BIND_PHRASE_FIELD,
+            parentId = 0,
+            typeCode = ParamType.STRING.code,
+            type = ParamType.STRING,
+            hidden = false,
+            value = 0,
+            name = "Binding Phrase",
+            unit = "",
+            text = bindPhraseLast
+        )
+
     private fun computeOrderedParams(): List<Pair<ParamDescriptor, Int>> {
+        // Hidden fields (and everything inside a hidden folder) stay out of the list;
+        // they are rebuilt automatically when a later refresh reports them visible.
+        val visible = LinkedHashMap<Int, ParamDescriptor>()
+        for ((id, d) in descriptors) {
+            if (d.hidden || d.name.isEmpty() || hasHiddenAncestor(id)) continue
+            visible[id] = d
+        }
         val children = HashMap<Int, MutableList<Int>>()
         val roots = ArrayList<Int>()
-        val ids = descriptors.keys.toList()
-        for (id in ids) {
-            val d = descriptors[id] ?: continue
+        for ((id, d) in visible) {
             val parent = d.parentId
-            if (parent == 0 || parent == id || !descriptors.containsKey(parent)) {
+            if (parent == 0 || parent == id || !visible.containsKey(parent)) {
                 roots.add(id)
             } else {
                 children.getOrPut(parent) { ArrayList() }.add(id)
             }
         }
-        val result = ArrayList<Pair<ParamDescriptor, Int>>(ids.size)
+        val ordered = ArrayList<Pair<ParamDescriptor, Int>>(visible.size + 2)
         val visited = HashSet<Int>()
         fun dfs(id: Int, depth: Int) {
             if (!visited.add(id)) return
-            val d = descriptors[id] ?: return
-            result.add(d to depth.coerceAtMost(8))
+            val d = visible[id] ?: return
+            ordered.add(d to depth.coerceAtMost(8))
             children[id]?.forEach { child -> dfs(child, depth + 1) }
         }
         roots.forEach { dfs(it, 0) }
-        for (id in ids) if (id !in visited) dfs(id, 0)
+        for (id in visible.keys) if (id !in visited) dfs(id, 0)
+
+        val modelMatch = visible.values.firstOrNull { isModelMatchDescriptor(it) }
+        val result = ArrayList<Pair<ParamDescriptor, Int>>(ordered.size + 2)
+        if (modelMatch != null) {
+            // Model ID is derived from the module's Model Match unit "(ID: NN)";
+            // the Model Match switch sits directly below it.
+            result.add(modelIdDescriptor(modelMatch) to 0)
+            result.add(modelMatch to 0)
+        }
+        for ((descriptor, depth) in ordered) {
+            if (modelMatch != null && descriptor.fieldId == modelMatch.fieldId) continue
+            result.add(descriptor to depth)
+            if (isBindDescriptor(descriptor)) {
+                result.add(bindPhraseDescriptor(descriptor) to depth)
+            }
+        }
         return result
     }
 
@@ -1621,8 +1762,57 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         updateParamsStatusUi()
     }
 
+    private fun modelMatchSwitchIndices(d: ParamDescriptor): Pair<Int, Int> {
+        val opts = d.selectOptions()
+        val off = opts.indexOfFirst {
+            it.trim().equals("Off", ignoreCase = true) || it.trim().equals("Disabled", ignoreCase = true)
+        }.let { if (it >= 0) it else 0 }
+        val on = opts.indexOfFirst {
+            it.trim().equals("On", ignoreCase = true) || it.trim().equals("Enabled", ignoreCase = true)
+        }.let { if (it >= 0) it else 1 }
+        return off to on
+    }
+
+    /**
+     * Visible SELECT choices: blank placeholders are dropped, and HT Start
+     * Channel loses the EdgeTX option. Returns display labels plus the original
+     * wire index for each; a filtered-out current value gets one non-writable
+     * placeholder ("-1") so the row can still be changed normally.
+     */
+    private fun selectDisplayOptions(d: ParamDescriptor): Pair<List<String>, List<Int>> {
+        val rawOptions = d.selectOptions()
+        val labels = ArrayList<String>()
+        val wires = ArrayList<Int>()
+        val isHtStart = d.name.trim().equals("HT Start Channel", ignoreCase = true)
+        for ((index, rawLabel) in rawOptions.withIndex()) {
+            if (rawLabel.isEmpty()) continue
+            if (isHtStart && rawLabel.trim().equals("EdgeTX", ignoreCase = true)) continue
+            labels.add(rawLabel)
+            wires.add(index)
+        }
+        val current = d.selectIndex()
+        if (current !in wires) {
+            val rawCurrent = rawOptions.getOrNull(current).orEmpty()
+            val label = if (isHtStart && rawCurrent.trim().equals("EdgeTX", ignoreCase = true)) {
+                "EdgeTX（不可选）"
+            } else {
+                "(当前值 #$current)"
+            }
+            labels.add(0, label)
+            wires.add(0, -1)
+        }
+        if (labels.isEmpty()) {
+            labels.add("（无选项）")
+            wires.add(0, -1)
+        }
+        return labels to wires
+    }
+
     private fun addParamRow(d: ParamDescriptor, depth: Int) {
         val isFolder = d.type == ParamType.FOLDER || d.type == ParamType.DEVICE || d.type == ParamType.DEVICE_FOLDER
+        val isModelId = d.fieldId == SYNTH_MODEL_ID_FIELD
+        val isBindPhrase = d.fieldId == SYNTH_BIND_PHRASE_FIELD
+        val isModelMatch = isModelMatchDescriptor(d) && d.type == ParamType.SELECT
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1638,7 +1828,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val title = TextView(this).apply {
-            val rawName = d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
+            val rawName = if (isModelId) "Model ID" else if (isBindPhrase) "Binding Phrase"
+            else d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
             text = if (isFolder) {
                 (if (d.type == ParamType.FOLDER) "▾ " else "◆ ") + rawName
             } else rawName
@@ -1658,13 +1849,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             }
         }
         left.addView(title)
-        val meta = TextView(this).apply {
-            textSize = 11f
-            setTextColor(getColor(R.color.text_muted))
-            setLineSpacing(0f, 1.1f)
-            text = buildParamMeta(d)
-        }
-        left.addView(meta)
+        // Intentionally no type/option-count/range subtitle: rows show only their label.
+        val meta = TextView(this).apply { visibility = View.GONE }
         if (d.type == ParamType.INFO) {
             left.addView(TextView(this).apply {
                 text = d.text.ifEmpty { "—" }
@@ -1680,15 +1866,51 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         var spinner: Spinner? = null
         var adapter: ArrayAdapter<String>? = null
         var actionButton: Button? = null
+        var switchView: Switch? = null
         var initialShownIndex = -1
+        var optionWireIndices: List<Int> = emptyList()
 
-        if (d.isEditable) {
+        if (isBindPhrase) {
+            val vt = TextView(this).apply {
+                textSize = 13f
+                typeface = Typeface.MONOSPACE
+                setTextColor(getColor(R.color.accent))
+                gravity = Gravity.END
+                maxWidth = dp(140)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                text = bindPhraseLast.ifEmpty { "未设置" }
+            }
+            valueText = vt
+            row.addView(vt, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) })
+            val btn = styledButton("设置", R.style.BtnGhostSmall).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(36))
+            }
+            actionButton = btn
+            row.addView(btn)
+        } else if (isModelMatch) {
+            val (_, onIndex) = modelMatchSwitchIndices(d)
+            val sw = Switch(this).apply {
+                isChecked = d.selectIndex() == onIndex
+                showText = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            switchView = sw
+            row.addView(sw)
+        } else if (d.isEditable) {
             when (d.type) {
                 ParamType.SELECT -> {
-                    val options = d.selectOptions().ifEmpty { listOf("（无选项）") }
+                    val (options, wires) = selectDisplayOptions(d)
+                    optionWireIndices = wires
                     val ad = ArrayAdapter(this, R.layout.item_spinner_selected, android.R.id.text1, options)
                     ad.setDropDownViewResource(R.layout.item_spinner_dropdown)
-                    val initialIdx = d.selectIndex().coerceIn(0, options.size - 1)
+                    val initialIdx = wires.indexOf(d.selectIndex()).let { if (it >= 0) it else 0 }
                     initialShownIndex = initialIdx
                     val sp = Spinner(this).apply {
                         this.adapter = ad
@@ -1746,8 +1968,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             }
         }
 
-        val holder = ParamRowHolder(d, row, title, meta, valueText, spinner, adapter, actionButton)
+        val holder = ParamRowHolder(
+            d, row, title, meta, valueText, spinner, adapter, actionButton, switchView
+        )
         holder.spinnerShownIndex = initialShownIndex
+        holder.optionWireIndices = optionWireIndices
         rowHolders[d.fieldId] = holder
 
         spinner?.let { sp ->
@@ -1757,50 +1982,98 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     val h = rowHolders[d.fieldId] ?: return
                     if (position == h.spinnerShownIndex) return
                     val cur = h.descriptor
-                    val options = cur.selectOptions()
-                    if (cur.type != ParamType.SELECT || position !in options.indices) {
+                    val wireIndex = h.optionWireIndices.getOrNull(position) ?: -1
+                    if (cur.type != ParamType.SELECT || wireIndex < 0 ||
+                        wireIndex !in cur.selectOptions().indices
+                    ) {
                         syncSpinnerRow(h)
                         return
                     }
                     h.spinnerShownIndex = position
-                    writeParam(cur, ParamCodec.encodeSelect(cur, position), "选项", onFailure = { syncSpinnerRow(h) })
+                    writeParam(cur, ParamCodec.encodeSelect(cur, wireIndex), "选项", onFailure = { syncSpinnerRow(h) })
                 }
+            }
+        }
+        switchView?.let { sw ->
+            sw.setOnCheckedChangeListener { _, checked ->
+                val h = rowHolders[d.fieldId] ?: return@setOnCheckedChangeListener
+                if (h.updatingSwitch) return@setOnCheckedChangeListener
+                val cur = h.descriptor
+                val (offIndex, onIndex) = modelMatchSwitchIndices(cur)
+                val wireIndex = if (checked) onIndex else offIndex
+                if (cur.type != ParamType.SELECT || wireIndex !in cur.selectOptions().indices) {
+                    syncSpinnerRow(h)
+                    return@setOnCheckedChangeListener
+                }
+                writeParam(cur, ParamCodec.encodeSelect(cur, wireIndex), "开关", onFailure = { syncSpinnerRow(h) })
             }
         }
         actionButton?.setOnClickListener {
             val h = rowHolders[d.fieldId] ?: return@setOnClickListener
             val cur = h.descriptor
-            if (cur.type == ParamType.COMMAND) confirmCommand(cur) else showEditDialog(cur)
+            when {
+                cur.fieldId == SYNTH_BIND_PHRASE_FIELD -> showBindPhraseDialog()
+                cur.type == ParamType.COMMAND -> confirmCommand(cur)
+                else -> showEditDialog(cur)
+            }
         }
         paramsContainer.addView(row)
     }
 
     private fun syncSpinnerRow(h: ParamRowHolder) {
+        val sw = h.switchView
+        if (sw != null) {
+            val (_, onIndex) = modelMatchSwitchIndices(h.descriptor)
+            val checked = h.descriptor.selectIndex() == onIndex
+            h.updatingSwitch = true
+            sw.isChecked = checked
+            h.updatingSwitch = false
+            return
+        }
         val sp = h.spinner ?: return
         val count = h.adapter?.count ?: 0
         if (count <= 0) return
-        val idx = h.descriptor.selectIndex().coerceIn(0, count - 1)
+        val idx = h.optionWireIndices.indexOf(h.descriptor.selectIndex()).let { if (it >= 0) it else 0 }
+            .coerceIn(0, count - 1)
         h.spinnerShownIndex = idx
         sp.setSelection(idx, false)
     }
 
     private fun updateRowValue(holder: ParamRowHolder) {
         val d = holder.descriptor
-        holder.title.text = if (d.type == ParamType.FOLDER || d.type == ParamType.DEVICE || d.type == ParamType.DEVICE_FOLDER) {
-            (if (d.type == ParamType.FOLDER) "▾ " else "◆ ") + d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
-        } else d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
-        holder.meta.text = buildParamMeta(d)
+        holder.title.text = when {
+            d.fieldId == SYNTH_MODEL_ID_FIELD -> "Model ID"
+            d.fieldId == SYNTH_BIND_PHRASE_FIELD -> "Binding Phrase"
+            d.type == ParamType.FOLDER || d.type == ParamType.DEVICE || d.type == ParamType.DEVICE_FOLDER ->
+                (if (d.type == ParamType.FOLDER) "▾ " else "◆ ") + d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
+            else -> d.name.ifEmpty { "（未命名 #${d.fieldId}）" }
+        }
+        holder.meta.text = ""
         holder.valueText?.let { tv ->
-            tv.text = when (d.type) {
-                ParamType.COMMAND -> "状态 ${d.commandStatus()}"
+            tv.text = when {
+                d.fieldId == SYNTH_BIND_PHRASE_FIELD -> bindPhraseLast.ifEmpty { "未设置" }
+                d.fieldId == SYNTH_MODEL_ID_FIELD -> d.text
+                d.type == ParamType.COMMAND -> "状态 ${d.commandStatus()}"
                 else -> rowValueText(d)
             }
+        }
+        val theSwitch = holder.switchView
+        if (theSwitch != null) {
+            val (_, onIndex) = modelMatchSwitchIndices(d)
+            val checked = d.selectIndex() == onIndex
+            if (theSwitch.isChecked != checked) {
+                holder.updatingSwitch = true
+                theSwitch.isChecked = checked
+                holder.updatingSwitch = false
+            }
+            return
         }
         val sp = holder.spinner
         if (sp != null) {
             val count = holder.adapter?.count ?: 0
             if (count > 0) {
-                val idx = d.selectIndex().coerceIn(0, count - 1)
+                val idx = holder.optionWireIndices.indexOf(d.selectIndex()).let { if (it >= 0) it else 0 }
+                    .coerceIn(0, count - 1)
                 holder.spinnerShownIndex = idx
                 sp.setSelection(idx, false)
             }
@@ -1808,6 +2081,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun rowValueText(d: ParamDescriptor): String {
+        if (d.fieldId == SYNTH_BIND_PHRASE_FIELD) return bindPhraseLast.ifEmpty { "未设置" }
         val type = d.type
         return when (type) {
             ParamType.STRING -> d.text.ifEmpty { "（空）" }
@@ -1826,46 +2100,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
     }
 
-    private fun buildParamMeta(d: ParamDescriptor): String {
-        val parts = ArrayList<String>()
-        if (d.hidden) parts.add("隐藏")
-        val type = d.type
-        if (type == null) {
-            parts.add("未知类型 (${d.typeCode}) · 不可编辑")
-            return parts.joinToString(" · ")
-        }
-        if (type == ParamType.FOLDER || type == ParamType.DEVICE || type == ParamType.DEVICE_FOLDER) {
-            return parts.joinToString(" · ")
-        }
-        parts.add(type.label)
-        when (type) {
-            ParamType.SELECT -> parts.add("${d.selectOptions().size} 个选项")
-            ParamType.STRING -> parts.add("内容最多 ${ParamCodec.stringWireLimit(d.stringMaxLen) - 1} 字节 (UTF-8)")
-            ParamType.COMMAND -> if (d.text.isNotEmpty()) parts.add(d.text)
-            ParamType.INFO, ParamType.BACK -> {}
-            ParamType.FLOAT -> {
-                val range = ParamCodec.floatRange(d)
-                if (range != null) {
-                    parts.add(
-                        "范围 ${ParamCodec.formatFloat(range.start, d.decimals)}~${ParamCodec.formatFloat(range.endInclusive, d.decimals)}"
-                    )
-                }
-                if (d.unit.isNotEmpty()) parts.add(d.unit)
-                if (d.decimals > 0) parts.add("${d.decimals} 位小数")
-            }
-            ParamType.UINT64, ParamType.INT64 -> parts.add("暂不支持编辑")
-            else -> {
-                if (type.isNumeric) {
-                    val range = ParamCodec.intRange(d)
-                    if (range != null) parts.add("范围 ${range.first}~${range.last}")
-                    if (d.unit.isNotEmpty()) parts.add(d.unit)
-                }
-            }
-        }
-        if (d.hidden && type.isEditable) parts.add("只读")
-        return parts.joinToString(" · ")
-    }
-
     private fun styledButton(textValue: String, styleRes: Int): Button =
         Button(this, null, 0, styleRes).apply {
             text = textValue
@@ -1874,6 +2108,124 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             minimumWidth = 0
             stateListAnimator = null
         }
+
+    private fun moduleSupportsBindingPhrase(): Boolean {
+        val s = lastStatus ?: return false
+        return s.moduleFwMajor == 0 || s.moduleFwMajor > 4 ||
+            (s.moduleFwMajor == 4 && s.moduleFwMinor >= 1)
+    }
+
+    private fun showBindPhraseDialog() {
+        if (bleState != BleState.READY) {
+            toast("请先连接设备")
+            return
+        }
+        if (!authenticated) {
+            toast("请先完成 PIN 认证")
+            return
+        }
+        if (currentMode != 1) {
+            toast("请先进入配置模式")
+            return
+        }
+        if (!moduleSupportsBindingPhrase()) {
+            toast("绑定短语需要 ELRS 4.1 及以上模块固件")
+            return
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        container.addView(TextView(this).apply {
+            textSize = 12f
+            setTextColor(getColor(R.color.text_secondary))
+            setLineSpacing(0f, 1.15f)
+            text = "1–16 字节（UTF-8），与接收机的绑定短语保持一致；留空可清除绑定。写入后模块会重启并重新绑定接收机。"
+        })
+        val edit = EditText(this).apply {
+            setBackgroundResource(R.drawable.bg_input)
+            setTextColor(getColor(R.color.text_primary))
+            setHintTextColor(getColor(R.color.text_muted))
+            hint = "Binding Phrase"
+            textSize = 17f
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply { topMargin = dp(10) }
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+            filters = arrayOf(Utf8ByteLimitFilter(BindingCodec.MAX_PHRASE_BYTES))
+            setText(bindPhraseLast)
+            setSelection(text.length)
+        }
+        container.addView(edit)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("设置 Binding Phrase")
+            .setView(container)
+            .setPositiveButton("写入", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val raw = edit.text.toString()
+                val bytes = try {
+                    BindingCodec.encodePhrase(raw)
+                } catch (e: IllegalArgumentException) {
+                    edit.error = e.message ?: "绑定短语无效"
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                sendBindPhrase(raw, bytes)
+            }
+        }
+        dialog.show()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
+
+    private fun sendBindPhrase(phrase: String, bytes: ByteArray) {
+        if (bleState != BleState.READY || !authenticated || currentMode != 1) {
+            toast("请先连接设备、认证并进入配置模式")
+            return
+        }
+        setParamOverride("正在设置 Binding Phrase…", false)
+        controller.request(Opcodes.SET_BIND_PHRASE, bytes) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            when (outcome) {
+                is RequestOutcome.Success -> when (BindingCodec.parsePhraseStatus(outcome.payload)) {
+                    BindingStatus.OK -> {
+                        bindPhraseLast = phrase
+                        getSharedPreferences(AlertPrefs.PREFS_NAME, MODE_PRIVATE).edit()
+                            .putString(KEY_BIND_PHRASE_LAST, phrase).apply()
+                        val holder = rowHolders[SYNTH_BIND_PHRASE_FIELD]
+                        if (holder != null) {
+                            holder.descriptor = holder.descriptor.copy(text = phrase)
+                            updateRowValue(holder)
+                        }
+                        val doneText = if (phrase.isEmpty()) "已清除绑定短语，模块将重启" else "已设置绑定短语，模块将重启并重新绑定接收机"
+                        setParamOverride(doneText, false)
+                        toast(doneText)
+                    }
+                    BindingStatus.AUTH_REQUIRED -> setParamOverride("设置绑定短语失败：需要先认证（AUTH_REQUIRED）", true)
+                    BindingStatus.NOT_CONFIG -> setParamOverride("设置绑定短语失败：未进入配置模式（NOT_CONFIG）", true)
+                    BindingStatus.BAD_ARGS -> {
+                        setParamOverride("设置绑定短语失败：短语长度无效（最多 16 字节）", true)
+                        toast("绑定短语最多 16 字节（UTF-8）")
+                    }
+                    BindingStatus.QUEUE_FULL -> {
+                        setParamOverride("设置绑定短语失败：发送队列已满，请稍后重试", true)
+                        toast("发送队列已满，请稍后重试")
+                    }
+                    null -> setParamOverride("设置绑定短语失败：响应格式错误", true)
+                }
+                is RequestOutcome.Failure -> {
+                    setParamOverride("设置绑定短语失败：${failureText(outcome.reason)}", true)
+                    toast("设置绑定短语失败：${failureText(outcome.reason)}")
+                }
+            }
+        }
+    }
 
     private fun confirmCommand(d: ParamDescriptor) {
         val info = if (d.text.isNotEmpty()) "\n\n${d.text}" else ""
@@ -2069,6 +2421,13 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
     }
 
+    /** Wire RSSI is a positive dBm magnitude (0 = no signal); display it with the dBm minus sign. */
+    private fun fmtRssiDbmValue(magnitude: Int): String =
+        if (magnitude > 0) "-$magnitude" else "--"
+
+    private fun fmtRssiDbm(magnitude: Int): String =
+        if (magnitude > 0) "-$magnitude dBm" else "--"
+
     private fun renderTelemetryFull(stale: Boolean, now: Long) {
         val t = lastTelemetry
         val show = t != null && !stale
@@ -2078,8 +2437,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val linkOk = show && t != null && t.linkValid
         setSectionChip(tvLinkState, valid = t?.linkValid == true, ever = everLinkValid, shown = show)
         if (linkOk && t != null) {
-            setMetric(tvRssi1, t.uplinkRssi1.toString(), true)
-            setMetric(tvRssi2, t.uplinkRssi2.toString(), true)
+            setMetric(tvRssi1, fmtRssiDbmValue(t.uplinkRssi1), true)
+            setMetric(tvRssi2, fmtRssiDbmValue(t.uplinkRssi2), true)
             val lqColor = when {
                 t.uplinkLq == 0 -> getColor(R.color.danger)
                 t.uplinkLq < engine.thresholds.lowLq -> getColor(R.color.warn)
@@ -2091,7 +2450,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             setMetric(tvRfMode, t.rfMode.toString(), true)
             setMetric(tvTxPower, t.txPower.toString(), true)
             setMetric(tvPackets, "${t.pktsGood}/${t.pktsBad}", true)
-            tvDownlink.text = "下行 RSSI -${t.downlinkRssi} dBm · LQ ${t.downlinkLq}% · SNR ${t.downlinkSnr} dB"
+            tvDownlink.text = "下行 RSSI ${fmtRssiDbm(t.downlinkRssi)} · LQ ${t.downlinkLq}% · SNR ${t.downlinkSnr} dB"
             tvDownlink.setTextColor(getColor(R.color.text_muted))
         } else {
             setMetric(tvRssi1, "", false)
@@ -2185,7 +2544,12 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 append(" · ")
                 append(if (t.elrsArmed) "已解锁" else "未解锁")
                 append(" · ")
-                append(if (t.elrsModelMismatch) "型号不匹配" else "型号匹配")
+                if (t.elrsModelMismatch) {
+                    val rxId = t.rxModelIdText
+                    append("型号不匹配（RX Model ID: ${rxId ?: "未知"}）")
+                } else {
+                    append("型号匹配")
+                }
             }
             val elrsColor = when {
                 t.elrsModelMismatch || !t.elrsConnected -> getColor(R.color.danger)
@@ -2282,6 +2646,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fcDownloadCollected.clear()
         fcSessionInfo = null
         fcErrorText = null
+        fcAutoRetriesLeft = 0
+        fcRequestRetries = 0
+        fcRetryHint = null
         modeEngine.resetBaseline()
         modeBaselineArmed = false
         updateFcUi()
@@ -2296,20 +2663,63 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fcDownloadCollected.clear()
         fcSessionInfo = null
         fcErrorText = message
+        fcAutoRetriesLeft = 0
+        fcRequestRetries = 0
+        fcRetryHint = null
         updateFcUi()
     }
 
-    private fun failFcFetch(message: String) {
+    /** Permanent failure: stops the fetch and shows the reason. */
+    private fun failFcFetchNow(message: String) {
         fcFetchToken++
         handler.removeCallbacks(fcPollRunnable)
         fcPolling = false
         fcFetching = false
         fcDownloading = false
         fcDownloadCollected.clear()
+        fcAutoRetriesLeft = 0
+        fcRequestRetries = 0
+        fcRetryHint = null
         fcSessionInfo = fcSessionInfo?.copy(state = FcFetchState.FAILED)
         fcErrorText = message
         updateFcUi()
         toast(message)
+    }
+
+    /**
+     * Transient failure (BLE timeout, FC timeout/bad response): automatically
+     * restart the whole fetch a couple of times before surfacing an error.
+     */
+    private fun failFcFetch(message: String, retryable: Boolean = false) {
+        if (!retryable) {
+            failFcFetchNow(message)
+            return
+        }
+        if (destroyed || bleState != BleState.READY || !authenticated || currentMode != 0 ||
+            fcAutoRetriesLeft <= 0 || pong?.supportsFcModes != true
+        ) {
+            failFcFetchNow(message)
+            return
+        }
+        fcAutoRetriesLeft--
+        val remaining = fcAutoRetriesLeft
+        val scheduledToken = ++fcFetchToken
+        handler.removeCallbacks(fcPollRunnable)
+        fcPolling = false
+        fcFetching = true
+        fcDownloading = false
+        fcDownloadCollected.clear()
+        fcRequestRetries = 0
+        fcErrorText = null
+        fcSessionInfo = FcFetchInfo(status = FcStatus.OK, state = FcFetchState.RUNNING, progress = 0)
+        fcRetryHint = "FC 读取失败（$message），正在自动重试（剩余 $remaining 次）…"
+        updateFcUi()
+        handler.postDelayed({
+            if (destroyed || scheduledToken != fcFetchToken || !fcFetching ||
+                bleState != BleState.READY || !authenticated || currentMode != 0
+            ) return@postDelayed
+            beginFcFetch(autoRetry = true)
+        }, FC_RETRY_DELAY_MS)
     }
 
     private fun startFcFetch() {
@@ -2330,28 +2740,74 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         if (fcFetching) return
+        fcAutoRetriesLeft = FC_AUTO_RETRIES
+        fcRequestRetries = 0
+        fcRetryHint = null
+        beginFcFetch(autoRetry = false)
+    }
 
+    private fun beginFcFetch(autoRetry: Boolean) {
+        if (destroyed || bleState != BleState.READY || !authenticated || currentMode != 0 ||
+            pong?.supportsFcModes != true
+        ) return
+        if (!autoRetry && fcFetching) return
         val token = ++fcFetchToken
         fcFetching = true
         fcDownloading = false
         fcDownloadCollected.clear()
+        fcRequestRetries = 0
+        if (!autoRetry) fcRetryHint = null
         fcErrorText = null
         fcSessionInfo = FcFetchInfo(status = FcStatus.OK, state = FcFetchState.RUNNING, progress = 0)
         updateFcUi()
+        requestFcStart(token)
+    }
 
+    private fun isTransientFcFailure(reason: RequestOutcome.FailureReason): Boolean =
+        reason == RequestOutcome.FailureReason.TIMEOUT || reason == RequestOutcome.FailureReason.SEND_FAILED
+
+    /** Retry one BLE request of the active fetch without restarting the FC side. */
+    private fun retryFcAfter(token: Int, delayMs: Long, action: () -> Unit) {
+        handler.postDelayed({
+            if (destroyed || token != fcFetchToken || !fcFetching ||
+                bleState != BleState.READY || !authenticated || currentMode != 0
+            ) return@postDelayed
+            action()
+        }, delayMs)
+    }
+
+    private fun requestFcStart(token: Int) {
         controller.request(Opcodes.FC_FETCH_START, RequestPayloads.EMPTY) { outcome ->
-            if (destroyed || token != fcFetchToken || bleState != BleState.READY) return@request
+            if (destroyed || token != fcFetchToken || !fcFetching || bleState != BleState.READY) return@request
             when (outcome) {
                 is RequestOutcome.Success -> {
                     val raw = StatusByteCodec.firstByte(outcome.payload)
                     val status = raw?.let { FcStatus.fromCode(it) }
                     if (status == FcStatus.OK) {
+                        fcRequestRetries = 0
+                        fcRetryHint = null
                         scheduleFcPoll(token, 300L)
+                    } else if ((status == FcStatus.BUSY || status == null) &&
+                        fcRequestRetries < FC_REQUEST_RETRIES
+                    ) {
+                        fcRequestRetries++
+                        retryFcAfter(token, 400L) { requestFcStart(token) }
                     } else {
-                        failFcFetch(fcStatusText(status, raw))
+                        failFcFetch(
+                            fcStatusText(status, raw),
+                            retryable = status == FcStatus.BUSY || status == FcStatus.FAILED || status == null
+                        )
                     }
                 }
-                is RequestOutcome.Failure -> failFcFetch("启动 FC 读取失败：${failureText(outcome.reason)}")
+                is RequestOutcome.Failure -> {
+                    val transient = isTransientFcFailure(outcome.reason)
+                    if (transient && fcRequestRetries < FC_REQUEST_RETRIES) {
+                        fcRequestRetries++
+                        retryFcAfter(token, 250L) { requestFcStart(token) }
+                    } else {
+                        failFcFetch("启动 FC 读取失败：${failureText(outcome.reason)}", retryable = transient)
+                    }
+                }
             }
         }
     }
@@ -2368,17 +2824,34 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         controller.request(Opcodes.FC_FETCH_STATUS, RequestPayloads.EMPTY) { outcome ->
             if (destroyed || token != fcFetchToken || !fcFetching || bleState != BleState.READY) return@request
             when (outcome) {
-                is RequestOutcome.Failure -> failFcFetch("读取 FC 状态失败：${failureText(outcome.reason)}")
+                is RequestOutcome.Failure -> {
+                    val transient = isTransientFcFailure(outcome.reason)
+                    if (transient && fcRequestRetries < FC_REQUEST_RETRIES) {
+                        fcRequestRetries++
+                        retryFcAfter(token, 250L) { pollFcFetchStatus(token) }
+                    } else {
+                        failFcFetch("读取 FC 状态失败：${failureText(outcome.reason)}", retryable = transient)
+                    }
+                }
                 is RequestOutcome.Success -> {
                     val info = FcFetchStatusCodec.decode(outcome.payload)
                     if (info == null) {
-                        failFcFetch("FC 状态响应格式错误")
+                        if (fcRequestRetries < FC_REQUEST_RETRIES) {
+                            fcRequestRetries++
+                            retryFcAfter(token, 250L) { pollFcFetchStatus(token) }
+                        } else {
+                            failFcFetch("FC 状态响应格式错误", retryable = true)
+                        }
                         return@request
                     }
                     if (info.status != FcStatus.OK) {
-                        failFcFetch(fcStatusText(info.status, info.status.code))
+                        failFcFetch(
+                            fcStatusText(info.status, info.status.code),
+                            retryable = info.status == FcStatus.BUSY || info.status == FcStatus.FAILED
+                        )
                         return@request
                     }
+                    fcRequestRetries = 0
                     fcSessionInfo = info
                     when (info.state) {
                         FcFetchState.RUNNING -> {
@@ -2390,10 +2863,12 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                             startFcModeDownload(token, info)
                         }
                         FcFetchState.FAILED -> {
-                            failFcFetch("FC 读取失败：${fcFetchErrorLabel(info.error)}")
+                            val retryable = info.error == FcFetchError.TIMEOUT ||
+                                info.error == FcFetchError.BAD_RESPONSE
+                            failFcFetch("FC 读取失败：${fcFetchErrorLabel(info.error)}", retryable = retryable)
                         }
                         FcFetchState.IDLE -> {
-                            failFcFetch("FC 读取未启动")
+                            failFcFetch("FC 读取未启动", retryable = true)
                         }
                     }
                 }
@@ -2407,6 +2882,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fcDownloadIndex = 0
         fcDownloadTotal = info.modeCount.coerceIn(0, 40)
         fcDownloadCollected.clear()
+        fcRequestRetries = 0
+        fcRetryHint = null
         updateFcUi()
         downloadNextFcMode(token)
     }
@@ -2422,18 +2899,41 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         controller.request(Opcodes.FC_GET_MODE, FcRequests.getMode(index)) { outcome ->
             if (destroyed || token != fcFetchToken || !fcDownloading) return@request
             when (outcome) {
-                is RequestOutcome.Failure ->
-                    failFcFetch("读取模式 ${index + 1}/$fcDownloadTotal 失败：${failureText(outcome.reason)}")
+                is RequestOutcome.Failure -> {
+                    val transient = isTransientFcFailure(outcome.reason)
+                    if (transient && fcRequestRetries < FC_REQUEST_RETRIES) {
+                        fcRequestRetries++
+                        retryFcAfter(token, 250L) { downloadNextFcMode(token) }
+                    } else {
+                        failFcFetch(
+                            "读取模式 ${index + 1}/$fcDownloadTotal 失败：${failureText(outcome.reason)}",
+                            retryable = transient
+                        )
+                    }
+                }
                 is RequestOutcome.Success -> {
                     val decoded = FcModeCodec.decode(outcome.payload)
                     if (decoded == null) {
-                        failFcFetch("读取模式 ${index + 1}/$fcDownloadTotal 失败：响应格式错误")
+                        if (fcRequestRetries < FC_REQUEST_RETRIES) {
+                            fcRequestRetries++
+                            retryFcAfter(token, 250L) { downloadNextFcMode(token) }
+                        } else {
+                            failFcFetch("读取模式 ${index + 1}/$fcDownloadTotal 失败：响应格式错误", retryable = true)
+                        }
                     } else if (decoded.status != FcStatus.OK || decoded.mode == null) {
-                        failFcFetch(
-                            "读取模式 ${index + 1}/$fcDownloadTotal 失败：" +
-                                fcStatusText(decoded.status, decoded.status.code)
-                        )
+                        val transient = decoded.status == FcStatus.NOT_READY || decoded.status == FcStatus.BUSY
+                        if (transient && fcRequestRetries < FC_REQUEST_RETRIES) {
+                            fcRequestRetries++
+                            retryFcAfter(token, 250L) { downloadNextFcMode(token) }
+                        } else {
+                            failFcFetch(
+                                "读取模式 ${index + 1}/$fcDownloadTotal 失败：" +
+                                    fcStatusText(decoded.status, decoded.status.code),
+                                retryable = transient
+                            )
+                        }
                     } else {
+                        fcRequestRetries = 0
                         fcDownloadCollected.add(decoded.mode)
                         fcDownloadIndex++
                         downloadNextFcMode(token)
@@ -2461,6 +2961,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fcDownloading = false
         fcDownloadCollected.clear()
         fcErrorText = null
+        fcAutoRetriesLeft = 0
+        fcRequestRetries = 0
+        fcRetryHint = null
         applyFcRulesToEngine()
         renderFcModeRows()
         updateFcUi()
@@ -2511,6 +3014,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         pbFc.visibility = if (fcFetching) View.VISIBLE else View.GONE
 
         val statusText = when {
+            fcFetching && fcRetryHint != null -> fcRetryHint!!
             fcFetching && fcDownloading ->
                 "正在读取模式列表 ${fcDownloadIndex.coerceAtMost(fcDownloadTotal)}/${fcDownloadTotal.coerceAtLeast(1)}…"
             fcFetching -> "正在读取 FC 信息… $progress%"
@@ -2543,6 +3047,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val hasRows = fcRules.isNotEmpty()
         btnFcModeOnly.isEnabled = hasRows
         btnFcModeOnOff.isEnabled = hasRows
+        btnFcDefault.isEnabled = hasRows
         tvFcEmpty.visibility = if (hasRows) View.GONE else View.VISIBLE
         if (!hasRows) {
             tvFcEmpty.text = when {
@@ -2606,16 +3111,22 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             val kindSpinner = fcAlertSpinner(
                 FcAlertKind.entries.map { it.label },
                 rule.alertKind.ordinal,
-                widthDp = 64
+                widthDp = 56
             )
             val timingSpinner = fcAlertSpinner(
                 FcAlertTiming.entries.map { it.label },
                 rule.alertTiming.ordinal,
-                widthDp = 54
+                widthDp = 48
+            )
+            val styleSpinner = fcAlertSpinner(
+                FcModeAudioPreset.entries.map { it.label },
+                rule.alertStyle.ordinal,
+                widthDp = 74
             )
             info.addView(infoText)
             info.addView(kindSpinner)
             info.addView(timingSpinner)
+            info.addView(styleSpinner)
             card.addView(info)
 
             // Range body: AUX select box, Min/Max, BF-style slider and pips.
@@ -2672,14 +3183,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             fcModesContainer.addView(card)
 
             val holder = FcModeRowHolder(
-                rule, info, nameView, stateView, kindSpinner, timingSpinner, rangeBar, minView, maxView
+                rule, info, nameView, stateView, kindSpinner, timingSpinner, styleSpinner,
+                rangeBar, minView, maxView
             )
             kindSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                     val kind = FcAlertKind.entries.getOrNull(position) ?: return
                     if (kind == holder.rule.alertKind) return
-                    applyFcRuleControls(holder, kind = kind, timing = holder.rule.alertTiming)
+                    applyFcRuleControls(holder, kind = kind, timing = holder.rule.alertTiming, style = holder.rule.alertStyle)
                 }
             }
             timingSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -2687,7 +3199,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                     val timing = FcAlertTiming.entries.getOrNull(position) ?: return
                     if (timing == holder.rule.alertTiming) return
-                    applyFcRuleControls(holder, kind = holder.rule.alertKind, timing = timing)
+                    applyFcRuleControls(holder, kind = holder.rule.alertKind, timing = timing, style = holder.rule.alertStyle)
+                }
+            }
+            styleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val style = FcModeAudioPreset.entries.getOrNull(position) ?: return
+                    if (style == holder.rule.alertStyle) return
+                    applyFcRuleControls(holder, kind = holder.rule.alertKind, timing = holder.rule.alertTiming, style = style)
                 }
             }
             rangeBar.onRangeChangeListener = object : ModeRangeBarView.OnRangeChangeListener {
@@ -2714,9 +3234,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     /** Inline selector change: keep the row in place and reset the alert baseline silently. */
-    private fun applyFcRuleControls(holder: FcModeRowHolder, kind: FcAlertKind, timing: FcAlertTiming) {
+    private fun applyFcRuleControls(
+        holder: FcModeRowHolder,
+        kind: FcAlertKind,
+        timing: FcAlertTiming,
+        style: FcModeAudioPreset
+    ) {
         val old = holder.rule
-        val updated = old.copy(alertKind = kind, alertTiming = timing, enabled = true)
+        val base = old.copy(alertKind = kind, alertTiming = timing, enabled = true)
+        val updated = if (style != old.alertStyle) base.withAudioPreset(style) else base
         if (updated == old) return
         holder.rule = updated
         fcRules = fcRules.map { rule -> if (sameFcRule(rule, old)) updated else rule }
@@ -2846,7 +3372,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         holder.state.setTextColor(stateColor)
     }
 
-    /** Quick audio preset: rewrites every rule's on/off clip IDs only; editing stays unlocked. */
+    /** Quick audio preset: rewrites every rule's style and clip IDs; editing stays unlocked. */
     private fun applyFcModePreset(preset: FcModeAudioPreset) {
         if (fcRules.isEmpty()) {
             toast("请先读取 FC 功能")
@@ -2857,11 +3383,25 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         applyFcRulesToEngine()
         renderFcModeRows()
         updateFcUi()
-        val label = when (preset) {
-            FcModeAudioPreset.MODE_ONLY -> "仅模式"
-            FcModeAudioPreset.ON_OFF -> "模式开/关"
+        toast("已批量设置为“${preset.label}”，仍可逐个编辑")
+    }
+
+    /** One-shot restore of every draggable trigger range to the values read from the FC. */
+    private fun resetFcRangesToDefault() {
+        if (fcRules.isEmpty()) {
+            toast("请先读取 FC 功能")
+            return
         }
-        toast("已批量设置为“$label”，仍可逐个编辑")
+        if (fcRules.all { it.isRangeDefault }) {
+            toast("触发范围已与 FC 一致")
+            return
+        }
+        fcRules = FcModeRule.resetRangesToFc(fcRules)
+        fcPrefs.saveRules(fcRules)
+        applyFcRulesToEngine()
+        renderFcModeRows()
+        updateFcUi()
+        toast("已将全部触发范围恢复为 FC 设置")
     }
 
     // =============================================================================================
@@ -3063,7 +3603,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         } else {
             when (paramsState) {
                 ParamsState.LOADING -> {
-                    val shownIndex = (fetchIndex + 1).coerceAtMost(fetchCount.coerceAtLeast(1))
+                    // fetchIndex is already 1-based (field 0 is the skipped root folder).
+                    val shownIndex = fetchIndex.coerceAtMost(fetchCount.coerceAtLeast(1))
                     text = "正在读取参数 $shownIndex/$fetchCount…"
                     isError = false
                 }
@@ -3154,8 +3695,49 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         private const val REQ_BLE_PERMISSIONS = 1001
         private const val REQ_ENABLE_BLUETOOTH = 1002
         private const val MAX_PARAMS = 64
+        private const val MAX_FIELD_RETRIES = 3
+        private const val SYNTH_MODEL_ID_FIELD = -1
+        private const val SYNTH_BIND_PHRASE_FIELD = -2
+        private const val KEY_BIND_PHRASE_LAST = "bind_phrase_last"
         private const val UI_TICK_MS = 250L
         private const val TELEMETRY_STALE_MS = 2_000L
         private const val PARAM_RETRY_DELAY_MS = 5_000L
+        private const val FC_AUTO_RETRIES = 2
+        private const val FC_REQUEST_RETRIES = 3
+        private const val FC_RETRY_DELAY_MS = 700L
+    }
+}
+
+/**
+ * Caps input to [maxBytes] UTF-8 bytes. [InputFilter.LengthFilter] counts UTF-16
+ * code units, which lets multi-byte characters exceed the binding-phrase limit.
+ * An over-long insertion is trimmed on a code-point boundary to the remaining budget.
+ */
+private class Utf8ByteLimitFilter(private val maxBytes: Int) : InputFilter {
+    override fun filter(
+        source: CharSequence,
+        start: Int,
+        end: Int,
+        dest: Spanned,
+        dstart: Int,
+        dend: Int
+    ): CharSequence? {
+        val fixedBytes = (dest.subSequence(0, dstart).toString() + dest.subSequence(dend, dest.length).toString())
+            .toByteArray(Charsets.UTF_8).size
+        val insert = source.subSequence(start, end)
+        if (fixedBytes + insert.toString().toByteArray(Charsets.UTF_8).size <= maxBytes) return null
+        val budget = maxBytes - fixedBytes
+        if (budget <= 0) return ""
+        var used = 0
+        var cut = 0
+        while (cut < insert.length) {
+            val codePoint = Character.codePointAt(insert, cut)
+            val step = Character.charCount(codePoint)
+            val bytes = String(Character.toChars(codePoint)).toByteArray(Charsets.UTF_8).size
+            if (used + bytes > budget) break
+            used += bytes
+            cut += step
+        }
+        return insert.subSequence(0, cut)
     }
 }

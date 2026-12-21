@@ -111,7 +111,10 @@ object ModeVoiceCatalog {
         ModeVoiceClip("heading_hold_off", "锁定航向 HEADING HOLD · 关", ModeClipKind.MODE),
         ModeVoiceClip("landing_mode", "降落 LANDING · 仅模式", ModeClipKind.MODE),
         ModeVoiceClip("landing_on", "降落 LANDING · 开", ModeClipKind.MODE),
-        ModeVoiceClip("landing_off", "降落 LANDING · 关", ModeClipKind.MODE)
+        ModeVoiceClip("landing_off", "降落 LANDING · 关", ModeClipKind.MODE),
+        ModeVoiceClip("prearm_mode", "预解锁 PREARM · 仅模式", ModeClipKind.MODE),
+        ModeVoiceClip("prearm_on", "预解锁 PREARM · 开", ModeClipKind.MODE),
+        ModeVoiceClip("prearm_off", "预解锁 PREARM · 关", ModeClipKind.MODE)
     )
 
     private val choicesById: Map<String, ModeVoiceClip> = choices.associateBy { it.id }
@@ -197,7 +200,10 @@ object ModeVoiceCatalog {
         "heading_hold_off" to R.raw.mode_zh_heading_hold_off,
         "landing_mode" to R.raw.mode_zh_landing,
         "landing_on" to R.raw.mode_zh_landing_on,
-        "landing_off" to R.raw.mode_zh_landing_off
+        "landing_off" to R.raw.mode_zh_landing_off,
+        "prearm_mode" to R.raw.mode_zh_prearm,
+        "prearm_on" to R.raw.mode_zh_prearm_on,
+        "prearm_off" to R.raw.mode_zh_prearm_off
     )
     private val rawEn: Map<String, Int> = mapOf(
         "generic_on" to R.raw.mode_en_on,
@@ -279,7 +285,10 @@ object ModeVoiceCatalog {
         "heading_hold_off" to R.raw.mode_en_heading_hold_off,
         "landing_mode" to R.raw.mode_en_landing,
         "landing_on" to R.raw.mode_en_landing_on,
-        "landing_off" to R.raw.mode_en_landing_off
+        "landing_off" to R.raw.mode_en_landing_off,
+        "prearm_mode" to R.raw.mode_en_prearm,
+        "prearm_on" to R.raw.mode_en_prearm_on,
+        "prearm_off" to R.raw.mode_en_prearm_off
     )
 
     private val modeLabels: Map<String, String> = mapOf(
@@ -308,7 +317,8 @@ object ModeVoiceCatalog {
         "level" to "水平 LEVEL",
         "normal" to "正常 NORMAL",
         "heading_hold" to "锁定航向 HEADING HOLD",
-        "landing" to "降落 LANDING"
+        "landing" to "降落 LANDING",
+        "prearm" to "预解锁 PREARM"
     )
 
     private val modeKeyByName: Map<String, String> = mapOf(
@@ -373,6 +383,9 @@ object ModeVoiceCatalog {
         "LANDING" to "landing",
         "LANDING MODE" to "landing",
         "LAND" to "landing",
+        "PREARM" to "prearm",
+        "PRE-ARM" to "prearm",
+        "PRE ARM" to "prearm",
     )
 
     fun exists(clipId: String): Boolean = clipId in choicesById

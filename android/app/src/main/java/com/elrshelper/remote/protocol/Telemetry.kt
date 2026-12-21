@@ -45,7 +45,10 @@ data class Telemetry(
     val yawRaw: Int,
     val flightMode: String,
 
-    val channels: List<Int>
+    val channels: List<Int>,
+
+    /** Byte 126: 0..254 = RX Model ID, 0xFE = Off, 0xFF = unknown/unfetched. */
+    val rxModelIdRaw: Int = RX_MODEL_ID_UNKNOWN
 ) {
     // flags byte (offset 0)
     val linkValid: Boolean get() = (flags and 0x01) != 0
@@ -63,6 +66,14 @@ data class Telemetry(
     val elrsModelMismatch: Boolean get() = (elrsFlags and 0x04) != 0
 
     val isConfigMode: Boolean get() = mode == 1
+
+    /** RX Model ID text for the mismatch warning; null when not read yet. */
+    val rxModelIdText: String?
+        get() = when (rxModelIdRaw) {
+            RX_MODEL_ID_UNKNOWN -> null
+            RX_MODEL_ID_OFF -> "Off"
+            else -> rxModelIdRaw.toString()
+        }
 
     /** Active antenna 0 -> RSSI1, 1 -> RSSI2. */
     val activeRssi: Int get() = if (activeAntenna == 0) uplinkRssi1 else uplinkRssi2
@@ -83,9 +94,26 @@ data class Telemetry(
     val pitchDeg: Double get() = pitchRaw * 180.0 / (10000.0 * PI)
     val rollDeg: Double get() = rollRaw * 180.0 / (10000.0 * PI)
     val yawDeg: Double get() = yawRaw * 180.0 / (10000.0 * PI)
+
+    companion object {
+        const val RX_MODEL_ID_UNKNOWN = 0xFF
+        const val RX_MODEL_ID_OFF = 0xFE
+    }
 }
 
 object TelemetryCodec {
+    /**
+     * ELRS link stats carry RSSI as a signed negative int8 on the wire (e.g.
+     * -48 dBm -> 0xD0 = 208); older helper builds forwarded that raw byte.
+     * Normalise both encodings to the positive dBm magnitude used everywhere
+     * in the app (alerts compare magnitude, UI adds the minus sign).
+     */
+    fun rssiMagnitude(raw: Int): Int = when {
+        raw == 0 -> 0
+        raw >= 128 -> 256 - raw
+        else -> raw
+    }
+
     /**
      * Decode a 128-byte telemetry event payload. Returns null when the payload
      * length is not exactly 128 bytes.
@@ -101,14 +129,14 @@ object TelemetryCodec {
             mode = Le.u8(payload, 1),
             elrsFlags = Le.u8(payload, 2),
             uptimeMs = Le.u32(payload, 4),
-            uplinkRssi1 = Le.u8(payload, 8),
-            uplinkRssi2 = Le.u8(payload, 9),
+            uplinkRssi1 = rssiMagnitude(Le.u8(payload, 8)),
+            uplinkRssi2 = rssiMagnitude(Le.u8(payload, 9)),
             uplinkLq = Le.u8(payload, 10),
             uplinkSnr = Le.i8(payload, 11),
             activeAntenna = Le.u8(payload, 12),
             rfMode = Le.u8(payload, 13),
             txPower = Le.u8(payload, 14),
-            downlinkRssi = Le.u8(payload, 15),
+            downlinkRssi = rssiMagnitude(Le.u8(payload, 15)),
             downlinkLq = Le.u8(payload, 16),
             downlinkSnr = Le.i8(payload, 17),
             pktsGood = Le.u16(payload, 18),
@@ -129,7 +157,8 @@ object TelemetryCodec {
             rollRaw = Le.i16(payload, 74),
             yawRaw = Le.i16(payload, 76),
             flightMode = Le.paddedUtf8(payload, 78, 16),
-            channels = channels
+            channels = channels,
+            rxModelIdRaw = Le.u8(payload, 126)
         )
     }
 }

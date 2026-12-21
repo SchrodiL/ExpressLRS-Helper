@@ -1,6 +1,7 @@
 #include "crsf_driver.h"
 
 #include <string.h>
+#include <strings.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -23,6 +24,7 @@ static const char *TAG = "crsf_tx";
 #define CRSF_ADDRESS_SOURCE_RADIO 0xEA
 #define CRSF_ADDRESS_FC           0xC8
 #define CRSF_ADDRESS_DEST_MODULE  0xEE
+#define CRSF_ADDRESS_RX           0xEC
 #define CRSF_ADDRESS_BROADCAST    0x00
 #define CRSF_UART_SYNC            0xC8
 
@@ -119,6 +121,37 @@ static uint8_t g_write_head = 0;
 static uint8_t g_write_tail = 0;
 static TickType_t s_bridge_ping_tick = 0;
 static TickType_t s_last_write_tx_tick = 0;
+
+/* Receiver Model ID lookup (CRSF parameter "Model Id" on the RX endpoint,
+ * forwarded over the air link by the TX module). Only runs in settings mode
+ * where the helper owns the CRSF bus. */
+#define CRSF_RX_MODEL_PING_TIMEOUT_MS 2500u
+#define CRSF_RX_MODEL_READ_TIMEOUT_MS 3000u
+#define CRSF_RX_MODEL_MAX_ATTEMPTS    3u
+#define CRSF_RX_MODEL_RETRY_MS        2000u
+#define CRSF_RX_MODEL_REFRESH_MS      15000u
+
+typedef enum {
+	CRSF_RX_MODEL_IDLE = 0,
+	CRSF_RX_MODEL_WAIT_INFO,
+	CRSF_RX_MODEL_READ_READY,
+	CRSF_RX_MODEL_WAIT_VALUE,
+} crsf_rx_model_phase_t;
+
+typedef struct {
+	uint8_t phase;
+	uint8_t fldcnt;
+	uint8_t attempts;
+	TickType_t deadline;
+	TickType_t next_due;
+} crsf_rx_model_state_t;
+
+static crsf_rx_model_state_t s_rx_model;
+
+static void crsf_rx_model_state_reset(void)
+{
+	memset(&s_rx_model, 0, sizeof(s_rx_model));
+}
 
 // ELRS 3.5 keeps a single pending parameter-write slot and only services it
 // once per main loop. Pace queued writes so back-to-back saves (VTX band +
@@ -336,14 +369,14 @@ static void crsf_parse_link_stats(const uint8_t *frame, size_t frame_len)
 	}
 
 	portENTER_CRITICAL(&g_status_lock);
-	g_link_stats.uplink_rssi1 = frame[3];
-	g_link_stats.uplink_rssi2 = frame[4];
+	g_link_stats.uplink_rssi1 = crsf_rssi_to_magnitude(frame[3]);
+	g_link_stats.uplink_rssi2 = crsf_rssi_to_magnitude(frame[4]);
 	g_link_stats.uplink_lq = frame[5] > 100 ? 100 : frame[5];
 	g_link_stats.uplink_snr = (int8_t)frame[6];
 	g_link_stats.active_antenna = frame[7];
 	g_link_stats.rf_mode = frame[8];
 	g_link_stats.tx_power = frame[9];
-	g_link_stats.downlink_rssi = frame[10];
+	g_link_stats.downlink_rssi = crsf_rssi_to_magnitude(frame[10]);
 	g_link_stats.downlink_lq = frame[11] > 100 ? 100 : frame[11];
 	g_link_stats.downlink_snr = (int8_t)frame[12];
 	g_link_stats.last_tick = xTaskGetTickCount();
@@ -442,10 +475,12 @@ static void crsf_parse_msp_resp(const uint8_t *frame, size_t frame_len)
 		portEXIT_CRITICAL(&g_status_lock);
 		return;
 	}
-	// [0xC8][len][0x7B][origin][dest][0x30][size][0x2D][subcmd][data...][crc]
-	// ELRS 4.1+ receiver RXTX endpoint reply (module origin 0xEE).
-	if (frame_len < 16 || frame[5] != 0x30 || frame[7] != CRSF_MSP_ELRS_RXTX ||
-	    frame[8] != CRSF_MSP_SUBCMD_UID) {
+	// [sync][len][0x7B][dest=0xEA][origin=0xEE][0x30][size][0x2D][subcmd][data...][crc]
+	// ELRS 4.1+ TX module RXTX endpoint reply (CRSFRouter::AddMspMessage puts
+	// destination before origin in the extended header).
+	if (frame_len < 16 || frame[3] != CRSF_ADDRESS_SOURCE_RADIO ||
+	    frame[4] != CRSF_ADDRESS_DEST_MODULE || frame[5] != 0x30 ||
+	    frame[7] != CRSF_MSP_ELRS_RXTX || frame[8] != CRSF_MSP_SUBCMD_UID) {
 		return;
 	}
 	portENTER_CRITICAL(&g_status_lock);
@@ -685,6 +720,113 @@ static void crsf_parse_cells(const uint8_t *frame, size_t frame_len)
 	portEXIT_CRITICAL(&g_status_lock);
 }
 
+static void crsf_rx_model_set_result(uint8_t value)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	g_status.rx_model_id = value;
+	g_status.rx_model_id_valid = true;
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+static void crsf_rx_model_fail_attempt(void)
+{
+	s_rx_model.phase = CRSF_RX_MODEL_IDLE;
+	s_rx_model.attempts = 0;
+	s_rx_model.next_due =
+		xTaskGetTickCount() + pdMS_TO_TICKS(CRSF_RX_MODEL_RETRY_MS);
+}
+
+static void crsf_handle_rx_device_info(const uint8_t *frame, size_t frame_len)
+{
+	if (s_rx_model.phase != CRSF_RX_MODEL_WAIT_INFO) {
+		return;
+	}
+	crsf_device_info_t info;
+	if (!crsf_parse_device_info(frame, frame_len, &info) || info.fldcnt < 2) {
+		crsf_rx_model_fail_attempt();
+		return;
+	}
+	// RXParameters registers "Model Id" immediately before "Version", so it
+	// is field count - 1 regardless of the target's optional parameters.
+	s_rx_model.fldcnt = info.fldcnt;
+	s_rx_model.phase = CRSF_RX_MODEL_READ_READY;
+	s_rx_model.attempts = 0;
+	s_rx_model.deadline =
+		xTaskGetTickCount() + pdMS_TO_TICKS(CRSF_RX_MODEL_READ_TIMEOUT_MS);
+}
+
+static bool crsf_parse_rx_model_value(const uint8_t *frame, size_t frame_len,
+                                      uint8_t *out)
+{
+	// [sync][len][0x2B][dest][origin][field][chunks_remain][parent][type]
+	// [name NUL][value NUL][crc]
+	if (!frame || !out || frame_len < 13) {
+		return false;
+	}
+	const uint8_t type = frame[8] & 0x3F;
+	if (type != PARAM_FIELD_INFO) {
+		return false;
+	}
+	size_t pos = 9;
+	while (pos < frame_len - 1 && frame[pos] != 0) {
+		pos++;
+	}
+	if (pos >= frame_len - 1) {
+		return false;
+	}
+	pos++;  // value starts after the name's NUL
+	size_t end = pos;
+	while (end < frame_len - 1 && frame[end] != 0) {
+		end++;
+	}
+	const size_t vlen = end - pos;
+	if (vlen == 0 || vlen > 8) {
+		return false;
+	}
+	char buf[9];
+	memcpy(buf, &frame[pos], vlen);
+	buf[vlen] = 0;
+	if (strcasecmp(buf, "Off") == 0) {
+		*out = CRSF_RX_MODEL_ID_OFF;
+		return true;
+	}
+	uint32_t value = 0;
+	for (size_t i = 0; i < vlen; i++) {
+		if (buf[i] < '0' || buf[i] > '9') {
+			return false;
+		}
+		value = value * 10u + (uint32_t)(buf[i] - '0');
+		if (value > 254u) {
+			return false;
+		}
+	}
+	*out = (uint8_t)value;
+	return true;
+}
+
+static void crsf_handle_rx_model_response(const uint8_t *frame, size_t frame_len)
+{
+	if (s_rx_model.phase != CRSF_RX_MODEL_WAIT_VALUE || frame_len < 9) {
+		return;
+	}
+	if (s_rx_model.fldcnt < 2 || frame[5] != (uint8_t)(s_rx_model.fldcnt - 1u)) {
+		return;
+	}
+	if (frame[6] != 0) {
+		return;  // "Model Id" is a short INFO string: one chunk only
+	}
+	uint8_t value = CRSF_RX_MODEL_ID_UNKNOWN;
+	if (!crsf_parse_rx_model_value(frame, frame_len, &value)) {
+		crsf_rx_model_fail_attempt();
+		return;
+	}
+	crsf_rx_model_set_result(value);
+	s_rx_model.phase = CRSF_RX_MODEL_IDLE;
+	s_rx_model.attempts = 0;
+	s_rx_model.next_due =
+		xTaskGetTickCount() + pdMS_TO_TICKS(CRSF_RX_MODEL_REFRESH_MS);
+}
+
 static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 {
 	static uint8_t accum[CRSF_RX_ACCUM_SIZE];
@@ -791,6 +933,9 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 				}
 
 				if (frame[2] == CRSF_FRAMETYPE_DEVICE_INFO) {
+					if (frame[4] == CRSF_ADDRESS_RX) {
+						crsf_handle_rx_device_info(frame, frame_len);
+					} else {
 					const uint8_t fldcnt = crsf_parse_device_info_to_status(frame, frame_len);
 					if (from_module) {
 						// query_completed 只表示当前链路已完成查询；首次初始化状态单独维护。
@@ -815,6 +960,7 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 						// 推送事件让 ui_task 处理打印（不在收发循环里 log）
 						crsf_push_event(CRSF_EVT_DEVICE_INFO, frame[4]);
 					}
+					}
 				} else if (frame[2] == CRSF_FRAMETYPE_PARAM_RESPONSE && frame_len >= 7) {
 					// Only a response matching the outstanding request may advance the
 					// loader (elrs.lua does the same device/field check).
@@ -822,7 +968,9 @@ static void crsf_consume_rx_bytes(const uint8_t *data, size_t count)
 					const uint8_t field_id = frame[5];
 					const uint8_t chunks_remain = frame[6];
 					g_runtime.param_resp_count++;
-					if (g_runtime.param_load_enabled && g_runtime.param_waiting_response &&
+					if (device_id == CRSF_ADDRESS_RX) {
+						crsf_handle_rx_model_response(frame, frame_len);
+					} else if (g_runtime.param_load_enabled && g_runtime.param_waiting_response &&
 						device_id == CRSF_ADDRESS_DEST_MODULE &&
 						field_id == g_runtime.param_request_field_id) {
 						crsf_params_handle_response(frame, frame_len);
@@ -887,6 +1035,8 @@ static void crsf_reset_link_runtime_state(void)
 	g_status.fw_revision = 0;
 	memset(g_status.uid, 0, sizeof(g_status.uid));
 	g_status.uid_valid = false;
+	// rx_model_id is a last-known cache: keep it across link/settings
+	// transitions so monitor-mode telemetry can report it on mismatch.
 	g_link_stats.valid = false;
 	g_monitor.channels_valid = false;
 	g_monitor.channels_tick = 0;
@@ -907,6 +1057,7 @@ static void crsf_reset_link_runtime_state(void)
 	g_runtime.param_resp_count = 0;
 	g_runtime.param_retry_due = 0;
 	g_runtime.param_auto_retries = 0;
+	crsf_rx_model_state_reset();
 	crsf_params_init();
 }
 
@@ -933,9 +1084,11 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 			g_status.fw_major = 0;
 			g_status.fw_minor = 0;
 			g_status.fw_revision = 0;
+			g_status.uid_valid = false;
 			portEXIT_CRITICAL(&g_status_lock);
 			g_last_alive_rx_tick = 0;
 			crsf_soft_init_reset(soft_init);
+			crsf_rx_model_state_reset();
 			// 重置参数加载状态
 			g_runtime.param_request_field_id = 1;
 			g_runtime.param_request_chunk = 0;
@@ -1114,9 +1267,18 @@ static size_t crsf_param_try_build_frame(uint8_t *out, TickType_t now)
 	return len;
 }
 
+bool crsf_driver_param_load_active(void)
+{
+	return g_runtime.settings_mode &&
+		   (g_runtime.param_load_enabled || g_runtime.param_waiting_response);
+}
+
 bool crsf_driver_trigger_param_load(void)
 {
 	if (!g_runtime.settings_mode) {
+		return false;
+	}
+	if (crsf_driver_param_load_active()) {
 		return false;
 	}
 	// Queue the request; the CRSF task owns all parameter state.
@@ -1215,7 +1377,9 @@ bool crsf_driver_request_uid(void)
 
 bool crsf_driver_set_bind_phrase(const char *phrase, size_t len)
 {
-	if (!phrase || len == 0 || len > 16) {
+	// An empty payload clears the binding phrase (ELRS RxTxEndpoint accepts
+	// payloadLen 0); non-empty phrases are limited by the 16-byte MSP slot.
+	if ((!phrase && len > 0) || len > 16) {
 		return false;
 	}
 	uint8_t frame[32];
@@ -1359,6 +1523,118 @@ int crsf_driver_send_frame_blocking(const uint8_t *buf, size_t len)
 	return written;
 }
 
+static bool crsf_rx_model_send_ping(void)
+{
+	uint8_t frame[6];
+	frame[0] = CRSF_UART_SYNC;
+	frame[1] = 4;
+	frame[2] = CRSF_FRAMETYPE_PING;
+	frame[3] = CRSF_ADDRESS_RX;
+	frame[4] = CRSF_ADDRESS_SOURCE_RADIO;
+	frame[5] = crsf_crc8(&frame[2], 3);
+	return crsf_driver_send_frame_blocking(frame, sizeof(frame)) ==
+	       (int)sizeof(frame);
+}
+
+static bool crsf_rx_model_send_read(uint8_t field_id)
+{
+	uint8_t frame[CRSF_FRAME_MAX_LEN];
+	const size_t len = crsf_params_build_request_frame(
+		CRSF_ADDRESS_RX, field_id, 0, frame);
+	return len > 0 &&
+	       crsf_driver_send_frame_blocking(frame, len) == (int)len;
+}
+
+static bool crsf_rx_model_try_send(TickType_t now, const crsf_status_t *status)
+{
+	if (!g_runtime.settings_mode || !status->query_completed ||
+	    !status->device_info_ready) {
+		return false;
+	}
+	// Let the module parameter loader finish first; it already owns the bus.
+	if (g_runtime.param_load_enabled || g_runtime.param_waiting_response) {
+		return false;
+	}
+	crsf_elrs_status_t es;
+	crsf_driver_get_elrs_status_snapshot(&es);
+	const bool link_ok = es.valid && es.connected &&
+		(now - es.last_tick) <= pdMS_TO_TICKS(3000);
+	if (!link_ok) {
+		if (s_rx_model.phase != CRSF_RX_MODEL_IDLE) {
+			s_rx_model.phase = CRSF_RX_MODEL_IDLE;
+			s_rx_model.attempts = 0;
+		}
+		return false;
+	}
+
+	switch (s_rx_model.phase) {
+	case CRSF_RX_MODEL_IDLE:
+		if ((int32_t)(now - s_rx_model.next_due) < 0) {
+			return false;
+		}
+		if (!crsf_rx_model_send_ping()) {
+			s_rx_model.next_due = now + pdMS_TO_TICKS(500);
+			return true;
+		}
+		s_rx_model.phase = CRSF_RX_MODEL_WAIT_INFO;
+		s_rx_model.attempts = 1;
+		s_rx_model.deadline =
+			now + pdMS_TO_TICKS(CRSF_RX_MODEL_PING_TIMEOUT_MS);
+		return true;
+	case CRSF_RX_MODEL_READ_READY:
+		if (s_rx_model.fldcnt < 2) {
+			crsf_rx_model_fail_attempt();
+			return false;
+		}
+		if (!crsf_rx_model_send_read((uint8_t)(s_rx_model.fldcnt - 1u))) {
+			s_rx_model.next_due = now + pdMS_TO_TICKS(500);
+			s_rx_model.phase = CRSF_RX_MODEL_IDLE;
+			return true;
+		}
+		s_rx_model.phase = CRSF_RX_MODEL_WAIT_VALUE;
+		s_rx_model.attempts = 1;
+		s_rx_model.deadline =
+			now + pdMS_TO_TICKS(CRSF_RX_MODEL_READ_TIMEOUT_MS);
+		return true;
+	case CRSF_RX_MODEL_WAIT_INFO:
+		if ((int32_t)(now - s_rx_model.deadline) < 0) {
+			return false;
+		}
+		if (s_rx_model.attempts >= CRSF_RX_MODEL_MAX_ATTEMPTS) {
+			crsf_rx_model_fail_attempt();
+			return false;
+		}
+		if (!crsf_rx_model_send_ping()) {
+			crsf_rx_model_fail_attempt();
+			return false;
+		}
+		s_rx_model.attempts++;
+		s_rx_model.deadline =
+			now + pdMS_TO_TICKS(CRSF_RX_MODEL_PING_TIMEOUT_MS);
+		return true;
+	case CRSF_RX_MODEL_WAIT_VALUE:
+		if ((int32_t)(now - s_rx_model.deadline) < 0) {
+			return false;
+		}
+		if (s_rx_model.attempts >= CRSF_RX_MODEL_MAX_ATTEMPTS ||
+		    s_rx_model.fldcnt < 2) {
+			crsf_rx_model_fail_attempt();
+			return false;
+		}
+		if (!crsf_rx_model_send_read((uint8_t)(s_rx_model.fldcnt - 1u))) {
+			crsf_rx_model_fail_attempt();
+			return false;
+		}
+		s_rx_model.attempts++;
+		s_rx_model.deadline =
+			now + pdMS_TO_TICKS(CRSF_RX_MODEL_READ_TIMEOUT_MS);
+		return true;
+	default:
+		s_rx_model.phase = CRSF_RX_MODEL_IDLE;
+		return false;
+	}
+}
+
 void crsf_driver_run_tx_step(TickType_t now)
 {
 	if (!g_runtime.settings_mode) {
@@ -1457,6 +1733,8 @@ void crsf_driver_run_tx_step(TickType_t now)
 	} else if ((tx_len = crsf_param_try_build_frame(tx_buf, now)) > 0) {
 		// 参数请求帧（替代本周期其他帧）
 		(void)crsf_driver_send_frame_blocking(tx_buf, tx_len);
+	} else if (crsf_rx_model_try_send(now, status)) {
+		/* Receiver Model ID request sent this slot. */
 	} else {
 		// Settings mode closes RC forwarding; the helper originates no RC
 		// frames. Ping occasionally to keep the module alive and refresh its
@@ -1551,6 +1829,7 @@ void crsf_driver_set_bridge_settings_mode(bool enable)
 	// Fresh master session: clear discovery/params and start from the
 	// device-ping step.
 	crsf_reset_link_runtime_state();
+	crsf_rx_model_state_reset();
 	if (enable) {
 		portENTER_CRITICAL(&g_runtime_lock);
 		g_runtime.initial_query_initialized = false;

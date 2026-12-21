@@ -313,12 +313,15 @@ class BleClient(context: Context, private val listener: Listener) : FrameTranspo
         cancelRetry()
         stopScan()
         cleanupGatt()
-        failActiveSend()
         reassemblerResponse.reset()
         reassemblerTelemetry.reset()
         effectiveMtu = ProtocolConstants.DEFAULT_MTU
+        // Update state and let the listener fail protocol requests before
+        // releasing the active send, so callbacks cannot be mistaken for
+        // failures of a still-ready connection.
         setState(BleState.DISCONNECTED, "已断开连接")
         listener.onDisconnected("已断开连接", false)
+        failActiveSend()
     }
 
     /** Stop scanning, timers and close the GATT connection. Call from Activity.onDestroy. */
@@ -422,7 +425,6 @@ class BleClient(context: Context, private val listener: Listener) : FrameTranspo
 
     private fun handleUnexpectedDisconnect(detail: String, retryable: Boolean) {
         cleanupGatt()
-        failActiveSend()
         reassemblerResponse.reset()
         reassemblerTelemetry.reset()
         effectiveMtu = ProtocolConstants.DEFAULT_MTU
@@ -431,11 +433,13 @@ class BleClient(context: Context, private val listener: Listener) : FrameTranspo
             retryCount++
             setState(BleState.RETRY_WAIT, "连接中断，正在重连（$retryCount/$MAX_RETRIES）…")
             listener.onDisconnected(detail, true)
+            failActiveSend()
             scheduleRetry()
         } else {
             wantConnection = false
             setState(BleState.DISCONNECTED, detail)
             listener.onDisconnected(detail, false)
+            failActiveSend()
         }
     }
 

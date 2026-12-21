@@ -37,14 +37,25 @@ class ProtocolControllerTest {
         class Sent(val msgId: Int, val chunks: List<ByteArray>, val onSent: (Boolean) -> Unit)
         val sent = ArrayList<Sent>()
         var autoReply: Boolean? = null
+        /** When true, a send arriving before the previous callback fails like BleClient. */
+        var rejectOverlappingSends = false
+        private var outstanding: Sent? = null
 
         override fun sendFrame(msgId: Int, chunks: List<ByteArray>, onSent: (Boolean) -> Unit) {
-            sent.add(Sent(msgId, chunks, onSent))
-            autoReply?.let { onSent(it) }
+            if (rejectOverlappingSends && outstanding != null) {
+                onSent(false)
+                return
+            }
+            val entry = Sent(msgId, chunks, onSent)
+            sent.add(entry)
+            outstanding = entry
+            autoReply?.let { complete(sent.size - 1, it) }
         }
 
         fun complete(index: Int, ok: Boolean) {
-            sent[index].onSent(ok)
+            val entry = sent[index]
+            if (outstanding === entry) outstanding = null
+            entry.onSent(ok)
         }
     }
 
@@ -158,16 +169,55 @@ class ProtocolControllerTest {
     }
 
     @Test
-    fun responseArrivingBeforeSendCompletesIsIgnored() {
+    fun responseArrivingBeforeSendCallbackCompletesRequest() {
         val h = Harness()
         h.transport.autoReply = null
+        val b = h.request(Opcodes.GET_STATUS)
         val idx = h.request(Opcodes.PING)
-        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 1, byteArrayOf(1, 2, 3, 4, 5, 6, 7)))
-        assertNull(h.outcomes[idx])
+        // BLE notifications and write callbacks can be delivered out of order: the
+        // firmware may answer before onSent(true) reports the write finished.
         h.transport.complete(0, true)
-        assertNull(h.outcomes[idx])
-        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 1, byteArrayOf(1, 2, 3, 4, 5, 6, 7)))
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.STATUS, 1, byteArrayOf(1)))
+        assertTrue(h.outcome(b) is RequestOutcome.Success)
+        val pong = byteArrayOf(1, 2, 3, 4, 5, 6, 7)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 2, pong))
+        val out = h.outcome(idx) as RequestOutcome.Success
+        assertArrayEquals(pong, out.payload)
+        // Late/duplicate send callbacks for a completed request must be ignored.
+        h.transport.complete(1, true)
+        h.transport.complete(1, false)
         assertTrue(h.outcome(idx) is RequestOutcome.Success)
+        assertEquals(0, h.scheduler.pendingCount())
+    }
+
+    @Test
+    fun nextSendWaitsForPreviousWriteCallbackWhenResponseArrivesEarly() {
+        val h = Harness()
+        h.transport.autoReply = null
+        h.transport.rejectOverlappingSends = true
+        val a = h.request(Opcodes.GET_STATUS)
+        val b = h.request(Opcodes.PING)
+
+        // Firmware answers A before Android reports A's last chunk written.
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.STATUS, 1, byteArrayOf(1)))
+        assertTrue(h.outcome(a) is RequestOutcome.Success)
+        // B must not be handed to the transport while A's write is still active.
+        assertEquals(1, h.transport.sent.size)
+        assertNull(h.outcomes[b])
+
+        // Once A's write callback arrives the slot is free and B is sent.
+        h.transport.complete(0, true)
+        assertEquals(2, h.transport.sent.size)
+        assertEquals(0, h.controller.queuedCount)
+        val pong = byteArrayOf(1, 2, 3, 4, 5, 6, 7)
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.PONG, 2, pong))
+        val out = h.outcome(b) as RequestOutcome.Success
+        assertArrayEquals(pong, out.payload)
+        // B's late write callback, after its response, is ignored cleanly.
+        h.transport.complete(1, true)
+        h.transport.complete(1, false)
+        assertEquals(0, h.scheduler.pendingCount())
+        assertTrue(h.outcome(b) is RequestOutcome.Success)
     }
 
     @Test

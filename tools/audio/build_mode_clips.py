@@ -48,11 +48,16 @@ MODES = {
     "normal": ("compose", "normod"),
     "heading_hold": ("compose", "headlo"),
     "landing": ("compose", "landin"),
+    # EdgeTX packs have no bare "prearm" clip; preact.wav speaks "pre-arm
+    # active"/"激活预解锁". Use it for mode-only and the on transition, and
+    # the pack's off.wav for leaving PREARM.
+    "prearm": ("direct", "preact", "off"),
 }
 
 DIRECT_MODE_ONLY = {
     "arm": {"en": "armed", "zh": "armed"},
     "turtle": {"en": "SCRIPTS/YAAPU/turtle", "zh": "crfact"},
+    "prearm": {"en": "preact", "zh": "preact"},
 }
 
 GAP_MS = 80

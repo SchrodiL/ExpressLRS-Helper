@@ -308,8 +308,15 @@ class ParamTest {
         assertNull(ParamResponseCodec.parse(good + byteArrayOf(0))) // trailing byte
         // Invalid name length > 31
         assertNull(ParamResponseCodec.parse(good.copyOf().also { it[45] = 32 }))
-        // Invalid unit length > 7
-        assertNull(ParamResponseCodec.parse(good.copyOf().also { it[46 + 12] = 8 }))
+        // Unit length is now allowed up to 16 bytes (ELRS " (ID: 00)" is 9).
+        assertNull(ParamResponseCodec.parse(good.copyOf().also { it[46 + 12] = 17 }))
+        // A 9-byte unit (" (ID: 00)") parses cleanly when lengths are updated.
+        val withUnit = buildDescriptorWithUnit(" (ID: 00)")
+        val parsedUnit = ParamResponseCodec.parse(withUnit) as ParamResponse.Ok
+        assertEquals(" (ID: 00)", parsedUnit.descriptor.unit)
+        val with16 = buildDescriptorWithUnit("0123456789ABCDEF")
+        assertEquals("0123456789ABCDEF", (ParamResponseCodec.parse(with16) as ParamResponse.Ok).descriptor.unit)
+        assertNull(ParamResponseCodec.parse(buildDescriptorWithUnit("0123456789ABCDEFG")))
         // Invalid text length > 320
         val badTextLen = good.copyOf()
         badTextLen[47 + 12 + 2] = 0x41
@@ -332,5 +339,26 @@ class ParamTest {
         assertEquals("#9", sel.displayValue()) // out-of-range index falls back to #index
         val emptyOpts = descriptor(ParamType.SELECT, text = "A;", value = 1)
         assertEquals(listOf("A", ""), emptyOpts.selectOptions())
+    }
+
+    private fun buildDescriptorWithUnit(unit: String): ByteArray {
+        val name = "Model Match".toByteArray(Charsets.UTF_8)
+        val unitBytes = unit.toByteArray(Charsets.UTF_8)
+        val text = "Off;On".toByteArray(Charsets.UTF_8)
+        val out = ByteArray(49 + name.size + unitBytes.size + text.size)
+        out[0] = 0
+        out[1] = 0xEE.toByte()
+        out[2] = 5
+        out[3] = 0
+        out[4] = ParamType.SELECT.code.toByte()
+        out[45] = name.size.toByte()
+        name.copyInto(out, 46)
+        out[46 + name.size] = unitBytes.size.toByte()
+        unitBytes.copyInto(out, 47 + name.size)
+        val ltOff = 47 + name.size + unitBytes.size
+        out[ltOff] = (text.size and 0xFF).toByte()
+        out[ltOff + 1] = ((text.size shr 8) and 0xFF).toByte()
+        text.copyInto(out, ltOff + 2)
+        return out
     }
 }

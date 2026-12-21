@@ -53,6 +53,8 @@ object Opcodes {
     const val GET_PARAM = 0x20
     const val WRITE_PARAM = 0x21
     const val RELOAD_PARAMS = 0x22
+    const val GET_UID = 0x23
+    const val SET_BIND_PHRASE = 0x24
 
     const val FC_FETCH_START = 0x30
     const val FC_FETCH_STATUS = 0x31
@@ -68,6 +70,8 @@ object Opcodes {
     const val PARAM_RESP = GET_PARAM or 0x80
     const val WRITE_RESP = WRITE_PARAM or 0x80
     const val RELOAD_RESP = RELOAD_PARAMS or 0x80
+    const val GET_UID_RESP = GET_UID or 0x80
+    const val SET_BIND_PHRASE_RESP = SET_BIND_PHRASE or 0x80
     const val FC_FETCH_START_RESP = FC_FETCH_START or 0x80
     const val FC_FETCH_STATUS_RESP = FC_FETCH_STATUS or 0x80
     const val FC_GET_MODE_RESP = FC_GET_MODE or 0x80

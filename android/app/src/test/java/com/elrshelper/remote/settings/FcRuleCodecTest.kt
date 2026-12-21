@@ -2,6 +2,7 @@ package com.elrshelper.remote.settings
 
 import com.elrshelper.remote.alert.FcAlertKind
 import com.elrshelper.remote.alert.FcAlertTiming
+import com.elrshelper.remote.alert.FcModeAudioPreset
 import com.elrshelper.remote.alert.FcModeRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,12 +51,13 @@ class FcRuleCodecTest {
             )
         )
         val encoded = FcRuleCodec.encodeRules(rules)
-        assertTrue(encoded.startsWith("v2\n"))
-        assertTrue(encoded.contains("|VIBRATE|S3"))
+        assertTrue(encoded.startsWith("v3\n"))
+        assertTrue(encoded.contains("|VIBRATE|S3|9|41|ON_OFF"))
         val decoded = FcRuleCodec.decodeRules(encoded)
         assertEquals(rules, decoded)
         assertEquals(FcAlertKind.VIBRATE, decoded[0].alertKind)
         assertEquals(FcAlertTiming.S3, decoded[0].alertTiming)
+        assertEquals(FcModeAudioPreset.ON_OFF, decoded[0].alertStyle)
     }
 
     @Test
@@ -93,16 +95,57 @@ class FcRuleCodecTest {
         assertEquals(1, decoded.size)
         assertEquals(FcAlertKind.VOICE, decoded[0].alertKind)
         assertEquals(FcAlertTiming.X1, decoded[0].alertTiming)
+        assertEquals(FcModeAudioPreset.ON_OFF, decoded[0].alertStyle)
         // Wrong field count in v2 is skipped entirely.
         assertTrue(
             FcRuleCodec.decodeRules("v2\n0|1|0|0|20|ANGLE|1|angle_on|angle_off|1|3|1|1\n").isEmpty()
         )
+        // v3 with unknown style falls back to deriving it from clips.
+        val v3 = FcRuleCodec.decodeRules(
+            "v3\n0|1|0|0|20|ANGLE|1|angle_mode|none|1|3|1|1|VOICE|X1|0|20|WHATEVER\n"
+        )
+        assertEquals(1, v3.size)
+        assertEquals(FcModeAudioPreset.MODE_ONLY, v3[0].alertStyle)
     }
 
     @Test
     fun modeOnlyAndNoAudioClipsRoundTrip() {
-        val rule = sample().copy(onClipId = "poshold_mode", offClipId = "none")
-        assertEquals(listOf(rule), FcRuleCodec.decodeRules(FcRuleCodec.encodeRules(listOf(rule))))
+        val rule = sample().copy(
+            onClipId = "poshold_mode",
+            offClipId = "none",
+            fcStartStep = 5,
+            fcEndStep = 44,
+            alertStyle = FcModeAudioPreset.MODE_ONLY
+        )
+        val decoded = FcRuleCodec.decodeRules(FcRuleCodec.encodeRules(listOf(rule)))
+        assertEquals(listOf(rule), decoded)
+        assertEquals(5, decoded[0].fcStartStep)
+        assertEquals(44, decoded[0].fcEndStep)
+        assertEquals(FcModeAudioPreset.MODE_ONLY, decoded[0].alertStyle)
+    }
+
+    @Test
+    fun v2RulesMigrateFromClipsAndUseCurrentRangeAsFcDefault() {
+        val text = "v2\n" +
+            "0|33|4|9|41|POS HOLD|1|poshold_mode|none|1|3|1|1|VOICE|X2\n" +
+            "1|34|4|9|41|POS HOLD|1|poshold_on|poshold_off|1|3|1|1|VOICE|X2\n"
+        val rules = FcRuleCodec.decodeRules(text)
+        assertEquals(2, rules.size)
+        assertEquals(FcModeAudioPreset.MODE_ONLY, rules[0].alertStyle)
+        assertEquals(FcModeAudioPreset.ON_OFF, rules[1].alertStyle)
+        assertEquals(9, rules[0].fcStartStep)
+        assertEquals(41, rules[0].fcEndStep)
+        assertTrue(rules[0].isRangeDefault)
+    }
+
+    @Test
+    fun v3InvalidFcRangeFallsBackToEditableRange() {
+        val text = "v3\n0|33|4|9|41|POS HOLD|1|poshold_mode|none|1|3|1|1|VOICE|X2|44|5|MODE_ONLY\n"
+        val decoded = FcRuleCodec.decodeRules(text)
+        assertEquals(1, decoded.size)
+        assertEquals(9, decoded[0].fcStartStep)
+        assertEquals(41, decoded[0].fcEndStep)
+        assertEquals(FcModeAudioPreset.MODE_ONLY, decoded[0].alertStyle)
     }
 
     @Test

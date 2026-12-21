@@ -195,6 +195,33 @@ class MessagesTest {
     }
 
     @Test
+    fun bindingCodecEncodesPhraseAndParsesResponses() {
+        assertArrayEquals("abcd1234".toByteArray(Charsets.UTF_8), BindingCodec.encodePhrase("abcd1234"))
+        assertArrayEquals(ByteArray(0), BindingCodec.encodePhrase(""))
+        assertThrows(IllegalArgumentException::class.java) {
+            BindingCodec.encodePhrase("12345678901234567")
+        }
+        assertEquals(BindingStatus.OK, BindingCodec.parsePhraseStatus(byteArrayOf(0)))
+        assertEquals(BindingStatus.AUTH_REQUIRED, BindingCodec.parsePhraseStatus(byteArrayOf(1)))
+        assertNull(BindingCodec.parsePhraseStatus(ByteArray(0)))
+
+        val uidResp = byteArrayOf(0, 1, 0x12, 0x34, 0x56, 0x78, 0x9A.toByte(), 0xBC.toByte())
+        val (status, uid) = BindingCodec.parseUidResponse(uidResp)!!
+        assertEquals(BindingStatus.OK, status)
+        assertTrue(uid!!.uidValid)
+        assertEquals("123456789ABC", uid.uidHex)
+        val (status2, uid2) = BindingCodec.parseUidResponse(byteArrayOf(1, 0, 0, 0, 0, 0, 0, 0))!!
+        assertEquals(BindingStatus.AUTH_REQUIRED, status2)
+        assertNull(uid2)
+        assertNull(BindingCodec.parseUidResponse(ByteArray(7)))
+        val (status3, uid3) = BindingCodec.parseUidResponse(ByteArray(8))!!
+        assertEquals(BindingStatus.OK, status3)
+        assertFalse(uid3!!.uidValid)
+        assertEquals("000000000000", uid3.uidHex)
+        assertNull(BindingCodec.parseUidResponse(byteArrayOf(99, 0, 0, 0, 0, 0, 0, 0)))
+    }
+
+    @Test
     fun opcodeResponseMapping() {
         assertEquals(0x81, Opcodes.PONG)
         assertEquals(0x82, Opcodes.STATUS)
@@ -204,8 +231,10 @@ class MessagesTest {
         assertEquals(0xA0, Opcodes.PARAM_RESP)
         assertEquals(0xA1, Opcodes.WRITE_RESP)
         assertEquals(0xA2, Opcodes.RELOAD_RESP)
+        assertEquals(0xA3, Opcodes.GET_UID_RESP)
+        assertEquals(0xA4, Opcodes.SET_BIND_PHRASE_RESP)
         assertEquals(0xE0, Opcodes.TELEMETRY)
-        for (op in listOf(Opcodes.PING, Opcodes.GET_STATUS, Opcodes.AUTH, Opcodes.ENTER_CONFIG, Opcodes.EXIT_CONFIG, Opcodes.GET_PARAM, Opcodes.WRITE_PARAM, Opcodes.RELOAD_PARAMS)) {
+        for (op in listOf(Opcodes.PING, Opcodes.GET_STATUS, Opcodes.AUTH, Opcodes.ENTER_CONFIG, Opcodes.EXIT_CONFIG, Opcodes.GET_PARAM, Opcodes.WRITE_PARAM, Opcodes.RELOAD_PARAMS, Opcodes.GET_UID, Opcodes.SET_BIND_PHRASE)) {
             assertEquals(op or 0x80, Opcodes.responseFor(op))
             assertTrue(Opcodes.isResponse(Opcodes.responseFor(op)))
             assertFalse(Opcodes.isResponse(op))

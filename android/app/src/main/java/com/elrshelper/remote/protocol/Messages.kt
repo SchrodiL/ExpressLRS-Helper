@@ -138,6 +138,39 @@ enum class ReloadStatus(val code: Int) {
     }
 }
 
+/** ELRS binding/UID responses (0xA3/0xA4); ELRS 4.1+ only. */
+enum class BindingStatus(val code: Int) {
+    OK(0), AUTH_REQUIRED(1), NOT_CONFIG(2), BAD_ARGS(3), QUEUE_FULL(4);
+
+    companion object {
+        fun fromCode(code: Int): BindingStatus? = entries.firstOrNull { it.code == code }
+    }
+}
+
+data class BindingUidInfo(val uidValid: Boolean, val uidHex: String)
+
+object BindingCodec {
+    const val MAX_PHRASE_BYTES = 16
+
+    /** UTF-8 bytes of a binding phrase; empty clears the binding. */
+    fun encodePhrase(phrase: String): ByteArray {
+        val bytes = phrase.toByteArray(Charsets.UTF_8)
+        require(bytes.size <= MAX_PHRASE_BYTES) { "绑定短语最多 $MAX_PHRASE_BYTES 字节（UTF-8）" }
+        return bytes
+    }
+
+    fun parsePhraseStatus(payload: ByteArray): BindingStatus? =
+        StatusByteCodec.firstByte(payload)?.let { BindingStatus.fromCode(it) }
+
+    fun parseUidResponse(payload: ByteArray): Pair<BindingStatus, BindingUidInfo?>? {
+        if (payload.size != 8) return null
+        val status = BindingStatus.fromCode(Le.u8(payload, 0)) ?: return null
+        if (status != BindingStatus.OK) return status to null
+        val hex = (2..7).joinToString("") { String.format("%02X", Le.u8(payload, it)) }
+        return status to BindingUidInfo(Le.u8(payload, 1) != 0, hex)
+    }
+}
+
 /** Single-status-byte response decoders shared by AUTH/CONFIG/WRITE/RELOAD responses. */
 object StatusByteCodec {
     fun firstByte(payload: ByteArray): Int? = if (payload.isEmpty()) null else Le.u8(payload, 0)

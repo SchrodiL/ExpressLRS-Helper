@@ -631,30 +631,43 @@ static void test_param_descriptor(void)
     TEST_ASSERT(p.unit_len == 2 && strcmp(p.unit, "Hz") == 0);
     TEST_ASSERT(p.text_len == strlen(d.text) && strcmp(p.text, d.text) == 0);
 
-    /* Maximum descriptor: 31-byte name, 7-byte unit, 320-byte text (407 bytes). */
+    /* Maximum descriptor: 31-byte name, 16-byte unit, 320-byte text (416 bytes). */
     ble_param_descriptor_t dmax;
     memset(&dmax, 0, sizeof(dmax));
     dmax.device_id = 0xEE;
     dmax.field_id = 63;
     memset(dmax.name, 'N', 31);
     dmax.name[31] = '\0';
-    memset(dmax.unit, 'U', 7);
-    dmax.unit[7] = '\0';
+    memset(dmax.unit, 'U', 16);
+    dmax.unit[16] = '\0';
     memset(dmax.text, 'T', 320);
     dmax.text[320] = '\0';
     const size_t nmax = ble_build_param_descriptor(&dmax, buf, sizeof(buf));
-    TEST_ASSERT(nmax == 49 + 31 + 7 + 320);
-    TEST_ASSERT(nmax == 407);
+    TEST_ASSERT(nmax == 49 + 31 + 16 + 320);
+    TEST_ASSERT(nmax == 416);
     TEST_ASSERT(nmax <= BLE_PROTO_MAX_PAYLOAD);
     TEST_ASSERT(ble_parse_param_response(buf, nmax, &p));
-    TEST_ASSERT(p.name_len == 31 && p.unit_len == 7 && p.text_len == 320);
-    TEST_ASSERT(strlen(p.name) == 31 && strlen(p.unit) == 7 && strlen(p.text) == 320);
+    TEST_ASSERT(p.name_len == 31 && p.unit_len == 16 && p.text_len == 320);
+    TEST_ASSERT(strlen(p.name) == 31 && strlen(p.unit) == 16 && strlen(p.text) == 320);
+
+    /* ELRS Model Match unit " (ID: 02)" (9 bytes) survives the round trip. */
+    ble_param_descriptor_t dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.device_id = 0xEE;
+    dm.field_id = 9;
+    strcpy(dm.name, "Model Match");
+    strcpy(dm.unit, " (ID: 02)");
+    strcpy(dm.text, "Off;On");
+    uint8_t mbuf[128];
+    const size_t mid = ble_build_param_descriptor(&dm, mbuf, sizeof(mbuf));
+    TEST_ASSERT(ble_parse_param_response(mbuf, mid, &p));
+    TEST_ASSERT(p.unit_len == 9 && strcmp(p.unit, " (ID: 02)") == 0);
 
     /* Full frame -> chunk transport -> frame -> descriptor pipeline. */
     const size_t fn = ble_frame_encode(BLE_OP_PARAM_RESP, 9, buf, nmax, frame, sizeof(frame));
-    TEST_ASSERT(fn == 7 + 407);
+    TEST_ASSERT(fn == 7 + 416);
     const uint8_t count = (uint8_t)ble_chunk_count_for_frame(fn);
-    TEST_ASSERT(count == 26);
+    TEST_ASSERT(count == 27);
     ble_reassembler_t r;
     ble_reassembler_init(&r);
     uint8_t out_frame[BLE_PROTO_MAX_FRAME];
@@ -713,7 +726,7 @@ static void test_param_descriptor(void)
     copy[45] = 32;
     TEST_ASSERT(!ble_parse_param_response(copy, dn, &p));
     memcpy(copy, buf, dn);
-    copy[46 + strlen(d.name)] = 8;
+    copy[46 + strlen(d.name)] = 17;
     TEST_ASSERT(!ble_parse_param_response(copy, dn, &p));
     memcpy(copy, buf, dn);
     copy[47 + strlen(d.name) + 2] = (uint8_t)((321u) & 0xFFu);
@@ -774,6 +787,7 @@ static void test_telemetry(void)
     t.attitude_roll = 340;
     t.attitude_yaw = 12345;
     strcpy(t.flight_mode, "ANGLE");
+    t.rx_model_id = 5;
     for (uint16_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
         t.channels[i] = (uint16_t)(172u + i * 100u);
     }
@@ -811,7 +825,7 @@ static void test_telemetry(void)
         TEST_ASSERT(payload[94 + i * 2] == (uint8_t)(ch & 0xFFu));
         TEST_ASSERT(payload[94 + i * 2 + 1] == (uint8_t)(ch >> 8));
     }
-    TEST_ASSERT(payload[126] == 0 && payload[127] == 0);
+    TEST_ASSERT(payload[126] == 5 && payload[127] == 0);
 
     ble_telemetry_payload_t p;
     TEST_ASSERT(ble_parse_telemetry(payload, 128, &p));
@@ -830,6 +844,7 @@ static void test_telemetry(void)
                 p.gps_altitude == 1123 && p.gps_satellites == 12);
     TEST_ASSERT(p.attitude_pitch == -520 && p.attitude_roll == 340 && p.attitude_yaw == 12345);
     TEST_ASSERT(strcmp(p.flight_mode, "ANGLE") == 0);
+    TEST_ASSERT(p.rx_model_id == 5);
     for (size_t i = 0; i < 16; i++) {
         TEST_ASSERT(p.channels[i] == (uint16_t)(172u + i * 100u));
     }

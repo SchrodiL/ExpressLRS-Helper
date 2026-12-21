@@ -13,6 +13,24 @@
 #define CRSF_CHANNELS_COUNT 16
 #define CRSF_FRAME_MAX_LEN  26
 
+#define CRSF_RX_MODEL_ID_UNKNOWN 0xFFu
+#define CRSF_RX_MODEL_ID_OFF     0xFEu
+
+// ELRS sends link RSSI as a signed negative int8 stored in a uint8_t
+// (e.g. -48 dBm -> 0xD0 = 208), while some handset paths use the CRSF
+// positive magnitude convention (48). Normalise both to a positive dBm
+// magnitude so the UI and alerts always see the same units.
+static inline uint8_t crsf_rssi_to_magnitude(uint8_t raw)
+{
+	if (raw == 0) {
+		return 0;
+	}
+	if (raw >= 128) {
+		return (uint8_t)(256u - (unsigned)raw);
+	}
+	return raw;
+}
+
 // ---- EdgeTX-style event queue ----
 // crsf_task 只收发包；所有需要打印/UI 处理的事件通过此队列发给低优先级 ui_task
 
@@ -40,6 +58,10 @@ typedef struct {
 	uint8_t fw_revision;
 	uint8_t uid[6];          // ELRS 4.1+ UID read over MSP-over-CRSF
 	bool uid_valid;
+	// Receiver Model ID read from the RX CRSF parameter "Model Id" over the
+	// air link (0..254, 0xFE = Off, 0xFF = unknown).
+	uint8_t rx_model_id;
+	bool rx_model_id_valid;
 	uint32_t rx_valid_frames;
 	uint32_t rx_total_bytes;
 } crsf_status_t;
@@ -227,6 +249,10 @@ int crsf_driver_send_frame_blocking(const uint8_t *buf, size_t len);
 void crsf_driver_run_tx_step(TickType_t now);
 const crsf_status_t *crsf_driver_poll_and_process_replies(TickType_t now_after_tx);
 
+// True while a parameter-tree load is already running (settings mode only).
+// BLE reload handling uses this to coalesce duplicate requests instead of
+// reporting FAILED while the in-flight load still refreshes the tree.
+bool crsf_driver_param_load_active(void);
 bool crsf_driver_trigger_param_load(void);
 
 // Bridge mode: the helper never originates CRSF frames on the module UART

@@ -123,7 +123,7 @@ object ParamResponseCodec {
         var pos = 46 + ln
         if (payload.size < pos + 1) return null
         val lu = Le.u8(payload, pos)
-        if (lu > 7) return null
+        if (lu > 16) return null
         pos += 1 + lu
         if (payload.size < pos + 2) return null
         val lt = Le.u16(payload, pos)

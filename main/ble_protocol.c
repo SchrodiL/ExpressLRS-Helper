@@ -734,7 +734,8 @@ size_t ble_build_telemetry(const ble_telemetry_payload_t *t, uint8_t *out, size_
     for (size_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
         wr_u16(&out[94 + i * 2], t->channels[i]);
     }
-    /* out[126..127] reserved */
+    out[126] = t->rx_model_id;
+    /* out[127] reserved */
     return BLE_TELEMETRY_PAYLOAD_LEN;
 }
 
@@ -782,6 +783,7 @@ bool ble_parse_telemetry(const uint8_t *payload, size_t len,
     for (size_t i = 0; i < BLE_TELEMETRY_CHANNELS; i++) {
         out->channels[i] = rd_u16(&payload[94 + i * 2]);
     }
+    out->rx_model_id = payload[126];
     return true;
 }
 

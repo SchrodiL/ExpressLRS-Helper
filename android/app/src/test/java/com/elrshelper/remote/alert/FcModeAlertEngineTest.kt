@@ -193,23 +193,49 @@ class FcModeAlertEngineTest {
     }
 
     @Test
-    fun mergeFetchedMatchesRangeEditedRuleByModeIdentity() {
-        val edited = rule(index = 0, name = "ANGLE", aux = 0, start = 5, end = 15, pid = 1).copy(
+    fun mergeFetchedKeepsDraggedRangeAndUpdatesFcDefault() {
+        val dragged = rule(index = 0, name = "ANGLE", aux = 0, start = 5, end = 15, pid = 1).copy(
+            fcStartStep = 10,
+            fcEndStep = 20,
             onClipId = "angle_mode",
             offClipId = ModeVoiceCatalog.NO_CLIP,
             alertKind = FcAlertKind.VIBRATE,
             alertTiming = FcAlertTiming.S2
         )
-        val info = FcModeInfo(0, 1, 1, 0, 10, 20, "ANGLE")
-        val merged = FcModeRule.mergeFetched(listOf(info), listOf(edited))
+        assertFalse(dragged.isRangeDefault)
+        val info = FcModeInfo(0, 1, 1, 0, 12, 24, "ANGLE")
+        val merged = FcModeRule.mergeFetched(listOf(info), listOf(dragged))
         assertEquals(1, merged.size)
-        // Re-reading FC refreshes the range but keeps the user's alert configuration.
-        assertEquals(10, merged[0].startStep)
-        assertEquals(20, merged[0].endStep)
+        // Re-reading FC keeps the user's dragged range and alert configuration,
+        // while the FC baseline follows the newly read range for 恢复默认.
+        assertEquals(5, merged[0].startStep)
+        assertEquals(15, merged[0].endStep)
+        assertEquals(12, merged[0].fcStartStep)
+        assertEquals(24, merged[0].fcEndStep)
+        assertFalse(merged[0].isRangeDefault)
         assertEquals("angle_mode", merged[0].onClipId)
         assertEquals(ModeVoiceCatalog.NO_CLIP, merged[0].offClipId)
         assertEquals(FcAlertKind.VIBRATE, merged[0].alertKind)
         assertEquals(FcAlertTiming.S2, merged[0].alertTiming)
+
+        val reset = FcModeRule.resetRangesToFc(merged)
+        assertEquals(12, reset[0].startStep)
+        assertEquals(24, reset[0].endStep)
+        assertTrue(reset[0].isRangeDefault)
+    }
+
+    @Test
+    fun mergeFetchedUpdatesUntouchedRangeFromFc() {
+        val untouched = rule(index = 0, name = "ANGLE", aux = 0, start = 10, end = 20, pid = 1)
+        assertTrue(untouched.isRangeDefault)
+        val info = FcModeInfo(0, 1, 1, 0, 12, 24, "ANGLE")
+        val merged = FcModeRule.mergeFetched(listOf(info), listOf(untouched))
+        assertEquals(1, merged.size)
+        assertEquals(12, merged[0].startStep)
+        assertEquals(24, merged[0].endStep)
+        assertEquals(12, merged[0].fcStartStep)
+        assertEquals(24, merged[0].fcEndStep)
+        assertTrue(merged[0].isRangeDefault)
     }
 
     @Test

@@ -165,7 +165,10 @@ On 0 RC forwarding resumes and parameters may be cleared on next monitor entry.
 ### 0x20 GET_PARAM -> 0xA0 PARAM_RESP
 
 Requires AUTH + CONFIG. Request payload: `[device_id u8][field_id u8]`
-(device_id normally `0xEE`).
+(device_id normally `0xEE`). Field `0` is the module's unused root folder and is
+rejected with status 4 (`NOT_FOUND`); valid descriptors are fields
+`1..param_count-1`, where `STATUS.param_count` is the inclusive module field
+count plus one (e.g. `param_count == 41` exposes fields `1..40`).
 
 Response payload starts with `[status u8]`; on status 0 it continues with the
 field descriptor:
@@ -191,16 +194,23 @@ field descriptor:
 | 41 | 4 | float default, f32 LE |
 | 45 | 1 | name length `LN` (0..31) |
 | 46 | LN | name UTF-8 |
-| 46+LN | 1 | unit length `LU` (0..7) |
+| 46+LN | 1 | unit length `LU` (0..16) |
 | 47+LN | LU | unit UTF-8 |
 | 47+LN+LU | 2 | text length `LT`, u16 LE (0..320) |
 | 49+LN+LU | LT | type-specific text UTF-8: select option string with `;` separators, info text, command info, string value, or empty |
 
-The descriptor fits one protocol frame (max ~430 bytes < 502). Signed numeric
-values for int8/int16/int32 are obtained by sign-extending the low 8/16/32 bits
-of `value`; unsigned types use the low bits as-is. Float fields use the float
-fields. Select value is the option index (`value` low byte). Command status is
-`value` low byte (0 idle/ready, 1 running?, values follow existing firmware).
+The descriptor fits one protocol frame (max 416 bytes = 49 fixed + 31 name +
+16 unit + 320 text, well below 502). Signed numeric values for int8/int16/int32
+are obtained by sign-extending the low 8/16/32 bits of `value`; unsigned types
+use the low bits as-is. Float fields use the float fields. Select value is the
+option index (`value` low byte). Command status is `value` low byte (0 idle/ready,
+1 running?, values follow existing firmware).
+
+The `hidden` bit (bit7 of the type byte) is evaluated by the module from the
+current parameter values: fields can become hidden or visible again after a
+write. The firmware keeps field 0 out of the cache/status count and re-reads
+the whole tree after writes (see `WRITE_PARAM`), bumping `params_revision` when
+the refresh completes so clients can re-read descriptors and rebuild the list.
 
 ### 0x21 WRITE_PARAM -> 0xA1 WRITE_RESP
 
@@ -226,17 +236,65 @@ firmware accepts the 4 bytes and the existing `crsf_params_apply_write`/module
 logic handles them. Send the raw float bits in big-endian network order
 (`Float.floatToIntBits` manual byte swap; do not use Java `ByteBuffer` LE for
 this field).
+Field `0` is rejected with status 4 (`NOT_FOUND`), like `GET_PARAM`.
 Response payload: `[status u8]`: 0 QUEUED, 1 AUTH_REQUIRED, 2 NOT_CONFIG,
 3 NOT_LOADED, 4 NOT_FOUND, 5 BAD_VALUE, 6 TX_QUEUE_FULL, 7 BAD_ARGS.
-On success the firmware also applies the echoed value to its local cache only
-when the module confirms (or optionally echoes immediately like the local UI;
-protocol clients should re-read GET_PARAM / params_revision to refresh).
+On success (QUEUED) the firmware immediately applies the echoed value to its
+local cache (the module's later `0x2B` write echo/confirmation overwrites it
+when it arrives) and debounces a full CRSF parameter-tree reload for 800 ms
+after the last successful write while CONFIG stays active and `params_loaded`
+is set. The reload keeps the cache readable and bumps `params_revision` when it
+completes, so clients should re-read `GET_PARAM` / poll `params_revision` (and
+`GET_STATUS`) to pick up updated values, dependent option lists and hidden
+flags. If another write arrives before the deadline, the 800 ms timer restarts.
 
 ### 0x22 RELOAD_PARAMS -> 0xA2 RELOAD_RESP
 
 Requires AUTH + CONFIG. Request empty. Response `[status u8]`: 0 OK,
 1 AUTH_REQUIRED, 2 NOT_CONFIG, 3 FAILED. The firmware clears/reloads the CRSF
-parameter tree; poll `GET_STATUS` / `params_revision`.
+parameter tree (a refresh of an already loaded module keeps the old cache
+readable until each field is overwritten); changes appear in `params_revision`
+once the reload completes. If a parameter load is already in progress the
+request is coalesced into it and still returns `OK` (any pending post-write
+refresh stays armed); `FAILED` means the request could not be queued, e.g. the
+helper is not in settings mode. Poll `GET_STATUS` / `params_revision`.
+
+### 0x23 GET_UID -> 0xA3 GET_UID_RESP
+
+Requires AUTH + CONFIG. Request payload empty (a non-empty payload is ignored
+with no response). Response payload is 8 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status: 0 OK, 1 AUTH_REQUIRED, 2 NOT_CONFIG |
+| 1 | 1 | uid_valid: 1 when bytes 2..7 hold a UID read from the module, 0 otherwise |
+| 2 | 6 | module binding UID (all zero when `uid_valid == 0`) |
+
+The UID is the 6-byte value derived from the module's binding phrase (ELRS
+4.1+). The firmware reads it over CRSF with an MSP-over-CRSF
+`MSP_ELRS_RXTX_CONFIG` (`0x30/0x2D`) request, sub-command `0x00` (UID), and
+caches it until the module link resets. If `uid_valid` is 0, the handler
+triggers that request; clients may poll again after a short delay (the helper
+needs the ELRS receiver link active to reach the endpoint). The phrase itself
+cannot be read back from the module.
+
+### 0x24 SET_BIND_PHRASE -> 0xA4 SET_BIND_PHRASE_RESP
+
+Requires AUTH + CONFIG. Request payload: binding phrase bytes in UTF-8,
+length `0..16` (0 clears the binding phrase). Length > 16 returns `BAD_ARGS`.
+The firmware forwards the bytes with an MSP-over-CRSF `MSP_ELRS_RXTX_CONFIG`
+`MSP_WRITE` (`0x30/0x2D`) request, sub-command `0x01` (BIND_PHRASE); the module
+persists the phrase and schedules a reboot after ~200 ms, so the CRSF link and
+CONFIG mode drop briefly and RC re-binds to receivers using the same phrase.
+ELRS 4.1+ module firmware is required. Response payload `[status u8]`:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | OK | Phrase queued to the module (module will reboot) |
+| 1 | AUTH_REQUIRED | AUTH first |
+| 2 | NOT_CONFIG | CONFIG mode required |
+| 3 | BAD_ARGS | Phrase longer than 16 bytes |
+| 4 | QUEUE_FULL | Firmware could not queue the MSP frame; retry |
 
 ### 0x30 FC_FETCH_START -> 0xB0 FC_FETCH_START_RESP
 
@@ -341,14 +399,14 @@ Payload (little-endian unless noted):
 | 2 | 1 | ELRS status bits: bit0 connected, bit1 armed, bit2 model mismatch |
 | 3 | 1 | reserved (0) |
 | 4 | 4 | uptime ms, u32 LE |
-| 8 | 1 | uplink_rssi1 (dBm magnitude) |
-| 9 | 1 | uplink_rssi2 |
+| 8 | 1 | uplink_rssi1 (positive dBm magnitude; ELRS signed int8 wire value is normalized: raw 0 -> 0, raw >= 128 -> 256-raw, else raw) |
+| 9 | 1 | uplink_rssi2 (same magnitude normalization) |
 | 10 | 1 | uplink_lq (0..100) |
 | 11 | 1 | uplink_snr (i8) |
 | 12 | 1 | active_antenna (0/1) |
 | 13 | 1 | rf_mode (CRSF RF mode index) |
 | 14 | 1 | tx_power (CRSF power index) |
-| 15 | 1 | downlink_rssi |
+| 15 | 1 | downlink_rssi (same magnitude normalization) |
 | 16 | 1 | downlink_lq (0..100) |
 | 17 | 1 | downlink_snr (i8) |
 | 18 | 2 | ELRS pkts_good, u16 LE |
@@ -374,11 +432,21 @@ Payload (little-endian unless noted):
 | 94 | 2 | channel 1 (u16 LE, CRSF raw 172..1811) |
 | ... | ... | channels 2..16, 2 bytes each |
 | 124 | 2 | channel 16 |
-| 126 | 2 | reserved (0) |
+| 126 | 1 | RX Model ID: 0..254 = receiver `Model Id` parameter, `0xFE` = Off, `0xFF` = unknown/not read yet |
+| 127 | 1 | reserved (0) |
 
 Total payload: 128 bytes. `mode`/`elrs_flags` reflect the current state; if the
 corresponding valid flag is clear the numeric fields are still present but must
 be treated as stale by the app.
+
+`rx_model_id` (byte 126) is the receiver's CRSF parameter `Model Id` string
+(`"0".."254"` or `"Off"`), read over the air by the helper only while it owns
+settings/CONFIG mode: it sends a directed CRSF ping to the RX address `0xEC`,
+reads the device-info field count, requests field `fldcnt - 1` (`Model Id` is
+registered immediately before `Version`), and retries up to 3 times with a 15 s
+refresh period. The last successfully read value is kept across settings/link
+transitions so monitor-mode telemetry can report it when ELRS status bit2
+(model mismatch) is set; it reads `0xFF` until the first successful read.
 
 ## Firmware integration constraints
 
@@ -415,22 +483,28 @@ Clips are fixed recorded/generated audio; the app never uses Android TTS.
 ### FC mode announcement clips
 
 The app also bundles per-mode mode-only and on/off clips in Chinese and English
-for the channel-mode feature (`raw/mode_<zh|en>_<key>.wav` mode name without
+for the channel-mode feature (27 modes plus generic on/off; `raw/mode_<zh|en>_<key>.wav` mode name without
 on/off suffix, `raw/mode_<zh|en>_<key>_<on|off>.wav`, plus generic
-`raw/mode_<zh|en>_<on|off>.wav`; 160 files). They are derived offline from the
+`raw/mode_<zh|en>_<on|off>.wav`; 166 files). They are derived offline from the
 EdgeTX v2.12.3 SD-card sound packs (`EdgeTX/edgetx-sdcard-sounds`, GPL-2.0;
 source clips are 16 kHz mono 16-bit WAV). For most modes the mode-only clip is
 the base mode clip and the on/off clips concatenate it with an 80 ms gap and the
 pack's `on`/`off` clip. ARM uses `armed`/`disarm` for on/off and `armed` for
 mode-only; TURTLE uses `turton`/`turtof` for on/off, with mode-only
-`SCRIPTS/YAAPU/turtle` (English) / `crfact` (Chinese). Mode names not in the
-catalog fall back to the generic on/off clips (and to no audio for the mode-only
-preset) and can be remapped by the user. Generator:
+`SCRIPTS/YAAPU/turtle` (English) / `crfact` (Chinese). PREARM has no bare clip in
+the EdgeTX packs, so all three files use `preact.wav` (“pre-arm active” /
+“激活预解锁”) for mode-only and on, and the pack's `off.wav` for off. Mode names
+not in the catalog fall back to the generic on/off clips (and to no audio for
+the mode-only preset) and can be remapped by the user. Generator:
 `tools/audio/build_mode_clips.py`. The app lets the user choose the voice
-language (中文/English), pick each mode's alert modality (语音 / 振动) and timing
-preset (1x..5x repeat count or 1s..5s duration window) inline without locking the
-configuration, drag the orange range bar endpoints or whole segment (25 µs snap,
-900..2100 µs; edits are stored locally and not written back to the FC, while a
-new FC read refreshes the ranges and keeps per-mode alert settings), or use the
-two quick preset buttons (“仅模式” / “模式开/关”) to batch-set only the clip
-choices without locking per-mode selectors.
+language (中文/English), pick each mode's alert modality (语音 / 振动), timing
+preset (1x..5x repeat count or 1s..5s duration window) and alert style
+(仅模式 / 模式开/关, positioned after the modality and timing selectors)
+inline without locking the configuration, drag the orange range bar endpoints or
+whole segment (25 µs snap, 900..2100 µs; edits are stored locally and not
+written back to the FC, while a new FC read refreshes the ranges and keeps
+per-mode alert settings), or use the three quick buttons: “仅模式” / “模式开/关”
+batch-set each rule's style and clips without locking per-mode selectors (each
+rule's style selector can override it afterwards), and “恢复默认” is a one-shot
+button that restores every rule's draggable start/end range to the values read
+from the FC (other per-mode settings are untouched).

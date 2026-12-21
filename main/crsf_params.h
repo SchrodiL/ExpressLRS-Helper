@@ -82,7 +82,7 @@ typedef struct {
 	uint8_t decimals;
 	int32_t step;
 
-	char unit[8];
+	char unit[16];
 
 	// Type-specific payload. A field has exactly one type (SELECT options,
 	// INFO text, COMMAND state, numeric/FLOAT values or STRING text), so

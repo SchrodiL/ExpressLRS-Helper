@@ -17,17 +17,15 @@
         android:paddingRight="14dp"
         android:paddingBottom="22dp">
 
-        <!-- Header -->
+        <!-- Header: full-width title (alert/threshold buttons live in the telemetry card) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:orientation="vertical">
 
             <LinearLayout
-                android:layout_width="0dp"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
                 android:orientation="vertical">
 
                 <TextView
@@ -46,28 +44,13 @@
                     android:textSize="22sp" />
 
                 <TextView
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="1dp"
                     android:text="BLE 遥测 · 参数配置 · 语音告警"
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
             </LinearLayout>
-
-            <Button
-                android:id="@+id/btnMute"
-                style="@style/BtnGhostSmall"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="告警 开" />
-
-            <Button
-                android:id="@+id/btnSettings"
-                style="@style/BtnGhostSmall"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:text="阈值" />
         </LinearLayout>
 
         <include layout="@layout/section_connection" />
