@@ -21,7 +21,9 @@
  */
 
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, relative, sep } from 'node:path';
+import { parseFirmwareManifest } from '../simulator/js/firmware.js';
 
 const dir = process.argv[2] || '.';
 const problems = [];
@@ -105,6 +107,10 @@ const loadable = allFiles.filter((file) => {
     if (NOT_SHIPPED.has(file)) return false;
     if (isDocumentation(file)) return false;
     if (NOT_AN_ASSET.test(file)) return false;
+    // firmware/ is a release payload staged in CI, not a static shell asset.
+    // The worker adds firmware/manifest.json and every image it names during
+    // install; the manifest is validated separately below.
+    if (file.startsWith('firmware/')) return false;
     if (file === 'sw.js') return false; // the worker is fetched by the browser, not precached
     return LOADABLE.test(file);
 });
@@ -248,6 +254,38 @@ if (!existsSync(manifestPath)) {
             if (!existsSync(join(dir, icon.src))) fail(`manifest icon missing: ${icon.src}`);
         }
         note(`manifest ok ("${manifest.name}", ${icons.length} icons)`);
+    }
+}
+
+/* --------------------------------------------------- 5. firmware payload */
+
+// CI stages firmware/ (manifest.json + part images) before deploy. Local
+// checkouts have no firmware folder; the editor still installs offline.
+const firmwareManifestPath = join(dir, 'firmware', 'manifest.json');
+if (!existsSync(firmwareManifestPath)) {
+    note('no firmware image staged (CI builds it before deploy)');
+} else {
+    try {
+        const manifest = parseFirmwareManifest(readFileSync(firmwareManifestPath, 'utf8'));
+        for (const part of manifest.parts) {
+            const partPath = join(dir, 'firmware', part.path);
+            if (!existsSync(partPath)) {
+                fail(`firmware manifest references missing file: firmware/${part.path}`);
+                continue;
+            }
+            const bytes = readFileSync(partPath);
+            if (bytes.length !== part.size) {
+                fail(`firmware/${part.path} is ${bytes.length} bytes, manifest says ${part.size}`);
+                continue;
+            }
+            const digest = createHash('sha256').update(bytes).digest('hex');
+            if (digest !== part.sha256) {
+                fail(`firmware/${part.path} sha256 does not match the manifest`);
+            }
+        }
+        note(`firmware manifest ok (${manifest.parts.length} parts, version ${manifest.version})`);
+    } catch (error) {
+        fail(`firmware manifest invalid: ${error.message}`);
     }
 }
 

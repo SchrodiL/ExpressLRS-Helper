@@ -79,6 +79,8 @@ const elements = {
 
 if (androidHost) {
   if (elements.flashBtn) elements.flashBtn.hidden = true;
+  const flasherLink = byId('flasherLink');
+  if (flasherLink) flasherLink.hidden = true;
   if (elements.exportBtn) {
     elements.exportBtn.classList.remove('secondary');
     elements.exportBtn.classList.add('primary');

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Firmware flasher</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#04080d">
+  <meta name="description" content="Install or update the ELRS Helper firmware over USB from the browser.">
+  <link rel="icon" href="icons/icon-192.png" sizes="192x192">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1 data-i18n="flashTitle">Firmware flasher</h1>
+      <p class="subtitle" data-i18n="flashSubtitle">Install or update the ELRS Helper firmware over USB.</p>
+    </div>
+    <nav class="topbar-nav" data-i18n-aria="editorNav" aria-label="Editor">
+      <a class="nav-link" href="./" data-i18n="editorLink">Theme editor</a>
+    </nav>
+  </header>
+
+  <main class="flasher-layout">
+    <section class="panel flasher-panel">
+      <h2 data-i18n="firmwareHeading">Firmware image</h2>
+      <p id="fwStatus" class="flasher-status muted" role="status" aria-live="polite"></p>
+
+      <dl id="fwFacts" class="fw-facts" hidden>
+        <div>
+          <dt data-i18n="firmwareVersion">Version</dt>
+          <dd id="fwVersion"></dd>
+        </div>
+        <div>
+          <dt data-i18n="firmwareTarget">Target</dt>
+          <dd id="fwChip"></dd>
+        </div>
+        <div>
+          <dt data-i18n="firmwareFlash">Flash</dt>
+          <dd id="fwFlash"></dd>
+        </div>
+      </dl>
+
+      <table id="fwParts" class="fw-parts" hidden>
+        <thead>
+          <tr>
+            <th data-i18n="partName">Image</th>
+            <th data-i18n="partOffset">Offset</th>
+            <th data-i18n="partSize">Size</th>
+          </tr>
+        </thead>
+        <tbody id="fwPartsBody"></tbody>
+      </table>
+
+      <p id="fwNoSerial" class="warn" data-i18n="flashNoSerial" hidden>WebSerial is unavailable. Use Chrome or Edge on a desktop, and open the page over https or localhost.</p>
+
+      <div class="flasher-actions">
+        <button id="flashFirmwareBtn" type="button" class="primary" data-i18n="flashFirmware" disabled>Install firmware</button>
+        <span id="flashPercent" class="flasher-percent" hidden>0%</span>
+      </div>
+
+      <div id="fwProgressTrack" class="fw-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+        <div id="fwProgressFill" class="fw-progress-fill"></div>
+      </div>
+
+      <pre id="flashLog" class="flasher-log" aria-label="Log" hidden></pre>
+    </section>
+
+    <section class="panel flasher-help">
+      <h2 data-i18n="flashSteps">How to flash</h2>
+      <ol class="flash-steps">
+        <li data-i18n="flashStep1">Connect the board with a USB data cable.</li>
+        <li data-i18n="flashStep2">Click Install firmware and select the serial port.</li>
+        <li data-i18n="flashStep3">Keep the cable connected until the board restarts.</li>
+      </ol>
+      <p class="muted" data-i18n="flashNotes">This writes the bootloader, partition table and application. Theme assets and saved settings stay in place.</p>
+      <p class="muted" data-i18n="flashThemeHint">After the update, open the Theme editor to change the theme.</p>
+    </section>
+  </main>
+
+  <footer class="bottom">
+    <p class="muted flasher-footer" data-i18n="flashOfflineNote">The firmware image is served from this site and stays available offline after the first load.</p>
+    <div class="lang" role="group" data-i18n-aria="language" aria-label="Language">
+      <button type="button" class="lang-btn" data-lang="zh">中文</button>
+      <button type="button" class="lang-btn" data-lang="en">EN</button>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <div id="bootFallback" class="boot-fallback" hidden>
+    <h2>Could not load the flasher / 无法加载烧写页面</h2>
+    <p>Browsers block ES modules on <code>file://</code> URLs. Serve this folder with a local web server:</p>
+    <pre>cd tools/simulator
+python -m http.server 8000</pre>
+    <p>Open <code>http://localhost:8000/flash.html</code> in Chrome or Edge.</p>
+  </div>
+
+  <script>
+    window.setTimeout(function () {
+      if (!window.__flasherReady) {
+        var node = document.getElementById('bootFallback');
+        if (node) node.hidden = false;
+      }
+    }, 1500);
+  </script>
+  <script type="module" src="js/flasher.js"></script>
+</body>
+</html>

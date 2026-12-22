@@ -74,9 +74,36 @@ npx --yes serve -l 8000
 - 左侧页面缩略图由真实固件逐页抓取，与中间模拟画面一致；五向按钮为 10 px 圆角矩形，预览框不再向下投影到“上”按钮。
 - App 内不包含烧写功能；需要直接刷写 `assets` 分区时仍使用网页/PWA 版下方描述的 WebSerial 烧写。
 
+## 固件网页烧写（`flash.html`）
+
+整机固件可以在浏览器里通过 USB 烧写，入口是 `flash.html`（编辑器右上角“安装固件”）。CI 在发布 Pages 前用 `espressif/idf:v6.0` 构建当前提交的固件，并把 `bootloader.bin`、`partition-table.bin`、`ota_data_initial.bin`、`elrshelper.bin` 和带 SHA-256 的 `manifest.json` 放到 `tools/simulator/firmware/`（该目录不入库，见 `.gitignore`）。
+
+页面读取 `firmware/manifest.json`，逐项校验大小和 SHA-256 后经 WebSerial 写入：
+
+| 偏移 | 镜像 |
+|---|---|
+| `0x0` | `bootloader.bin` |
+| `0x8000` | `partition-table.bin` |
+| `0xf000` | `ota_data_initial.bin` |
+| `0x20000` | `elrshelper.bin` |
+
+`eraseAll` 保持关闭：只擦写这四个区域，`0x360000` 起的主题素材分区和 `0x9000` 的 NVS 设置不被清除。清单只接受这四个固定偏移与文件名，单个镜像也不得越过所在分区；浏览器端和 `check-shell.mjs` 都会再次校验。连接后会拒绝非 ESP32-C3 系列芯片（接受 esptool 报告的 `ESP32-C3`、`ESP8685`、`ESP8686`）。
+
+Service Worker 安装时如果发现 `firmware/manifest.json`，会把清单和所有镜像一起预缓存，所以装成 PWA 后离线也能烧写；若固件镜像下载失败只跳过固件预缓存，不会阻塞编辑器离线安装。在线运行时 `firmware/` 请求走 network-first 并刷新缓存，新部署的固件在下一次加载立即生效，离线时才回退到缓存。本地没有 `firmware/` 目录时跳过。
+
+本地预览：
+
+```powershell
+idf.py build
+node tools/flasher/pack-firmware.mjs
+cd tools/simulator
+python -m http.server 8000
+# 打开 http://localhost:8000/flash.html
+```
+
 ## 烧写
 
-以下 WebSerial 烧写仅用于网页 / PWA 版。
+以下 WebSerial 烧写仅用于网页 / PWA 版的素材分区。
 
 1. USB 接上设备的 D−/D+（H1 第 7/8 孔）并给板子供电
 2. 点 **烧写**，在弹窗里选串口
@@ -166,16 +193,17 @@ powershell -File tools/tests/browser-smoke.ps1
 | `pwa-cache-isolation.mjs` | 清理缓存时不误删同源下其它应用的数据 |
 | `html-freshness-control.mjs` | 部署能到达 `index.html` 本身，不只是 JS 模块；带"无服务工作线程"的对照 |
 
-`check-shell.mjs` 是静态检查，`check-shell.mutations.mjs` 证明它确实会拒绝坏情况（20 个变异样本，缺文件、漏预缓存、七种远程加载、清单非法）。
+`check-shell.mjs` 是静态检查，`check-shell.mutations.mjs` 证明它确实会拒绝坏情况（42 个变异样本，缺文件、漏预缓存、各类远程加载、清单非法，以及固件清单缺镜像、哈希不符、偏移落入 NVS 或追加额外镜像）。
 
 ## 发布
 
-推送到 `main` 且改动落在 `tools/simulator/**` 时，`.github/workflows/pages.yml` 会把该目录发布到 GitHub Pages。
+推送到 `main` 且改动落在 `tools/simulator/**`、`tools/flasher/**`、固件源码或工作流本身时，`.github/workflows/pages.yml` 会构建固件并把 `tools/simulator` 发布到 GitHub Pages。`tools/tests/flasher-live.mjs` 用临时的假固件镜像和桩串口验证烧写页、预缓存、部署新固件后立即刷新、离线加载及损坏固件不阻塞编辑器离线安装（不需要真实硬件）。
 
-工作流有两条前置检查，任何一条失败都不会发布：
+工作流的前置检查，任何一条失败都不会发布：
 
 1. `sw.js` 的预缓存清单里每个文件都必须存在（防止改名后出现"半个离线应用"）
 2. 页面和脚本不得引用任何远程 URL（否则断网即废）
+3. 暂存了 `firmware/manifest.json` 时，清单合法、只包含固定的四个分区区间且每个镜像存在、大小和 SHA-256 一致
 
 **首次发布前需要仓库所有者在 Settings → Pages 里把 Source 设为 "GitHub Actions"**，否则工作流会因 Pages 未启用而失败（`configure-pages` 默认不会自动开启，而自动开启需要一个有 Pages 写权限的 PAT，不能用 `GITHUB_TOKEN`）。
 
