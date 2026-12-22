@@ -54,7 +54,7 @@
      | `UINT8` / `INT8` | 数值对话框（整数） | 1 字节，范围校验 |
      | `UINT16` / `INT16` | 数值对话框（整数） | 2 字节 **大端**，范围校验 |
      | `UINT32` / `INT32` | 数值对话框（整数，支持 0..4294967295） | 4 字节 **大端**，范围校验 |
-     | `FLOAT` | 小数对话框（`.` 或 `,`） | 4 字节 **大端** IEEE-754 原始位（`Float.floatToIntBits` 手动字节序） |
+     | `FLOAT` | 小数对话框（`.` 或 `,`） | 4 字节 **大端** 有符号 int32 定点数（`round(value × 10^decimals)`，与 CRSF FLOAT 一致） |
      | `STRING` | 文本对话框 | UTF-8 字节 + 结尾 `0x00`（总长 ≤ `min(string_max_len, 57)` 字节，中文每字 3 字节） |
      | `COMMAND` | “执行”按钮 + 二次确认 | 单字节 `0x04` |
    - 范围校验：整数 = CRSF 类型范围 ∩ 描述符 `min..max`（`min == max == 0` 或无效区间视为未提供范围，回退到类型范围；`UINT32` 的 min/max 按 32 位位模式解释，如 `max = -1` → `4294967295`）。FLOAT 仅在 `float_min..float_max` 有效（非 NaN/Inf、`min <= max` 且不同时为 0）时校验，始终拒绝 NaN/Inf。
@@ -66,7 +66,7 @@
 
 5. **固定语音告警（无 TTS、无网络）**
    - 10 个固定告警 WAV 由 `../shared/voice/raw/` 母版经过 `tools/audio/build_fixed_clips.py` 离线处理生成到 `app/src/main/res/raw/`（16 kHz 单声道 16-bit PCM，`aapt` 不压缩存储）：`tools/audio/voice_dsp.py` 施加 +6 dB 增益和 4 ms look-ahead 峰值限制器（0.985 满幅上限，峰值样本 32275），在不削波的前提下尽量把 SoundPool 1.0 最大播放音量拉高一倍。`shared/voice/raw/` 母版保持未增强。
-   - `VoicePlayer`：`SoundPool`（`maxStreams = 1`）启动时预加载 10 个音频并解析 WAV `data/byteRate` 计算时长；`AudioAttributes(USAGE_MEDIA, CONTENT_TYPE_SPEECH)`；播放前请求 `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`（API 26+ `AudioFocusRequest`），播放结束或丢失焦点时放弃焦点/停止。
+   - `VoicePlayer`：`SoundPool`（`maxStreams = 1`）启动时预加载 10 个音频，语言模式音频在后台线程预加载；时长通过流式读取 WAV 头部（`fmt `/`data` chunk，不读完整文件）计算；`AudioAttributes(USAGE_MEDIA, CONTENT_TYPE_SPEECH)`；播放前请求 `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`（API 26+ `AudioFocusRequest`），播放结束或丢失焦点时放弃焦点/停止。
    - 同一时间只播一个音频；更高优先级的新告警会打断正在播放的低优先级告警；否则按优先级排队（同级先进先出、同音频去重）；排队的告警在播放前若条件已恢复则丢弃。
    - 静音开关（实时遥测卡片右上角按钮，持久化到 SharedPreferences）立即停止当前音频并丢弃队列，同时屏蔽新的语音（包括配置进入/退出提示音）。
    - 阈值设置对话框（`阈值` 按钮）：低 LQ 阈值（默认 70%）、低 RSSI 阈值（输入负数 dBm，默认 -90 dBm）、低电量单芯电压（默认 3.70 V）、严重低电量单芯电压（默认 3.50 V）；已移除低电量/严重低电量百分比阈值。所有告警共用一组重复设置：`持续` 时可设置播报间隔（1–120 s，默认 10 s），条件持续期间按间隔重复播报；`单次` 时可设置播报次数（1–10 次，默认 1），每次触发由 `VoicePlayer` 连续播放指定次数，之后保持静默直到条件恢复再次触发。带输入校验与“恢复默认”，保存到 `elrs_helper_prefs` 并立即应用到正在运行的 `AlertEngine`。

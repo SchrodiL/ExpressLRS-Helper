@@ -386,7 +386,7 @@ static void load_inav_box_names(void)
 static bool handle_box_names(const uint8_t *data, uint16_t len)
 {
     uint8_t added = 0;
-    uint16_t names_seen = 0;
+    uint16_t entry_index = 0;
     size_t start = 0;
 
     for (size_t i = 0; i <= len; i++) {
@@ -395,14 +395,18 @@ static bool handle_box_names(const uint8_t *data, uint16_t len)
             continue;
         }
         const size_t name_len = i - start;
-        if (name_len > 0) {
-            if (names_seen < s_page_id_count) {
-                if (add_box(s_page_ids[names_seen], (const char *)&data[start],
+        // Count every ';'-delimited entry, including empty ones, so names stay
+        // aligned with the BOXIDS list. A terminator at end-of-buffer after a
+        // trailing ';' is not an extra entry.
+        const bool is_entry = (i > start) || (i < len && data[i] == ';');
+        if (is_entry) {
+            if (name_len > 0 && entry_index < s_page_id_count) {
+                if (add_box(s_page_ids[entry_index], (const char *)&data[start],
                             name_len)) {
                     added++;
                 }
             }
-            names_seen++;
+            entry_index++;
         }
         if (i < len && data[i] == '\0') {
             break;
@@ -410,8 +414,10 @@ static bool handle_box_names(const uint8_t *data, uint16_t len)
         start = i + 1;
     }
 
+    // Paging progress is detected by added boxes: an older BF that ignores the
+    // page byte returns the same names again, so added stays 0 and we stop.
     if (is_bf_variant() && s_box_page < FC_MSP_MAX_BOX_PAGES &&
-        added > 0 && s_page_id_count >= 32 && names_seen >= 32) {
+        added > 0 && s_page_id_count >= 32) {
         s_box_page++;
         s_step = STEP_BOXIDS;
         schedule_request();
@@ -507,9 +513,10 @@ static void complete_response(void)
 
 void fc_msp_reset(void)
 {
+    // Only clear the counters/status here. s_modes and s_boxes are rewritten
+    // through their counts as responses arrive; zeroing ~5.7 KB of them under
+    // the driver's spinlock would stall the telemetry/forwarding path.
     memset(&s_status, 0, sizeof(s_status));
-    memset(s_modes, 0, sizeof(s_modes));
-    memset(s_boxes, 0, sizeof(s_boxes));
     s_box_count = 0;
     s_step = STEP_FC_VARIANT;
     s_box_page = 0;

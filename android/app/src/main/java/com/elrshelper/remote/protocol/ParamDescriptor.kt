@@ -270,8 +270,9 @@ object ParamCodec {
     }
 
     /**
-     * Encode a FLOAT value as 4 bytes big-endian IEEE-754 raw bits
-     * (Float.floatToIntBits, manual byte order; never ByteBuffer LE).
+     * Encode a FLOAT value in CRSF wire format: a big-endian signed int32
+     * fixed-point integer scaled by 10^decimals (the module divides it back
+     * by the same scale). Throws IllegalArgumentException when out of range.
      */
     fun encodeFloat(descriptor: ParamDescriptor, value: Float): ByteArray {
         require(descriptor.type == ParamType.FLOAT) { "字段不是 FLOAT 类型" }
@@ -282,16 +283,16 @@ object ParamCodec {
                 "数值超出范围 (${formatFloat(range.start, descriptor.decimals)} ~ ${formatFloat(range.endInclusive, descriptor.decimals)})"
             }
         }
-        return encodeFloatBits(value)
-    }
-
-    fun encodeFloatBits(value: Float): ByteArray {
-        val bits = java.lang.Float.floatToIntBits(value)
+        val decimals = descriptor.decimals.coerceIn(0, 9)
+        var scale = 1L
+        repeat(decimals) { scale *= 10L }
+        val scaled = Math.round(value.toDouble() * scale.toDouble())
+        require(scaled in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) { "数值超出可编码范围" }
         return byteArrayOf(
-            ((bits ushr 24) and 0xFF).toByte(),
-            ((bits ushr 16) and 0xFF).toByte(),
-            ((bits ushr 8) and 0xFF).toByte(),
-            (bits and 0xFF).toByte()
+            ((scaled ushr 24) and 0xFF).toByte(),
+            ((scaled ushr 16) and 0xFF).toByte(),
+            ((scaled ushr 8) and 0xFF).toByte(),
+            (scaled and 0xFF).toByte()
         )
     }
 

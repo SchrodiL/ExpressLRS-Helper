@@ -4824,11 +4824,12 @@ static void quick_save(void)
             // confirm a change and push it in one go
             const int16_t send = find_param_by_name_type("SEND VTX",
                                                          PARAM_FIELD_COMMAND);
+            bool sent_vtx = true;
             if (send >= 0) {
                 uint8_t go = 4;   // lcsConfirmed
-                (void)crsf_driver_write_param(MODULE_ID, (uint8_t)send, &go, 1);
+                sent_vtx = crsf_driver_write_param(MODULE_ID, (uint8_t)send, &go, 1);
             }
-            toast("SENT");
+            toast(sent_vtx ? "SENT" : "TX QUEUE FULL");
         } else {
             toast("SAVED");
         }
@@ -6408,9 +6409,10 @@ static uint8_t profile_field_len(uint8_t type)
         return 2;
     case PARAM_FIELD_UINT32:
     case PARAM_FIELD_INT32:
+    case PARAM_FIELD_FLOAT:
+        // FLOAT is a big-endian int32 fixed-point value on the wire, the same
+        // representation kept in field->value, so it can be stored verbatim.
         return 4;
-    // FLOAT is skipped: the cache keeps a scaled integer while the wire
-    // format is IEEE-754, so a raw copy would corrupt the value.
     default:
         return 0;
     }
@@ -7396,6 +7398,7 @@ static bool profile_decode_value(uint8_t type, const uint8_t *v, uint8_t len,
         *out = (int64_t)(uint32_t)be32;
         return true;
     case PARAM_FIELD_INT32:
+    case PARAM_FIELD_FLOAT:
         if (len < 4) {
             return false;
         }
@@ -7441,6 +7444,7 @@ static bool profile_value_in_range(uint8_t type, const uint8_t *v, uint8_t len,
         x = (int64_t)(uint32_t)be32;
         break;
     case PARAM_FIELD_INT32:
+    case PARAM_FIELD_FLOAT:
         if (len < 4) {
             return false;
         }

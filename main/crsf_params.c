@@ -950,6 +950,33 @@ bool crsf_params_is_loaded(uint8_t device_id)
 	return loaded;
 }
 
+bool crsf_params_mark_loaded(uint8_t device_id)
+{
+	crsf_param_device_t *device = NULL;
+	for (size_t i = 0; i < g_param_device_count; i++) {
+		if (g_param_devices[i].device_id == device_id) {
+			device = &g_param_devices[i];
+			break;
+		}
+	}
+	if (!device) {
+		return false;
+	}
+	bool newly_loaded = false;
+	portENTER_CRITICAL(&s_params_lock);
+	// param_count > 1 means at least one real field (id >= 1) was parsed.
+	if (!device->loaded && device->param_count > 1) {
+		device->loaded = true;
+		g_params_revision++;
+		newly_loaded = true;
+	}
+	portEXIT_CRITICAL(&s_params_lock);
+	if (newly_loaded && g_loaded_cb) {
+		g_loaded_cb(device_id);
+	}
+	return newly_loaded;
+}
+
 static uint32_t crsf_params_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |

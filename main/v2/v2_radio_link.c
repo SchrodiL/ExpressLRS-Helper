@@ -63,6 +63,7 @@ static size_t s_prepared_syms = 0;
 static TaskHandle_t s_owner = NULL;
 static portMUX_TYPE s_rx_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_rx_enabled = false;
+static bool s_rx_armed = false;
 static volatile bool s_rx_done = false;
 static volatile uint32_t s_rx_num_symbols = 0;
 static volatile int64_t s_rx_done_us = 0;
@@ -114,6 +115,7 @@ static bool IRAM_ATTR radio_rx_done_cb(rmt_channel_handle_t chan,
 static esp_err_t arm_rx(void)
 {
     esp_err_t err = rmt_receive(s_rx_chan, s_rx_buf, sizeof(s_rx_buf), &s_recv_cfg);
+    s_rx_armed = (err == ESP_OK);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "rmt_receive: %s", esp_err_to_name(err));
     }
@@ -388,6 +390,7 @@ esp_err_t v2_radio_link_init(void)
     }
     s_rx_enabled = true;
     s_rx_done = false;
+    s_rx_armed = false;
     err = arm_rx();
     if (err != ESP_OK) {
         return err;
@@ -402,6 +405,18 @@ esp_err_t v2_radio_link_init(void)
 bool v2_radio_link_poll_rx(uint8_t out[64], size_t *out_len, int64_t *done_us)
 {
     if (!s_inited) {
+        return false;
+    }
+    // A failed arm or enable must not leave RX dead: retry it independently of
+    // the done event (a failed rmt_receive never produces one).
+    if (!s_rx_enabled) {
+        if (rmt_enable(s_rx_chan) != ESP_OK) {
+            return false;
+        }
+        s_rx_enabled = true;
+        s_rx_armed = false;
+    }
+    if (!s_rx_armed && arm_rx() != ESP_OK) {
         return false;
     }
     size_t nsym;
@@ -428,8 +443,8 @@ bool v2_radio_link_poll_rx(uint8_t out[64], size_t *out_len, int64_t *done_us)
         }
     }
     // After a done event the channel is back in the ENABLE state, so the
-    // next job can be queued directly. Re-arming whenever the channel is
-    // enabled also recovers from a failed arm on the previous poll.
+    // next job can be queued directly. If this arm fails, s_rx_armed stays
+    // false and the next poll retries it at the top of this function.
     if (s_rx_enabled) {
         (void)arm_rx();
     }
@@ -475,6 +490,7 @@ bool v2_radio_link_send_prepared(void)
             return false;
         }
         s_rx_enabled = false;
+        s_rx_armed = false;
     }
     portENTER_CRITICAL(&s_rx_lock);
     s_rx_done = false;
@@ -517,6 +533,7 @@ bool v2_radio_link_send_prepared(void)
         portENTER_CRITICAL(&s_rx_lock);
         s_rx_done = false;
         portEXIT_CRITICAL(&s_rx_lock);
+        s_rx_armed = false;
         (void)arm_rx();
     }
     return ok;

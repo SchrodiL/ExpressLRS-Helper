@@ -670,9 +670,74 @@ static void test_fc_msp_timeouts_and_errors(void)
     TEST_ASSERT(st.state == FC_MSP_STATE_FAILED);
 }
 
+static void test_fc_msp_boxnames_empty_entry(void)
+{
+    fc_msp_reset();
+    TEST_ASSERT(fc_msp_begin(0));
+    expect_request(FC_MSP_CMD_FC_VARIANT, NULL, 0, 0);
+    send_msp_simple(FC_MSP_CMD_FC_VARIANT, (const uint8_t *)"BTFL", 4, 1);
+    expect_request(FC_MSP_CMD_API_VERSION, NULL, 0, 2);
+    const uint8_t api[3] = { 1, 1, 46 };
+    send_msp_simple(FC_MSP_CMD_API_VERSION, api, 3, 3);
+    expect_request(FC_MSP_CMD_FC_VERSION, NULL, 0, 4);
+    const uint8_t fw[3] = { 4, 5, 5 };
+    send_msp_simple(FC_MSP_CMD_FC_VERSION, fw, 3, 5);
+    expect_request(FC_MSP_CMD_RX_MAP, NULL, 0, 6);
+    send_msp_simple(FC_MSP_CMD_RX_MAP, (const uint8_t *)"AETR1234", 8, 7);
+
+    uint8_t ids[32];
+    for (uint8_t i = 0; i < 32; i++) {
+        ids[i] = i;
+    }
+    expect_request(FC_MSP_CMD_BOXIDS, NULL, 0, 10);
+    send_msp_simple(FC_MSP_CMD_BOXIDS, ids, 32, 11);
+
+    /* 32 entries with empty names at index 1 and the trailing entry. */
+    char names[256];
+    size_t noff = 0;
+    for (int i = 0; i < 32; i++) {
+        if (i > 0) {
+            names[noff++] = ';';
+        }
+        if (i == 1 || i == 31) {
+            continue;
+        }
+        const int w = snprintf(names + noff, sizeof(names) - noff, "B%d", i);
+        TEST_ASSERT(w > 0 && (size_t)w < sizeof(names) - noff);
+        noff += (size_t)w;
+    }
+    expect_request(FC_MSP_CMD_BOXNAMES, NULL, 0, 12);
+    send_msp_chunked(FC_MSP_CMD_BOXNAMES, (const uint8_t *)names, noff, 13);
+
+    /* Page 0 still holds 32 entries even with empty names. */
+    const uint8_t page1[1] = { 1 };
+    expect_request(FC_MSP_CMD_BOXIDS, page1, 1, 14);
+    const uint8_t ids1[2] = { 32, 33 };
+    send_msp_simple(FC_MSP_CMD_BOXIDS, ids1, sizeof(ids1), 15);
+    expect_request(FC_MSP_CMD_BOXNAMES, page1, 1, 16);
+    send_msp_simple(FC_MSP_CMD_BOXNAMES, (const uint8_t *)"POSHOLD;RTH", 11, 17);
+
+    expect_request(FC_MSP_CMD_MODE_RANGES, NULL, 0, 18);
+    const uint8_t ranges[12] = {
+        0, 0, 10, 30,    /* id 0 -> B0 */
+        2, 0, 10, 30,    /* id 2 -> B2 (entry index stays aligned after the gap) */
+        32, 1, 5, 20,    /* page 1 -> POSHOLD */
+    };
+    send_msp_simple(FC_MSP_CMD_MODE_RANGES, ranges, sizeof(ranges), 19);
+    fc_msp_status_t st;
+    fc_msp_get_status(&st);
+    TEST_ASSERT(st.state == FC_MSP_STATE_DONE);
+    TEST_ASSERT(st.mode_count == 3);
+    fc_msp_mode_t m;
+    TEST_ASSERT(fc_msp_get_mode(0, &m) && strcmp(m.name, "B0") == 0);
+    TEST_ASSERT(fc_msp_get_mode(1, &m) && strcmp(m.name, "B2") == 0);
+    TEST_ASSERT(fc_msp_get_mode(2, &m) && strcmp(m.name, "POSHOLD") == 0);
+}
+
 void test_fc_msp(void)
 {
     test_fc_msp_bf_fetch();
+    test_fc_msp_boxnames_empty_entry();
     test_fc_msp_paging_duplicate_stops();
     test_fc_msp_paging_timeout_falls_back();
     test_fc_msp_paging_error_falls_back();

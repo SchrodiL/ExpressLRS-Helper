@@ -263,14 +263,11 @@ Value bytes are passed to the existing CRSF parameter write path unchanged:
   for COMMAND fields, matching the local UI)
 - UINT16/INT16: 2 bytes **big-endian**
 - UINT32/INT32: 4 bytes **big-endian**
-- FLOAT: 4 bytes IEEE-754 **big-endian** (raw float bits; see note below)
+- FLOAT: 4 bytes **big-endian** signed int32 fixed-point; the wire integer is
+  `round(value * 10^decimals)` using the descriptor's `decimals` byte (the
+  module divides by the same scale). This matches the CRSF FLOAT format. The
+  descriptor's own `float value/min/max/default` fields remain IEEE-754 f32 LE.
 - STRING: UTF-8 bytes, may include trailing NUL; max 57 bytes including NUL
-
-Note for FLOAT: the current CRSF UI sends `edit_raw` big-endian 4 bytes; the
-firmware accepts the 4 bytes and the existing `crsf_params_apply_write`/module
-logic handles them. Send the raw float bits in big-endian network order
-(`Float.floatToIntBits` manual byte swap; do not use Java `ByteBuffer` LE for
-this field).
 Field `0` is rejected with status 4 (`NOT_FOUND`), like `GET_PARAM`.
 Response payload: `[status u8]`: 0 QUEUED, 1 AUTH_REQUIRED, 2 NOT_CONFIG,
 3 NOT_LOADED, 4 NOT_FOUND, 5 BAD_VALUE, 6 TX_QUEUE_FULL, 7 BAD_ARGS.
@@ -367,9 +364,10 @@ the ELRS Helper board in NVS namespace `profiles` (`p0`, `p1`, `p2`) and are
 the same slots used by the physical UI's Profiles pages, so slots saved from
 either side are visible from the other. A slot stores a name/label-keyed
 snapshot of the module's parameters (numeric UINT8/INT8/UINT16/INT16/UINT32/
-INT32 and SELECT fields; FLOAT, STRING, COMMAND and Model Match/Model ID fields
+INT32/FLOAT and SELECT fields; STRING, COMMAND and Model Match/Model ID fields
 are not stored) together with the module device name, firmware version and
-model ID at save time.
+model ID at save time. FLOAT values are stored as their 4-byte big-endian
+fixed-point wire representation.
 
 Response payload starts with `[status u8]`: 0 OK, 1 AUTH_REQUIRED,
 2 NOT_CONFIG, 3 BAD_ARGS (non-empty request). On non-zero status the payload is
@@ -446,7 +444,7 @@ request). On non-zero status only that byte is present. On status 0:
 |---|---|---|
 | 0 | 1 | status = 0 |
 | 1 | 1 | apply state: 0 IDLE, 1 RUNNING, 2 DONE, 3 FAILED |
-| 2 | 1 | apply error: 0 NONE, 1 EMPTY, 2 NOT_LOADED, 3 DISCONNECTED, 4 RELOAD_TIMEOUT, 5 APPLY_ERROR, 6 CANCELLED |
+| 2 | 1 | apply error: 0 NONE, 1 EMPTY, 2 NOT_LOADED, 3 DISCONNECTED, 4 RELOAD_TIMEOUT, 5 APPLY_ERROR, 6 CANCELLED, 7 BUSY |
 | 3 | 1 | processed entries (0..total) |
 | 4 | 1 | total entries in the slot (0..64) |
 

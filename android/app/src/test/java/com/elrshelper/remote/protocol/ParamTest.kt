@@ -93,10 +93,11 @@ class ParamTest {
         assertEquals("Gain", d.name)
         assertEquals("dB", d.unit)
         assertEquals("12.50", d.displayValue())
-        assertArrayEquals(hexToBytes("41480000"), ParamCodec.encodeFloat(d, 12.5f))
-        assertArrayEquals(hexToBytes("c1480000"), ParamCodec.encodeFloat(d, -12.5f))
-        assertArrayEquals(hexToBytes("42480000"), ParamCodec.encodeFloat(d, 50.0f))
-        assertArrayEquals(hexToBytes("c2480000"), ParamCodec.encodeFloat(d, -50.0f))
+        // decimals=2 -> fixed-point int32: 12.5 -> 1250 = 0x000004E2
+        assertArrayEquals(hexToBytes("000004e2"), ParamCodec.encodeFloat(d, 12.5f))
+        assertArrayEquals(hexToBytes("fffffb1e"), ParamCodec.encodeFloat(d, -12.5f))
+        assertArrayEquals(hexToBytes("00001388"), ParamCodec.encodeFloat(d, 50.0f))
+        assertArrayEquals(hexToBytes("ffffec78"), ParamCodec.encodeFloat(d, -50.0f))
         assertArrayEquals(hexToBytes("00000000"), ParamCodec.encodeFloat(d, 0.0f))
         assertThrows(IllegalArgumentException::class.java) { ParamCodec.encodeFloat(d, 50.0001f) }
         assertThrows(IllegalArgumentException::class.java) { ParamCodec.encodeFloat(d, -50.0001f) }
@@ -108,19 +109,21 @@ class ParamTest {
     fun floatWithoutUsableRangeAcceptsAnyFiniteValue() {
         val unlimited = descriptor(ParamType.FLOAT, floatMin = 0f, floatMax = 0f)
         assertNull(ParamCodec.floatRange(unlimited))
-        assertArrayEquals(hexToBytes("447a0000"), ParamCodec.encodeFloat(unlimited, 1000.0f))
+        assertArrayEquals(hexToBytes("000003e8"), ParamCodec.encodeFloat(unlimited, 1000.0f))
         val inverted = descriptor(ParamType.FLOAT, floatMin = 10f, floatMax = -10f)
         assertNull(ParamCodec.floatRange(inverted))
-        assertArrayEquals(hexToBytes("c2c80000"), ParamCodec.encodeFloat(inverted, -100.0f))
+        assertArrayEquals(hexToBytes("ffffff9c"), ParamCodec.encodeFloat(inverted, -100.0f))
         assertThrows(IllegalArgumentException::class.java) { ParamCodec.encodeFloat(unlimited, Float.NaN) }
+        assertThrows(IllegalArgumentException::class.java) { ParamCodec.encodeFloat(unlimited, Float.MAX_VALUE) }
     }
 
     @Test
-    fun floatBitEncodingIsBigEndianRawBits() {
-        // 1.0f = 0x3F800000 -> 3f 80 00 00 ; -2.5f = 0xC0200000 -> c0 20 00 00
-        assertArrayEquals(hexToBytes("3f800000"), ParamCodec.encodeFloatBits(1.0f))
-        assertArrayEquals(hexToBytes("c0200000"), ParamCodec.encodeFloatBits(-2.5f))
-        assertArrayEquals(hexToBytes("0000803f"), hexToBytes("3f800000").reversedArray()) // LE would be reversed
+    fun floatEncodingIsFixedPointNotIeeeBits() {
+        // 1.0 with decimals=0 is 1 (00000001), not 0x3f800000 (IEEE bits).
+        assertArrayEquals(hexToBytes("00000001"), ParamCodec.encodeFloat(descriptor(ParamType.FLOAT, decimals = 0), 1.0f))
+        assertArrayEquals(hexToBytes("fffffffe"), ParamCodec.encodeFloat(descriptor(ParamType.FLOAT, decimals = 0), -2.0f))
+        assertArrayEquals(hexToBytes("ffffffe7"), ParamCodec.encodeFloat(descriptor(ParamType.FLOAT, decimals = 1), -2.5f))
+        assertArrayEquals(hexToBytes("0000000d"), ParamCodec.encodeFloat(descriptor(ParamType.FLOAT, decimals = 0), 12.6f))
     }
 
     @Test

@@ -472,7 +472,8 @@ class BleClient(context: Context, private val listener: Listener) : FrameTranspo
         @Deprecated("Deprecated in API 33; the byte[] overload is also handled for Android 13+")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             // On Android 8..12 the platform calls this overload. Some vendor stacks on 13+ may too;
-            // duplicate delivery is harmless because ChunkReassembler ignores repeated chunk indices.
+            // duplicate delivery is harmless because ChunkReassembler drops repeated chunks and
+            // exact repeats of the last completed single-chunk frame.
             val value = try {
                 characteristic.value?.copyOf()
             } catch (_: Exception) {
@@ -497,8 +498,10 @@ class BleClient(context: Context, private val listener: Listener) : FrameTranspo
                     handleUnexpectedDisconnect("连接失败（status=$status）", retryable = true)
                     return
                 }
-                cancelConnectTimeout()
                 setState(BleState.DISCOVERING, "已连接，正在发现 GATT 服务…")
+                // Keep/re-arm the watchdog through service discovery and setup; it
+                // is cancelled once READY or on cleanup/disconnect.
+                scheduleConnectTimeout()
                 val ok = try {
                     g.discoverServices()
                 } catch (_: Exception) {
@@ -540,6 +543,7 @@ class BleClient(context: Context, private val listener: Listener) : FrameTranspo
 
         fun finishSetup() {
             if (g !== gatt) return
+            cancelConnectTimeout()
             retryCount = 0
             try {
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)

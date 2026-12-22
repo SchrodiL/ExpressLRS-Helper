@@ -67,7 +67,8 @@ _Static_assert((int)V2_PROFILE_ERR_NONE == (int)BLE_PROFILE_ERR_NONE &&
                (int)V2_PROFILE_ERR_DISCONNECTED == (int)BLE_PROFILE_ERR_DISCONNECTED &&
                (int)V2_PROFILE_ERR_RELOAD_TIMEOUT == (int)BLE_PROFILE_ERR_RELOAD_TIMEOUT &&
                (int)V2_PROFILE_ERR_APPLY_ERROR == (int)BLE_PROFILE_ERR_APPLY_ERROR &&
-               (int)V2_PROFILE_ERR_CANCELLED == (int)BLE_PROFILE_ERR_CANCELLED,
+               (int)V2_PROFILE_ERR_CANCELLED == (int)BLE_PROFILE_ERR_CANCELLED &&
+               (int)V2_PROFILE_ERR_BUSY == (int)BLE_PROFILE_ERR_BUSY,
                "profile apply error enums must match");
 
 /* ------------------------------------------------------------------------- */

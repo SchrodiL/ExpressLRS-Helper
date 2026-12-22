@@ -145,6 +145,9 @@ bool crsf_params_get_field_snapshot(uint8_t device_id, uint8_t field_id,
                                     crsf_param_field_t *out);
 uint8_t crsf_params_get_count(uint8_t device_id);
 bool crsf_params_is_loaded(uint8_t device_id);
+// Mark a partially loaded tree as loaded once at least one field parsed, so
+// an auto-retry preserves the cache instead of resetting the device.
+bool crsf_params_mark_loaded(uint8_t device_id);
 // Apply the value echoed back by the module after a 0x2D write.
 void crsf_params_apply_write(uint8_t device_id, uint8_t field_id,
                              const uint8_t *value, size_t len);

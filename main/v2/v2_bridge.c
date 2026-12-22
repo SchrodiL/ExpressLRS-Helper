@@ -80,6 +80,9 @@ static bridge_frame_t s_txq[BRIDGE_TXQ_LEN];
 static uint8_t s_tx_head = 0;
 static uint8_t s_tx_tail = 0;
 static uint8_t s_tx_count = 0;
+// Set while bridge_try_tx() holds the head slot prepared for transmission;
+// txq_push() must not evict that slot if the queue fills during a drain.
+static bool s_tx_hold_head = false;
 
 // Passive-parser frames queued in forwarding mode and fed to the CRSF driver
 // after the critical module -> radio transmissions have been started.
@@ -190,6 +193,12 @@ static void txq_push(const uint8_t *frame, size_t len)
         return;
     }
     if (s_tx_count >= BRIDGE_TXQ_LEN) {
+        if (s_tx_hold_head) {
+            // A prepared frame is waiting at the head; drop the newest frame
+            // instead of corrupting the head/count the sender relies on.
+            s_stats.tx_drop++;
+            return;
+        }
         // Drop the oldest reply to keep the freshest telemetry.
         s_tx_head = (uint8_t)((s_tx_head + 1) % BRIDGE_TXQ_LEN);
         s_tx_count--;
@@ -426,8 +435,13 @@ static void bridge_try_tx(void)
         }
 
         if (wait_until > now) {
+            // Drain module UART bytes while waiting out the reply window
+            // instead of spinning with the half-duplex receiver stalled.
+            s_tx_hold_head = true;
             while (esp_timer_get_time() < wait_until) {
+                drain_uart();
             }
+            s_tx_hold_head = false;
             now = esp_timer_get_time();
             if (now > s_window_end_us) {
                 return;
@@ -439,8 +453,11 @@ static void bridge_try_tx(void)
                 if (s_next_tx_us - now > 600) {
                     return;
                 }
+                s_tx_hold_head = true;
                 while (esp_timer_get_time() < s_next_tx_us) {
+                    drain_uart();
                 }
+                s_tx_hold_head = false;
                 now = esp_timer_get_time();
                 if (now > s_window_end_us) {
                     return;

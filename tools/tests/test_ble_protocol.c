@@ -1237,7 +1237,14 @@ static void test_profiles(void)
     s.state = 4;
     TEST_ASSERT(ble_build_profile_status_response(&s, buf, sizeof(buf)) == 0);
     s.state = BLE_PROFILE_STATE_FAILED;
-    s.error = 7;
+    s.processed = 7;
+    s.total = 20;
+    s.error = BLE_PROFILE_ERR_BUSY;
+    n = ble_build_profile_status_response(&s, buf, sizeof(buf));
+    TEST_ASSERT(n == 5 && buf[2] == BLE_PROFILE_ERR_BUSY);
+    TEST_ASSERT(ble_parse_profile_status_response(buf, 5, &sp) &&
+                sp.error == BLE_PROFILE_ERR_BUSY);
+    s.error = 8;
     TEST_ASSERT(ble_build_profile_status_response(&s, buf, sizeof(buf)) == 0);
     s.error = BLE_PROFILE_ERR_CANCELLED;
     s.processed = 21;
@@ -1255,7 +1262,7 @@ static void test_profiles(void)
     bad_status[1] = 4;
     TEST_ASSERT(!ble_parse_profile_status_response(bad_status, 5, &sp));
     memcpy(bad_status, good_status, 5);
-    bad_status[2] = 7;
+    bad_status[2] = 8;
     TEST_ASSERT(!ble_parse_profile_status_response(bad_status, 5, &sp));
     memcpy(bad_status, good_status, 5);
     bad_status[3] = 21;

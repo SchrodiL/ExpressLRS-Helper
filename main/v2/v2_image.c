@@ -347,6 +347,11 @@ void v2_image_blit_dim(const uint8_t *indices, uint16_t w, uint16_t h,
     if (indices == NULL || palette == NULL) {
         return;
     }
+    if (dim == 0) {
+        // No dim configured (the default): skip the per-pixel scaling work.
+        v2_image_blit(indices, w, h, palette, x, y);
+        return;
+    }
 
     for (uint16_t row = 0; row < h; row++) {
         int py = y + (int)row;

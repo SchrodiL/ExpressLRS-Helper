@@ -118,6 +118,9 @@ class ProfilesTest {
         val failed = ProfilesCodec.parseStatus(byteArrayOf(0, 3, 4, 3, 20)) as ProfileStatusResponse.Ok
         assertTrue(failed.status.isTerminal)
         assertEquals(ProfileApplyError.RELOAD_TIMEOUT, failed.status.error)
+        val busy = ProfilesCodec.parseStatus(byteArrayOf(0, 3, 7, 0, 20)) as ProfileStatusResponse.Ok
+        assertTrue(busy.status.isTerminal)
+        assertEquals(ProfileApplyError.BUSY, busy.status.error)
 
         val auth = ProfilesCodec.parseStatus(byteArrayOf(1))
         assertTrue(auth is ProfileStatusResponse.Error)
@@ -127,7 +130,7 @@ class ProfilesTest {
         assertNull(ProfilesCodec.parseStatus(byteArrayOf(0, 1, 0, 7)))
         assertNull(ProfilesCodec.parseStatus(byteArrayOf(0, 1, 0, 7, 20, 0)))
         assertNull(ProfilesCodec.parseStatus(byteArrayOf(0, 4, 0, 0, 0)))
-        assertNull(ProfilesCodec.parseStatus(byteArrayOf(0, 1, 7, 0, 0)))
+        assertNull(ProfilesCodec.parseStatus(byteArrayOf(0, 1, 8, 0, 0)))
         assertNull(ProfilesCodec.parseStatus(byteArrayOf(0, 1, 0, 21, 20)))
         assertNull(ProfilesCodec.parseStatus(byteArrayOf(0, 1, 0, 0, 65)))
         assertNull(ProfilesCodec.parseStatus(byteArrayOf(1, 0)))

@@ -49,7 +49,7 @@ enum class ProfileApplyState(val code: Int) {
 
 enum class ProfileApplyError(val code: Int) {
     NONE(0), EMPTY(1), NOT_LOADED(2), DISCONNECTED(3),
-    RELOAD_TIMEOUT(4), APPLY_ERROR(5), CANCELLED(6);
+    RELOAD_TIMEOUT(4), APPLY_ERROR(5), CANCELLED(6), BUSY(7);
 
     companion object {
         fun fromCode(code: Int): ProfileApplyError? = entries.firstOrNull { it.code == code }

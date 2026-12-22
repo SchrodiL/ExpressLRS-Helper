@@ -40,6 +40,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.elrshelper.remote.alert.AlertEngine
 import com.elrshelper.remote.alert.AlertIds
+import com.elrshelper.remote.alert.AlertThresholds
 import com.elrshelper.remote.alert.FcAlertKind
 import com.elrshelper.remote.alert.FcAlertTiming
 import com.elrshelper.remote.alert.FcModeRange
@@ -354,6 +355,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var lastTelemetry: Telemetry? = null
     private var lastTelemetryAtMs = 0L
     private var lastRenderedStale = false
+    private var lastRenderWasStale = false
+    private var lastRenderedTelemetry: Telemetry? = null
+    private var lastRenderedThresholds: AlertThresholds? = null
+    private val metricStates = HashMap<TextView, Pair<String, Int>>()
 
     // ---- FC channel mode announcements ----
     private var fcLanguage = VoiceLanguage.ZH
@@ -1782,6 +1787,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         ProfileApplyError.RELOAD_TIMEOUT -> "参数重载超时"
         ProfileApplyError.APPLY_ERROR -> "参数写入失败"
         ProfileApplyError.CANCELLED -> "应用已取消"
+        ProfileApplyError.BUSY -> "已有槽位应用正在运行"
     }
 
     private fun failProfileApply(message: String, reload: Boolean) {
@@ -3223,13 +3229,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun setMetric(tv: TextView, value: String, shown: Boolean, color: Int? = null) {
-        if (shown) {
-            tv.text = value
-            tv.setTextColor(color ?: getColor(R.color.text_value))
+        val text = if (shown) value else "--"
+        val textColor = if (shown) {
+            color ?: getColor(R.color.text_value)
         } else {
-            tv.text = "--"
-            tv.setTextColor(getColor(R.color.text_muted))
+            getColor(R.color.text_muted)
         }
+        val previous = metricStates[tv]
+        if (previous != null && previous.first == text && previous.second == textColor) {
+            return
+        }
+        metricStates[tv] = text to textColor
+        tv.text = text
+        tv.setTextColor(textColor)
     }
 
     /** Wire RSSI is a positive dBm magnitude (0 = no signal); display it with the dBm minus sign. */
@@ -3251,7 +3263,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun renderTelemetryFull(stale: Boolean, now: Long) {
         val t = lastTelemetry
         val show = t != null && !stale
+        val thresholds = engine.thresholds
+        if (stale == lastRenderWasStale && t == lastRenderedTelemetry &&
+            thresholds == lastRenderedThresholds) {
+            return
+        }
+        lastRenderWasStale = stale
         lastRenderedStale = stale
+        lastRenderedTelemetry = t
+        lastRenderedThresholds = thresholds
 
         // Link
         val linkOk = show && t != null && t.linkValid
@@ -3285,10 +3305,13 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
         // ELRS model mismatch is the only status line worth surfacing.
         if (show && t != null && t.elrsValid && t.elrsModelMismatch) {
-            tvElrsLine.visibility = View.VISIBLE
-            tvElrsLine.text = "型号不匹配 · RX ID ${t.rxModelIdText ?: "未知"}"
-            tvElrsLine.setTextColor(getColor(R.color.danger))
-        } else {
+            val text = "型号不匹配 · RX ID ${t.rxModelIdText ?: "未知"}"
+            if (tvElrsLine.visibility != View.VISIBLE || tvElrsLine.text.toString() != text) {
+                tvElrsLine.visibility = View.VISIBLE
+                tvElrsLine.text = text
+                tvElrsLine.setTextColor(getColor(R.color.danger))
+            }
+        } else if (tvElrsLine.visibility != View.GONE) {
             tvElrsLine.visibility = View.GONE
         }
 

@@ -8,6 +8,9 @@ import android.media.SoundPool
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import java.io.InputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Local WAV playback using SoundPool (no TTS, no network).
@@ -23,7 +26,8 @@ import android.os.SystemClock
  *    abandoned when idle
  *  - muted playback drops requests and stops the current clip
  *
- * Every method must be called on the main thread.
+ * Public methods must be called on the main thread. Mode-clip preloading runs
+ * on a worker thread and synchronizes with the main-thread playback state.
  */
 class VoicePlayer(context: Context) {
     private data class Queued(
@@ -71,7 +75,13 @@ class VoicePlayer(context: Context) {
     private val queue = ArrayList<Queued>()
     private var order = 0L
     private var current: Playing? = null
+    @Volatile
     private var released = false
+    @Volatile
+    private var preloadGeneration = 0
+    private val preloadExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "voice-preload").apply { isDaemon = true }
+    }
 
     var isMuted: Boolean = false
         private set
@@ -92,6 +102,7 @@ class VoicePlayer(context: Context) {
 
     private val finishRunnable = Runnable { onClipFinished() }
 
+    @Synchronized
     private fun onClipFinished() {
         val cur = current
         current = null
@@ -137,29 +148,44 @@ class VoicePlayer(context: Context) {
 
     init {
         soundPool.setOnLoadCompleteListener { _, sampleId, status ->
-            val resId = sampleToRes[sampleId] ?: return@setOnLoadCompleteListener
-            loadingRes.remove(resId)
-            if (status == 0) {
-                loadedRes.add(resId)
-                pump()
-            } else {
-                failedRes.add(resId)
-                queue.removeAll { it.resId == resId }
-                pump()
-            }
+            onSampleLoaded(sampleId, status)
         }
         for (clip in VoiceClip.entries) {
             ensureLoaded(clip.rawRes)
         }
     }
 
+    @Synchronized
+    private fun onSampleLoaded(sampleId: Int, status: Int) {
+        val resId = sampleToRes[sampleId] ?: return
+        loadingRes.remove(resId)
+        if (status == 0) {
+            loadedRes.add(resId)
+            pump()
+        } else {
+            failedRes.add(resId)
+            queue.removeAll { it.resId == resId }
+            pump()
+        }
+    }
+
+    @Synchronized
     fun loadedCount(): Int = VoiceClip.entries.count { it.rawRes in loadedRes }
 
-    /** Start loading every bundled mode clip for [language] in the background. */
+    /** Start loading every bundled mode clip for [language] on a worker thread. */
     fun preloadLanguage(language: VoiceLanguage) {
         if (released) return
-        for (resId in ModeVoiceCatalog.rawResources(language)) {
-            ensureLoaded(resId)
+        val generation = ++preloadGeneration
+        val resources = ModeVoiceCatalog.rawResources(language)
+        try {
+            preloadExecutor.execute {
+                for (resId in resources) {
+                    if (released || generation != preloadGeneration) return@execute
+                    ensureLoaded(resId)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Player was released while scheduling the preload.
         }
     }
 
@@ -167,6 +193,7 @@ class VoicePlayer(context: Context) {
      * Request playback of one fixed clip, subject to mute/priority rules.
      * [repeatCount] repeats the clip back-to-back (used by SINGLE-mode alerts).
      */
+    @Synchronized
     fun play(clip: VoiceClip, repeatCount: Int = 1) {
         if (released || isMuted) return
         if (clip.isAlert && shouldPlayAlert?.invoke(clip.id) == false) return
@@ -189,6 +216,7 @@ class VoicePlayer(context: Context) {
     }
 
     /** Play an AlertEngine alert ID if it maps to an alert clip. */
+    @Synchronized
     fun playAlertId(alertId: String, repeatCount: Int = 1): Boolean {
         val clip = VoiceClip.forAlertId(alertId) ?: return false
         play(clip, repeatCount)
@@ -200,6 +228,7 @@ class VoicePlayer(context: Context) {
      * [language], repeated up to [repeatCount] times within [maxDurationMs].
      * Returns false when the clip is suppressed/unknown.
      */
+    @Synchronized
     fun playAnnouncement(
         clipId: String,
         language: VoiceLanguage,
@@ -229,6 +258,7 @@ class VoicePlayer(context: Context) {
         return true
     }
 
+    @Synchronized
     fun setMuted(value: Boolean) {
         if (isMuted == value) return
         isMuted = value
@@ -236,6 +266,7 @@ class VoicePlayer(context: Context) {
     }
 
     /** Stop the current clip and clear the queue (mute, BLE disconnect, Activity destroy). */
+    @Synchronized
     fun stopAll() {
         handler.removeCallbacks(finishRunnable)
         queue.clear()
@@ -250,9 +281,12 @@ class VoicePlayer(context: Context) {
         abandonFocus()
     }
 
+    @Synchronized
     fun release() {
         if (released) return
         released = true
+        preloadGeneration++
+        preloadExecutor.shutdownNow()
         stopAll()
         handler.removeCallbacksAndMessages(null)
         try {
@@ -261,12 +295,15 @@ class VoicePlayer(context: Context) {
         }
     }
 
+    @Synchronized
     private fun enqueue(request: Queued) {
         queue.add(request)
         pump()
     }
 
+    @Synchronized
     private fun ensureLoaded(resId: Int) {
+        if (released) return
         if (resId in loadedRes || resId in failedRes || resId in loadingRes) return
         if (!durationByRes.containsKey(resId)) {
             durationByRes[resId] = readWavDurationMs(resId) ?: DEFAULT_DURATION_MS
@@ -285,6 +322,7 @@ class VoicePlayer(context: Context) {
         }
     }
 
+    @Synchronized
     private fun pump() {
         if (released) return
         queue.removeAll { q -> q.isAlert && shouldPlayAlert?.invoke(q.alertId ?: "") == false }
@@ -346,6 +384,7 @@ class VoicePlayer(context: Context) {
         }
     }
 
+    @Synchronized
     private fun scheduleFinish() {
         val cur = current ?: return
         val dur = durationByRes[cur.resId] ?: DEFAULT_DURATION_MS
@@ -390,32 +429,69 @@ class VoicePlayer(context: Context) {
         hasFocus = false
     }
 
-    /** Parse the WAV data chunk duration from the uncompressed raw resource. */
+    /** Parse the WAV data chunk duration by streaming only the chunk headers. */
     private fun readWavDurationMs(resId: Int): Long? {
         return try {
-            val bytes = appContext.resources.openRawResource(resId).use { it.readBytes() }
-            if (bytes.size < 44) return null
-            if (String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF" || String(bytes, 8, 4, Charsets.US_ASCII) != "WAVE") return null
-            var pos = 12
-            var byteRate = 0L
-            while (pos + 8 <= bytes.size) {
-                val id = String(bytes, pos, 4, Charsets.US_ASCII)
-                val size = le32(bytes, pos + 4)
-                val body = pos + 8
-                if (id == "fmt " && body + 12 <= bytes.size) {
-                    byteRate = le32(bytes, body + 8)
-                } else if (id == "data") {
-                    if (byteRate > 0 && size > 0) return size * 1000L / byteRate
+            appContext.resources.openRawResource(resId).use { input ->
+                val stream = input.buffered()
+                val riff = ByteArray(12)
+                if (!readFully(stream, riff)) return null
+                if (String(riff, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+                    String(riff, 8, 4, Charsets.US_ASCII) != "WAVE"
+                ) {
                     return null
                 }
-                val advance = size + (size and 1L)
-                if (advance <= 0 || body + advance > bytes.size) break
-                pos = (body + advance).toInt()
+                var byteRate = 0L
+                val header = ByteArray(8)
+                while (readFully(stream, header)) {
+                    val id = String(header, 0, 4, Charsets.US_ASCII)
+                    val size = le32(header, 4)
+                    if (id == "fmt ") {
+                        if (size < 16) {
+                            if (!skipFully(stream, size + (size and 1L))) break
+                        } else {
+                            val fmt = ByteArray(16)
+                            if (!readFully(stream, fmt)) break
+                            byteRate = le32(fmt, 8)
+                            if (!skipFully(stream, (size - 16) + (size and 1L))) break
+                        }
+                    } else if (id == "data") {
+                        if (byteRate > 0 && size > 0) return size * 1000L / byteRate
+                        return null
+                    } else if (!skipFully(stream, size + (size and 1L))) {
+                        break
+                    }
+                }
+                null
             }
-            null
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun readFully(stream: InputStream, buf: ByteArray): Boolean {
+        var off = 0
+        while (off < buf.size) {
+            val n = stream.read(buf, off, buf.size - off)
+            if (n < 0) return false
+            off += n
+        }
+        return true
+    }
+
+    private fun skipFully(stream: InputStream, count: Long): Boolean {
+        var remaining = count
+        while (remaining > 0) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+            } else if (stream.read() < 0) {
+                return false
+            } else {
+                remaining--
+            }
+        }
+        return true
     }
 
     private fun le32(b: ByteArray, off: Int): Long =

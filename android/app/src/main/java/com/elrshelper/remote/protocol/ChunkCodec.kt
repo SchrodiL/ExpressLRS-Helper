@@ -49,10 +49,18 @@ class ChunkReassembler {
     private var count: Int = 0
     private val slots = arrayOfNulls<ByteArray>(ProtocolConstants.MAX_CHUNKS)
     private var received: Int = 0
+    private var lastSingleId: Int = -1
+    private var lastSingleChunk: ByteArray? = null
 
     val inProgress: Boolean get() = msgId != -1
 
     fun reset() {
+        resetFrame()
+        lastSingleId = -1
+        lastSingleChunk = null
+    }
+
+    private fun resetFrame() {
         msgId = -1
         count = 0
         received = 0
@@ -75,9 +83,20 @@ class ChunkReassembler {
         val total = chunk[3].toInt() and 0xFF
         if (id == 0 || total == 0 || index >= total || total > ProtocolConstants.MAX_CHUNKS) return null
 
+        // Vendor stacks may deliver the same notification twice (both
+        // onCharacteristicChanged overloads). For a single-chunk frame the
+        // reassembler is idle again when the duplicate arrives, so drop exact
+        // repeats of the last completed single-chunk frame.
+        if (total == 1 && id == lastSingleId &&
+            lastSingleChunk?.contentEquals(chunk) == true) {
+            return null
+        }
+
         if (id != msgId || total != count) {
             // A different frame started: drop the old partial frame and restart at this chunk.
-            reset()
+            resetFrame()
+            lastSingleId = -1
+            lastSingleChunk = null
             msgId = id
             count = total
         }
@@ -91,7 +110,7 @@ class ChunkReassembler {
         var totalLen = 0
         for (i in 0 until count) totalLen += slots[i]!!.size
         if (totalLen > ProtocolConstants.MAX_FRAME_SIZE) {
-            reset()
+            resetFrame()
             return null
         }
         val out = ByteArray(totalLen)
@@ -101,7 +120,12 @@ class ChunkReassembler {
             part.copyInto(out, pos)
             pos += part.size
         }
-        reset()
+        val completedSingle = count == 1
+        resetFrame()
+        if (completedSingle) {
+            lastSingleId = id
+            lastSingleChunk = chunk.copyOf()
+        }
         return out
     }
 }

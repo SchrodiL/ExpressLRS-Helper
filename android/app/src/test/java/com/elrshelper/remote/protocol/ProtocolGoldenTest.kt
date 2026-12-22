@@ -75,10 +75,16 @@ class ProtocolGoldenTest {
         assertArrayEquals(hexToBytes("ee080200fb2e"), i16)
         assertEquals("01210b0600ee080200fb2e3730", FrameCodec.encode(Opcodes.WRITE_PARAM, 0x0B, i16).toHex())
 
-        // FLOAT 12.5 = 0x41480000 big-endian
-        val f32 = RequestPayloads.writeParam(0xEE, 9, ParamCodec.encodeFloat(descriptor(ParamType.FLOAT, floatMin = -50f, floatMax = 50f), 12.5f))
-        assertArrayEquals(hexToBytes("ee09040041480000"), f32)
-        assertEquals("01210c0800ee0904004148000059d6", FrameCodec.encode(Opcodes.WRITE_PARAM, 0x0C, f32).toHex())
+        // FLOAT 12.5 with decimals=2 -> fixed-point int32 1250 = 0x000004E2 big-endian
+        val f32 = RequestPayloads.writeParam(
+            0xEE, 9,
+            ParamCodec.encodeFloat(
+                descriptor(ParamType.FLOAT, decimals = 2, floatMin = -50f, floatMax = 50f),
+                12.5f
+            )
+        )
+        assertArrayEquals(hexToBytes("ee090400000004e2"), f32)
+        assertEquals("01210c0800ee090400000004e2d56b", FrameCodec.encode(Opcodes.WRITE_PARAM, 0x0C, f32).toHex())
 
         // STRING "ELRS" + NUL
         val str = RequestPayloads.writeParam(0xEE, 0x0A, ParamCodec.encodeString("ELRS", 33))
@@ -284,6 +290,18 @@ class ProtocolGoldenTest {
         assertNotNull(frame)
         assertEquals(0, frame!!.size)
         assertTrue(!r.inProgress)
+    }
+
+    @Test
+    fun reassemblerDropsDuplicateSingleChunkNotification() {
+        val r = ChunkReassembler()
+        val single = chunk(21, 0, 1, 1, 2, 3)
+        assertArrayEquals(byteArrayOf(1, 2, 3), r.add(single))
+        // A vendor stack may deliver the exact same notification twice.
+        assertNull(r.add(single))
+        // A genuinely different single-chunk payload (even reusing the id) is accepted.
+        val next = chunk(21, 0, 1, 4, 5, 6)
+        assertArrayEquals(byteArrayOf(4, 5, 6), r.add(next))
     }
 
     @Test

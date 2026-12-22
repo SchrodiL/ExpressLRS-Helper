@@ -17,6 +17,11 @@ static bool s_cali_ok = false;
 // Average several oneshot reads to reduce ADC noise on the key ladder.
 #define V2_KEY_ADC_AVG_SAMPLES 4
 
+// Guard band between the DOWN centre (raw ~3825) and the open-switch level
+// (idle ~4095): readings in [V2_KEY_DOWN_GUARD_RAW, V2_KEY_IDLE_ABOVE] are
+// treated as no key instead of snapping to DOWN.
+#define V2_KEY_DOWN_GUARD_RAW (V2_KEY_IDLE_ABOVE - 60)
+
 typedef struct {
     int center;
     v2_key_t key;
@@ -101,8 +106,8 @@ static v2_key_t map_nearest(const key_cal_t *cal, size_t n, int val)
 
 static v2_key_t map_adc(int raw, int mv, bool mv_ok)
 {
-    if (raw > V2_KEY_IDLE_ABOVE) {
-        return V2_KEY_NONE;   // switch open
+    if (raw > V2_KEY_IDLE_ABOVE || raw >= V2_KEY_DOWN_GUARD_RAW) {
+        return V2_KEY_NONE;   // switch open or drifting near the idle level
     }
     if (mv_ok) {
         return map_nearest(s_cal_mv,

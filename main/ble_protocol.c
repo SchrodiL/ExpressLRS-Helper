@@ -1128,7 +1128,7 @@ size_t ble_build_profile_status_response(const ble_profile_status_payload_t *s,
         return 1;
     }
     if (cap < 5 || s->state > BLE_PROFILE_STATE_FAILED ||
-        s->error > BLE_PROFILE_ERR_CANCELLED ||
+        s->error > BLE_PROFILE_ERR_BUSY ||
         s->total > BLE_PROFILE_MAX_FIELDS || s->processed > s->total) {
         return 0;
     }
@@ -1163,7 +1163,7 @@ bool ble_parse_profile_status_response(const uint8_t *payload, size_t len,
     const uint8_t processed = payload[3];
     const uint8_t total = payload[4];
     if (state > BLE_PROFILE_STATE_FAILED ||
-        error > BLE_PROFILE_ERR_CANCELLED ||
+        error > BLE_PROFILE_ERR_BUSY ||
         total > BLE_PROFILE_MAX_FIELDS || processed > total) {
         return false;
     }

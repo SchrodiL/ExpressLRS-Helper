@@ -1130,6 +1130,12 @@ static void crsf_param_finish_load(const char *reason, uint8_t code)
 	}
 	ESP_LOGI(TAG, "Parameter load finished (%s): last field=%u",
 			 reason, (unsigned)g_runtime.param_request_field_id);
+	// If some fields parsed but the last field timed out, mark the cache
+	// loaded now: the auto-retry below then refreshes fields in place instead
+	// of calling crsf_params_reset_device() and wiping the whole tree.
+	if (code == 1) {
+		(void)crsf_params_mark_loaded(CRSF_ADDRESS_DEST_MODULE);
+	}
 	// A cold module can accept the first parameter read before its endpoint is
 	// ready; retry a partially answered load a couple of times instead of
 	// leaving the handset stuck with no settings until a manual reload.

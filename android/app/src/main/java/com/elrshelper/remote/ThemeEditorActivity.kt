@@ -8,6 +8,7 @@ import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
@@ -45,6 +46,13 @@ class ThemeEditorActivity : Activity() {
         private const val REQ_PICK_FILES = 4101
         private const val REQ_EXPORT_ASSETS = 4102
         private const val MAX_ASSETS_BYTES = 0xA0000
+        private val ALLOWED_PICK_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "ttf", "otf")
+        private val ALLOWED_PICK_MIMES = setOf(
+            "image/png", "image/jpeg", "image/jpg", "image/gif",
+            "font/ttf", "font/otf", "font/sfnt",
+            "application/x-font-ttf", "application/x-font-otf",
+            "application/font-sfnt"
+        )
     }
 
     private lateinit var webView: WebView
@@ -56,6 +64,10 @@ class ThemeEditorActivity : Activity() {
         @JavascriptInterface
         fun exportAssets(base64: String?, filename: String?): Boolean {
             val encoded = base64 ?: return false
+            // Reject oversized input before allocating the decoded array.
+            if (encoded.length > MAX_ASSETS_BYTES / 3 * 4 + 4) {
+                return false
+            }
             val bytes = try {
                 Base64.decode(encoded, Base64.DEFAULT)
             } catch (_: IllegalArgumentException) {
@@ -233,6 +245,27 @@ class ThemeEditorActivity : Activity() {
         }
     }
 
+    private fun isAllowedPickedFile(uri: Uri): Boolean {
+        if (uri.scheme != "content") return false
+        val mime = try {
+            contentResolver.getType(uri)?.lowercase(Locale.US)
+        } catch (_: Exception) {
+            null
+        }
+        if (mime in ALLOWED_PICK_MIMES) return true
+        val name = try {
+            contentResolver.query(
+                uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        } ?: uri.lastPathSegment
+        val ext = name?.substringAfterLast('.', "")?.lowercase(Locale.US) ?: ""
+        return ext in ALLOWED_PICK_EXTENSIONS
+    }
+
     private fun emptyResponse(status: Int): WebResourceResponse {
         val reason = if (status == 404) "Not Found" else "Forbidden"
         return WebResourceResponse(
@@ -290,7 +323,14 @@ class ThemeEditorActivity : Activity() {
                         clip.getItemAt(i)?.uri?.let { uris.add(it) }
                     }
                 }
-                callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+                // The picker is */* for devices with incomplete MIME maps, so
+                // filter the returned documents to the image/font types the
+                // editor actually supports. This keeps HTML/SVG out of WebView.
+                val allowed = uris.filter { isAllowedPickedFile(it) }
+                if (allowed.size != uris.size) {
+                    Toast.makeText(this, "仅支持 PNG/JPG/GIF/TTF/OTF 文件", Toast.LENGTH_LONG).show()
+                }
+                callback.onReceiveValue(if (allowed.isEmpty()) null else allowed.toTypedArray())
             }
             REQ_EXPORT_ASSETS -> {
                 val bytes = pendingExportBytes
