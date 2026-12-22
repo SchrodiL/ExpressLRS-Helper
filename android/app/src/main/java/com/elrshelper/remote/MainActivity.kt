@@ -906,7 +906,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (destroyed || hasBlePermissions()) return
         dismissPermissionDialog()
         val message = if (deniedOnce) {
-            "未获得蓝牙所需权限，无法扫描和连接模块。\n\n请点击「重新授权」，或前往系统设置为 ELRS Helper 开启权限后返回。"
+            "未获得蓝牙所需权限，无法扫描和连接模块。\n\n请点击「授权」，或前往系统设置为 ELRS Helper 开启权限后返回。"
         } else {
             "ELRS Helper 需要以下权限才能扫描并连接模块：\n\n${permissionRequirementText()}\n\n请点击「授权」并在系统弹窗中允许。"
         }
@@ -914,7 +914,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             RippleChoiceDialog.Spec(
                 title = "需要权限",
                 message = message,
-                choices = listOf("重新授权", "去系统设置"),
+                choices = listOf("授权", "去系统设置"),
                 defaultChoice = 0,
                 filledChoice = 0,
                 backChoice = 1
