@@ -2345,12 +2345,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             toast("已处于配置模式")
             return
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("进入配置模式")
-            .setPositiveButton("进入") { _, _ -> sendEnterConfig() }
-            .setNegativeButton("取消", null)
-            .show()
-        Ui.styleDialogButtons(dialog)
+        sendEnterConfig()
     }
 
     private fun sendEnterConfig() {
