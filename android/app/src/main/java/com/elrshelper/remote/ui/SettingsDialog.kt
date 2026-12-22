@@ -96,8 +96,7 @@ object SettingsDialog {
             title: String,
             mode: AlertRepeatMode,
             intervalS: Int,
-            count: Int,
-            intervalDefault: Int
+            count: Int
         ): RepeatUi {
             box.addView(TextView(ctx).apply {
                 text = title
@@ -123,11 +122,11 @@ object SettingsDialog {
             }
             box.addView(spinner)
             val intervalField = addField(
-                "cooldownS_$title", "持续播报间隔（秒）", "1–120，默认 $intervalDefault",
+                "cooldownS_$title", "持续播报间隔（秒）", "1–120",
                 intervalS.toString(), false
             )
             val countField = addField(
-                "repeatCount_$title", "单次播报次数（次）", "1–${AlertIds.MAX_REPEAT_COUNT}，默认 1",
+                "repeatCount_$title", "单次播报次数", "1–${AlertIds.MAX_REPEAT_COUNT}",
                 count.toString(), false
             )
             val repeatUi = RepeatUi(spinner, intervalField, countField)
@@ -141,29 +140,27 @@ object SettingsDialog {
             return repeatUi
         }
 
-        addField("lowLq", "低 LQ 告警阈值（%）", "1–100，默认 70", current.lowLq.toString(), false)
-        addField("lowRssi", "低 RSSI 告警阈值", "有源天线 RSSI 幅值高于阈值时告警（越大越弱），1–255，默认 90", current.lowRssi.toString(), false)
+        addField("lowLq", "低 LQ 告警阈值（%）", "1–100", current.lowLq.toString(), false)
+        addField("lowRssi", "低 RSSI 告警阈值", "1–255", current.lowRssi.toString(), false)
         addField(
-            "lowBatteryCellV", "低电量单芯电压（V）", "2.5–4.5，默认 3.50（需电芯数 > 0）",
+            "lowBatteryCellV", "低电量单芯电压（V）", "2.50–4.50",
             String.format(Locale.US, "%.2f", current.lowBatteryCellMv / 1000f), true
         )
         addField(
-            "criticalBatteryCellV", "严重低电量单芯电压（V）", "2.5–4.5，默认 3.30；优先于低电量告警",
+            "criticalBatteryCellV", "严重低电量单芯电压（V）", "2.50–4.50",
             String.format(Locale.US, "%.2f", current.criticalBatteryCellMv / 1000f), true
         )
         val generalRepeat = addRepeatSection(
             "告警重复",
             current.alertRepeatMode,
             (current.cooldownMs / 1000L).toInt(),
-            current.alertRepeatCount,
-            (AlertThresholds().cooldownMs / 1000L).toInt()
+            current.alertRepeatCount
         )
         val criticalRepeat = addRepeatSection(
             "严重低电量重复",
             current.criticalRepeatMode,
             (current.criticalCooldownMs / 1000L).toInt(),
-            current.criticalRepeatCount,
-            (AlertThresholds().criticalCooldownMs / 1000L).toInt()
+            current.criticalRepeatCount
         )
 
         fun fillFields(t: AlertThresholds) {
@@ -206,10 +203,11 @@ object SettingsDialog {
             }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
                 fillFields(AlertThresholds())
-                Toast.makeText(ctx, "已填入默认值，点击“保存”生效", Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, "已填入默认值", Toast.LENGTH_SHORT).show()
             }
         }
         dialog.show()
+        Ui.styleDialogButtons(dialog)
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
@@ -246,7 +244,7 @@ object SettingsDialog {
         val lowCellMv = fields.first { it.key == "lowBatteryCellV" }.volts() ?: return null
         val critCellMv = fields.first { it.key == "criticalBatteryCellV" }.volts() ?: return null
         if (critCellMv > lowCellMv) {
-            fields.first { it.key == "criticalBatteryCellV" }.edit.error = "严重电压阈值不应高于低电量阈值"
+            fields.first { it.key == "criticalBatteryCellV" }.edit.error = "严重阈值不能高于低电量阈值"
             return null
         }
 

@@ -1,12 +1,15 @@
 package com.elrshelper.remote.ui
 
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.elrshelper.remote.R
 
 /** Small UI helpers shared by the Activity, chips, parameter rows and dialogs. */
 object Ui {
@@ -24,35 +27,35 @@ object Ui {
         val fg: String
         when (tone) {
             Tone.NEUTRAL -> {
-                bg = "#FF172433"; border = "#FF26384C"; fg = "#FF9EB1C5"
+                bg = "#FF0C0C10"; border = "#FF34343E"; fg = "#FFA6A6B2"
             }
             Tone.OK -> {
-                bg = "#1F43D68B"; border = "#5543D68B"; fg = "#FF5CE3A2"
+                bg = "#FF0A140D"; border = "#8050DC78"; fg = "#FF6EE696"
             }
             Tone.WARN -> {
-                bg = "#22FFC857"; border = "#66FFC857"; fg = "#FFFFD166"
+                bg = "#FF1A1004"; border = "#80FFB020"; fg = "#FFFFC04A"
             }
             Tone.DANGER -> {
-                bg = "#26FF6262"; border = "#80FF6262"; fg = "#FFFF7B7B"
+                bg = "#FF1E080A"; border = "#B0FF2430"; fg = "#FFFF5A62"
             }
             Tone.ACCENT -> {
-                bg = "#26FF6A00"; border = "#80FF6A00"; fg = "#FFFF6A00"
+                bg = "#FF1A0C06"; border = "#B0FF601C"; fg = "#FFFF7A3A"
             }
             Tone.INFO -> {
-                bg = "#223CC8C0"; border = "#663CC8C0"; fg = "#FF63DCD5"
+                bg = "#FF0C0C10"; border = "#804E4E5A"; fg = "#FFEEEEF2"
             }
         }
         tv.text = text
         tv.setTextColor(Color.parseColor(fg))
         tv.background = GradientDrawable().apply {
-            cornerRadius = Ui.dp(ctx, 8f).toFloat()
+            cornerRadius = Ui.dp(ctx, 2f).toFloat()
             setColor(Color.parseColor(bg))
             setStroke(Ui.dp(ctx, 1f), Color.parseColor(border))
         }
     }
 
     /** Label + value pair used inside metric cells built programmatically. */
-    fun metricCell(ctx: Context, label: String, value: String, valueSizeSp: Float = 15f, valueColor: Int = Color.parseColor("#FFF5F9FD")): LinearLayout {
+    fun metricCell(ctx: Context, label: String, value: String, valueSizeSp: Float = 15f, valueColor: Int = Color.parseColor("#FFFFFFFF")): LinearLayout {
         val cell = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -60,7 +63,7 @@ object Ui {
         cell.addView(TextView(ctx).apply {
             text = label
             textSize = 11f
-            setTextColor(Color.parseColor("#FF9EB1C5"))
+            setTextColor(Color.parseColor("#FFA6A6B2"))
         })
         cell.addView(TextView(ctx).apply {
             text = value
@@ -70,6 +73,35 @@ object Ui {
             gravity = Gravity.START
         })
         return cell
+    }
+
+    /** Style an AlertDialog action button with the same thin orange frame as app buttons. */
+    fun styleDialogButton(button: Button) {
+        val ctx = button.context
+        button.setBackgroundResource(R.drawable.bg_button_ghost)
+        button.setTextColor(ctx.getColorStateList(R.color.btn_ghost_text))
+        button.textSize = 13f
+        button.isAllCaps = false
+        button.typeface = Typeface.DEFAULT_BOLD
+        button.letterSpacing = 0.04f
+        button.minHeight = dp(ctx, 36f)
+        button.minimumHeight = dp(ctx, 36f)
+        button.minWidth = 0
+        button.minimumWidth = 0
+        button.setPadding(dp(ctx, 12f), 0, dp(ctx, 12f), 0)
+        button.stateListAnimator = null
+    }
+
+    /** Apply [styleDialogButton] to every action button on a shown dialog. */
+    fun styleDialogButtons(dialog: AlertDialog) {
+        for (which in intArrayOf(
+            AlertDialog.BUTTON_POSITIVE,
+            AlertDialog.BUTTON_NEGATIVE,
+            AlertDialog.BUTTON_NEUTRAL
+        )) {
+            val button = dialog.getButton(which)
+            if (button != null) styleDialogButton(button)
+        }
     }
 
     /** Category color for a parameter type badge. */

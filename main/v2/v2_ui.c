@@ -7233,13 +7233,12 @@ static bool profile_collect(profile_blob_t *b)
     memset(b, 0, sizeof(*b));
     b->version = PROFILE_VERSION;
     b->model = (uint8_t)(crsf_driver_get_model_id() % 64);
-    const crsf_status_t *st = crsf_driver_get_status();
-    if (st) {
-        profile_copy_str(b->device, sizeof(b->device), st->device_name);
-        b->fw_major = st->fw_major;
-        b->fw_minor = st->fw_minor;
-        b->fw_revision = st->fw_revision;
-    }
+    crsf_status_t st;
+    crsf_driver_get_status_snapshot(&st);
+    profile_copy_str(b->device, sizeof(b->device), st.device_name);
+    b->fw_major = st.fw_major;
+    b->fw_minor = st.fw_minor;
+    b->fw_revision = st.fw_revision;
     b->band = profile_band_class(b->device);
 
     const uint8_t n = crsf_params_get_count(MODULE_ID);
@@ -7486,6 +7485,34 @@ static uint8_t s_apply_wait_next_phase;
 static uint8_t s_apply_wait_stage;
 static uint32_t s_apply_wait_seq;
 static uint32_t s_apply_wait_deadline_ms;
+
+// ---- BLE-owned profile apply -------------------------------------------------
+// The BLE task never touches the UI task's apply state directly: it posts a
+// request through this small lock-protected box and polls the status. The UI
+// task drives the same ordered restore state machine used by the local
+// Profiles pages (it runs in monitor mode while BLE owns CONFIG), so both
+// entry points share slots and apply semantics.
+#define PROFILE_EXT_SLOT_NONE (-1)
+
+static portMUX_TYPE s_profile_ext_lock = portMUX_INITIALIZER_UNLOCKED;
+static int8_t s_ext_apply_req = PROFILE_EXT_SLOT_NONE;
+static bool s_ext_apply_cancel = false;
+static uint8_t s_ext_apply_state = V2_PROFILE_APPLY_IDLE;
+static uint8_t s_ext_apply_error = V2_PROFILE_ERR_NONE;
+static uint8_t s_ext_apply_processed = 0;
+static uint8_t s_ext_apply_total = 0;
+static bool s_apply_external = false;   // owned by the UI task
+
+static void profile_ext_status_set(uint8_t state, uint8_t error,
+                                   uint8_t processed, uint8_t total)
+{
+    portENTER_CRITICAL(&s_profile_ext_lock);
+    s_ext_apply_state = state;
+    s_ext_apply_error = error;
+    s_ext_apply_processed = processed;
+    s_ext_apply_total = total;
+    portEXIT_CRITICAL(&s_profile_ext_lock);
+}
 
 static int profile_classify_entry(const uint8_t *e)
 {
@@ -7762,6 +7789,13 @@ static void profile_apply_mark_entry(int idx)
     if (s_apply_idx < s_apply_blob.count) {
         s_apply_idx++;
     }
+    if (s_apply_external) {
+        portENTER_CRITICAL(&s_profile_ext_lock);
+        if (s_ext_apply_state == V2_PROFILE_APPLY_RUNNING) {
+            s_ext_apply_processed = s_apply_idx;
+        }
+        portEXIT_CRITICAL(&s_profile_ext_lock);
+    }
 }
 
 static void profile_apply_set_phase(uint8_t phase, uint32_t now, uint32_t delay)
@@ -7780,7 +7814,7 @@ static void profile_apply_wait_reload(uint8_t next_phase, uint32_t now)
     s_apply_tries = 0;
 }
 
-static void profile_start_apply(void)
+static void profile_start_apply(bool external)
 {
     s_apply_idx = 0;
     s_apply_ok = 0;
@@ -7803,15 +7837,26 @@ static void profile_start_apply(void)
     s_apply_target_band = PROFILE_BAND_UNKNOWN;
     s.reload_scheduled = false;   // apply owns its own reloads
     s_apply_active = true;
+    s_apply_external = external;
+    if (external) {
+        profile_ext_status_set(V2_PROFILE_APPLY_RUNNING, V2_PROFILE_ERR_NONE,
+                               0, s_apply_blob.count);
+    }
     profile_apply_set_phase(PROFILE_AP_BAND, now_ms(), 0);
 }
 
-static void profile_apply_abort(const char *msg)
+static void profile_apply_abort(const char *msg, uint8_t error)
 {
     s_apply_active = false;
     s_apply_tries = 0;
     s_apply_wait_stage = 0;
     s.refresh_quiet = false;
+    if (s_apply_external) {
+        s_apply_external = false;
+        profile_ext_status_set(V2_PROFILE_APPLY_FAILED, error,
+                               s_apply_idx, s_apply_blob.count);
+        return;
+    }
     toast(msg);
     scene_slide(SC_PROFILE, 1, -1);
 }
@@ -7831,7 +7876,7 @@ static void profile_apply_step(uint32_t now)
         return;
     }
     if (!crsf_params_is_loaded(MODULE_ID)) {
-        profile_apply_abort("DISCONNECTED");
+        profile_apply_abort("DISCONNECTED", V2_PROFILE_ERR_DISCONNECTED);
         return;
     }
 
@@ -7852,7 +7897,7 @@ static void profile_apply_step(uint32_t now)
             return;
         }
         if ((int32_t)(now - s_apply_wait_deadline_ms) >= 0) {
-            profile_apply_abort("RELOAD TIMEOUT");
+            profile_apply_abort("RELOAD TIMEOUT", V2_PROFILE_ERR_RELOAD_TIMEOUT);
         }
         return;
 
@@ -8026,6 +8071,12 @@ static void profile_apply_step(uint32_t now)
         if (s_apply_rest_idx >= s_apply_blob.count) {
             s_apply_active = false;
             s_apply_idx = s_apply_blob.count;
+            if (s_apply_external) {
+                s_apply_external = false;
+                profile_ext_status_set(V2_PROFILE_APPLY_DONE, V2_PROFILE_ERR_NONE,
+                                       s_apply_blob.count, s_apply_blob.count);
+                return;
+            }
             toast("APPLIED");
             schedule_param_refresh();
             scene_slide(SC_PROFILE, 1, -1);
@@ -8095,9 +8146,70 @@ static void profile_apply_step(uint32_t now)
     }
 
     default:
-        profile_apply_abort("APPLY ERROR");
+        profile_apply_abort("APPLY ERROR", V2_PROFILE_ERR_APPLY_ERROR);
         return;
     }
+}
+
+// Cancel a BLE-owned apply immediately (UI task context, e.g. before the
+// local UI enters settings). A normal BLE cancel request goes through
+// profile_ble_poll() on the next poll tick.
+static void profile_ext_cancel_now(void)
+{
+    if (s_apply_active && s_apply_external) {
+        s_apply_active = false;
+        s_apply_external = false;
+        s_apply_tries = 0;
+        s_apply_wait_stage = 0;
+        s.refresh_quiet = false;
+    }
+    portENTER_CRITICAL(&s_profile_ext_lock);
+    s_ext_apply_req = PROFILE_EXT_SLOT_NONE;
+    s_ext_apply_cancel = false;
+    s_ext_apply_state = V2_PROFILE_APPLY_IDLE;
+    s_ext_apply_error = V2_PROFILE_ERR_NONE;
+    s_ext_apply_processed = 0;
+    s_ext_apply_total = 0;
+    portEXIT_CRITICAL(&s_profile_ext_lock);
+}
+
+static void profile_ble_poll(uint32_t now)
+{
+    (void)now;
+    int8_t req = PROFILE_EXT_SLOT_NONE;
+    bool cancel = false;
+    portENTER_CRITICAL(&s_profile_ext_lock);
+    if (s_ext_apply_cancel) {
+        cancel = true;
+        s_ext_apply_cancel = false;
+        s_ext_apply_req = PROFILE_EXT_SLOT_NONE;
+    } else if (s_ext_apply_req >= 0) {
+        req = s_ext_apply_req;
+        s_ext_apply_req = PROFILE_EXT_SLOT_NONE;
+    }
+    portEXIT_CRITICAL(&s_profile_ext_lock);
+
+    if (cancel) {
+        profile_ext_cancel_now();
+        return;
+    }
+    if (req < 0) {
+        return;
+    }
+    if (s_apply_active) {
+        profile_ext_status_set(V2_PROFILE_APPLY_FAILED, V2_PROFILE_ERR_BUSY, 0, 0);
+        return;
+    }
+    if (!profile_read_slot((uint8_t)req, &s_apply_blob)) {
+        profile_ext_status_set(V2_PROFILE_APPLY_FAILED, V2_PROFILE_ERR_EMPTY, 0, 0);
+        return;
+    }
+    if (!crsf_params_is_loaded(MODULE_ID)) {
+        profile_ext_status_set(V2_PROFILE_APPLY_FAILED, V2_PROFILE_ERR_NOT_LOADED,
+                               0, s_apply_blob.count);
+        return;
+    }
+    profile_start_apply(true);
 }
 
 static void profile_button_bg(int x, int y, int w, int h, v2_color_t ring)
@@ -9083,6 +9195,7 @@ static bool enter_settings_mode(void)
     if (!v2_bridge_set_settings_mode(true)) {
         return false;
     }
+    profile_ext_cancel_now();
     s.monitor = false;
     s.slide_active = false;
     s.params_loaded = false;
@@ -9598,7 +9711,7 @@ static void handle_key(const v2_key_event_t *ev)
                 } else if (!crsf_params_is_loaded(MODULE_ID)) {
                     toast("LOADING PARAMS");
                 } else {
-                    profile_start_apply();
+                    profile_start_apply(false);
                 }
             }
         } else if (ev->key == V2_KEY_LEFT && press) {
@@ -9815,7 +9928,12 @@ static void poll_crsf(uint32_t now)
         crsf_driver_request_uid();
     }
 
+    profile_ble_poll(now);
+
     if (s.monitor) {
+        if (s_apply_active && s_apply_external) {
+            profile_apply_step(now);
+        }
         return;
     }
 
@@ -10212,6 +10330,100 @@ uint8_t v2_ui_current_quick_page(void)
 int8_t v2_ui_current_quick_row(void)
 {
     return s.quick_sel;
+}
+
+bool v2_ui_profile_get_meta(uint8_t slot, v2_profile_meta_t *out)
+{
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (slot >= PROFILE_SLOTS) {
+        return false;
+    }
+    profile_blob_t *b = (profile_blob_t *)malloc(sizeof(*b));
+    if (!b) {
+        return false;
+    }
+    const bool valid = profile_read_slot(slot, b);
+    if (valid) {
+        out->occupied = true;
+        out->model = b->model;
+        out->param_count = b->count;
+        profile_copy_str(out->device, sizeof(out->device), b->device);
+    }
+    free(b);
+    return valid;
+}
+
+uint8_t v2_ui_profile_save(uint8_t slot)
+{
+    if (slot >= PROFILE_SLOTS) {
+        return V2_PROFILE_SAVE_BAD_SLOT;
+    }
+    if (!crsf_params_is_loaded(MODULE_ID)) {
+        return V2_PROFILE_SAVE_NOT_LOADED;
+    }
+    profile_blob_t *b = (profile_blob_t *)malloc(sizeof(*b));
+    if (!b) {
+        return V2_PROFILE_SAVE_STORAGE_ERROR;
+    }
+    if (!profile_collect(b)) {
+        free(b);
+        return V2_PROFILE_SAVE_EMPTY;
+    }
+    const bool ok = profile_write_slot(slot, b);
+    free(b);
+    return ok ? V2_PROFILE_SAVE_OK : V2_PROFILE_SAVE_STORAGE_ERROR;
+}
+
+bool v2_ui_profile_apply_request(uint8_t slot)
+{
+    if (slot >= PROFILE_SLOTS) {
+        return false;
+    }
+    bool accepted = false;
+    portENTER_CRITICAL(&s_profile_ext_lock);
+    if (s_ext_apply_state != V2_PROFILE_APPLY_RUNNING) {
+        s_ext_apply_req = (int8_t)slot;
+        s_ext_apply_cancel = false;
+        s_ext_apply_state = V2_PROFILE_APPLY_RUNNING;
+        s_ext_apply_error = V2_PROFILE_ERR_NONE;
+        s_ext_apply_processed = 0;
+        s_ext_apply_total = 0;
+        accepted = true;
+    }
+    portEXIT_CRITICAL(&s_profile_ext_lock);
+    return accepted;
+}
+
+void v2_ui_profile_apply_cancel(void)
+{
+    portENTER_CRITICAL(&s_profile_ext_lock);
+    if (s_ext_apply_state == V2_PROFILE_APPLY_RUNNING) {
+        s_ext_apply_cancel = true;
+    } else {
+        s_ext_apply_req = PROFILE_EXT_SLOT_NONE;
+        s_ext_apply_cancel = false;
+        s_ext_apply_state = V2_PROFILE_APPLY_IDLE;
+        s_ext_apply_error = V2_PROFILE_ERR_NONE;
+        s_ext_apply_processed = 0;
+        s_ext_apply_total = 0;
+    }
+    portEXIT_CRITICAL(&s_profile_ext_lock);
+}
+
+void v2_ui_profile_apply_get_status(v2_profile_apply_status_t *out)
+{
+    if (!out) {
+        return;
+    }
+    portENTER_CRITICAL(&s_profile_ext_lock);
+    out->state = s_ext_apply_state;
+    out->error = s_ext_apply_error;
+    out->processed = s_ext_apply_processed;
+    out->total = s_ext_apply_total;
+    portEXIT_CRITICAL(&s_profile_ext_lock);
 }
 
 /* Whether a page transition is still on screen. The ELRS pages animate all

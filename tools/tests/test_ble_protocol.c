@@ -447,7 +447,7 @@ static void test_pong_status(void)
     size_t n = ble_build_pong(&p, buf, sizeof(buf));
     TEST_ASSERT(n == 7);
     TEST_ASSERT(buf[0] == 1 && buf[1] == 1 && buf[2] == 2 && buf[3] == 3);
-    TEST_ASSERT(buf[4] == 0xFF && buf[5] == 0x00 && buf[6] == 1);
+    TEST_ASSERT(buf[4] == 0xFF && buf[5] == 0x01 && buf[6] == 1);
     TEST_ASSERT(ble_build_pong(&p, buf, 6) == 0);
     TEST_ASSERT(ble_build_pong(NULL, buf, sizeof(buf)) == 0);
     ble_pong_payload_t po;
@@ -1071,6 +1071,208 @@ static void test_fc_codecs(void)
     TEST_ASSERT((BLE_CAP_ALL & BLE_CAP_FC_MODES) != 0);
 }
 
+
+static void test_profiles(void)
+{
+    uint8_t buf[128];
+    uint8_t slot = 0xFF;
+
+    /* Slot requests: exactly one byte, slot 0..2. */
+    TEST_ASSERT(ble_build_profile_slot_request(0, buf, sizeof(buf)) == 1 && buf[0] == 0);
+    TEST_ASSERT(ble_parse_profile_slot_request(buf, 1, &slot) && slot == 0);
+    TEST_ASSERT(ble_build_profile_slot_request(2, buf, sizeof(buf)) == 1 && buf[0] == 2);
+    TEST_ASSERT(ble_parse_profile_slot_request(buf, 1, &slot) && slot == 2);
+    TEST_ASSERT(ble_build_profile_slot_request(3, buf, sizeof(buf)) == 0);
+    TEST_ASSERT(ble_build_profile_slot_request(0, buf, 0) == 0);
+    buf[0] = 3;
+    TEST_ASSERT(!ble_parse_profile_slot_request(buf, 1, &slot));
+    buf[0] = 0;
+    TEST_ASSERT(!ble_parse_profile_slot_request(buf, 0, &slot));
+    TEST_ASSERT(!ble_parse_profile_slot_request(buf, 2, &slot));
+    TEST_ASSERT(!ble_parse_profile_slot_request(NULL, 1, &slot));
+    TEST_ASSERT(!ble_parse_profile_slot_request(buf, 1, NULL));
+
+    /* Profiles list: metadata for three slots, device names variable length. */
+    ble_profiles_payload_t p;
+    memset(&p, 0, sizeof(p));
+    p.status = BLE_PROFILE_LIST_OK;
+    p.slot_count = BLE_PROFILE_SLOTS;
+    p.occupied[0] = 1;
+    p.model[0] = 12;
+    p.count[0] = 20;
+    strcpy(p.device[0], "ELRS 2.4GHz");
+    p.device_len[0] = (uint8_t)strlen(p.device[0]);
+    p.occupied[2] = 1;
+    p.model[2] = 63;
+    p.count[2] = 1;
+    strcpy(p.device[2], "ELRS");
+    p.device_len[2] = 4;
+    const size_t expected = 2 + (4 + 11) + 4 + (4 + 4);
+    size_t n = ble_build_profiles_response(&p, buf, sizeof(buf));
+    TEST_ASSERT(n == expected);
+    TEST_ASSERT(buf[0] == BLE_PROFILE_LIST_OK && buf[1] == BLE_PROFILE_SLOTS);
+    TEST_ASSERT(buf[2] == 1 && buf[3] == 12 && buf[4] == 20 && buf[5] == 11);
+    TEST_ASSERT(memcmp(&buf[6], "ELRS 2.4GHz", 11) == 0);
+    const size_t slot1 = 6 + 11;
+    TEST_ASSERT(buf[slot1] == 0 && buf[slot1 + 1] == 0 && buf[slot1 + 2] == 0 &&
+                buf[slot1 + 3] == 0);
+    const size_t slot2 = slot1 + 4;
+    TEST_ASSERT(buf[slot2] == 1 && buf[slot2 + 1] == 63 && buf[slot2 + 2] == 1 &&
+                buf[slot2 + 3] == 4 && memcmp(&buf[slot2 + 4], "ELRS", 4) == 0);
+
+    ble_profiles_payload_t out;
+    TEST_ASSERT(ble_parse_profiles_response(buf, n, &out));
+    TEST_ASSERT(out.status == BLE_PROFILE_LIST_OK && out.slot_count == 3);
+    TEST_ASSERT(out.occupied[0] == 1 && out.model[0] == 12 && out.count[0] == 20 &&
+                out.device_len[0] == 11 && strcmp(out.device[0], "ELRS 2.4GHz") == 0);
+    TEST_ASSERT(out.occupied[1] == 0 && out.device_len[1] == 0 && out.device[1][0] == '\0');
+    TEST_ASSERT(out.occupied[2] == 1 && out.model[2] == 63 && out.count[2] == 1 &&
+                out.device_len[2] == 4 && strcmp(out.device[2], "ELRS") == 0);
+
+    /* Max device length and capacity checks. */
+    ble_profiles_payload_t maxp;
+    memset(&maxp, 0, sizeof(maxp));
+    maxp.status = BLE_PROFILE_LIST_OK;
+    maxp.slot_count = BLE_PROFILE_SLOTS;
+    maxp.occupied[0] = 1;
+    maxp.device_len[0] = BLE_PROFILE_DEVICE_MAX;
+    memset(maxp.device[0], 'A', BLE_PROFILE_DEVICE_MAX);
+    const uint8_t maxdev = (uint8_t)BLE_PROFILE_DEVICE_MAX;
+    n = ble_build_profiles_response(&maxp, buf, sizeof(buf));
+    TEST_ASSERT(n == 2 + 3 * 4 + BLE_PROFILE_DEVICE_MAX);
+    TEST_ASSERT(ble_parse_profiles_response(buf, n, &out));
+    TEST_ASSERT(out.device_len[0] == maxdev &&
+                strlen(out.device[0]) == BLE_PROFILE_DEVICE_MAX);
+    TEST_ASSERT(ble_build_profiles_response(&maxp, buf, n - 1) == 0);
+    maxp.device_len[0] = BLE_PROFILE_DEVICE_MAX + 1;
+    TEST_ASSERT(ble_build_profiles_response(&maxp, buf, sizeof(buf)) == 0);
+    maxp.device_len[0] = 0;
+    maxp.occupied[0] = 2;
+    TEST_ASSERT(ble_build_profiles_response(&maxp, buf, sizeof(buf)) == 0);
+    maxp.occupied[0] = 0;
+    maxp.slot_count = 2;
+    TEST_ASSERT(ble_build_profiles_response(&maxp, buf, sizeof(buf)) == 0);
+
+    /* Error list responses are a single status byte. */
+    p.status = BLE_PROFILE_LIST_NOT_CONFIG;
+    n = ble_build_profiles_response(&p, buf, sizeof(buf));
+    TEST_ASSERT(n == 1 && buf[0] == BLE_PROFILE_LIST_NOT_CONFIG);
+    TEST_ASSERT(ble_parse_profiles_response(buf, n, &out));
+    TEST_ASSERT(out.status == BLE_PROFILE_LIST_NOT_CONFIG);
+    TEST_ASSERT(!ble_parse_profiles_response(buf, 2, &out));
+    p.status = 99;
+    TEST_ASSERT(ble_build_profiles_response(&p, buf, sizeof(buf)) == 1);
+    TEST_ASSERT(!ble_parse_profiles_response(buf, 1, &out));
+
+    /* Malformed lists: truncated, trailing, bad slot count/occupied/device len. */
+    memset(&p, 0, sizeof(p));
+    p.status = BLE_PROFILE_LIST_OK;
+    p.slot_count = 3;
+    p.occupied[0] = 1;
+    p.device_len[0] = 2;
+    memcpy(p.device[0], "TX", 2);
+    n = ble_build_profiles_response(&p, buf, sizeof(buf));
+    TEST_ASSERT(ble_parse_profiles_response(buf, n, &out));
+    TEST_ASSERT(!ble_parse_profiles_response(buf, n - 1, &out));
+    TEST_ASSERT(!ble_parse_profiles_response(buf, n + 1, &out));
+    TEST_ASSERT(!ble_parse_profiles_response(NULL, n, &out));
+    TEST_ASSERT(!ble_parse_profiles_response(buf, n, NULL));
+    uint8_t bad[128];
+    memcpy(bad, buf, n);
+    bad[1] = 2;
+    TEST_ASSERT(!ble_parse_profiles_response(bad, n, &out));
+    memcpy(bad, buf, n);
+    bad[2] = 2;
+    TEST_ASSERT(!ble_parse_profiles_response(bad, n, &out));
+    memcpy(bad, buf, n);
+    bad[5] = BLE_PROFILE_DEVICE_MAX + 1;
+    TEST_ASSERT(!ble_parse_profiles_response(bad, n, &out));
+
+    /* Save / apply responses are single status bytes. */
+    uint8_t st = 0xFF;
+    TEST_ASSERT(ble_build_profile_save_response(BLE_PROFILE_SAVE_STORAGE_ERROR,
+                                                buf, sizeof(buf)) == 1);
+    TEST_ASSERT(ble_parse_profile_save_response(buf, 1, &st) &&
+                st == BLE_PROFILE_SAVE_STORAGE_ERROR);
+    TEST_ASSERT(!ble_parse_profile_save_response(buf, 0, &st));
+    TEST_ASSERT(!ble_parse_profile_save_response(buf, 2, &st));
+    TEST_ASSERT(ble_build_profile_apply_response(BLE_PROFILE_APPLY_BUSY,
+                                                 buf, sizeof(buf)) == 1);
+    TEST_ASSERT(ble_parse_profile_apply_response(buf, 1, &st) &&
+                st == BLE_PROFILE_APPLY_BUSY);
+    TEST_ASSERT(!ble_parse_profile_apply_response(buf, 0, &st));
+    TEST_ASSERT(ble_build_profile_apply_response(0, NULL, 1) == 0);
+
+    /* Apply status: 5-byte OK payload, single-byte errors. */
+    ble_profile_status_payload_t s;
+    memset(&s, 0, sizeof(s));
+    s.status = BLE_PROFILE_APPLY_OK;
+    s.state = BLE_PROFILE_STATE_RUNNING;
+    s.error = BLE_PROFILE_ERR_NONE;
+    s.processed = 7;
+    s.total = 20;
+    n = ble_build_profile_status_response(&s, buf, sizeof(buf));
+    TEST_ASSERT(n == 5);
+    TEST_ASSERT(buf[0] == 0 && buf[1] == BLE_PROFILE_STATE_RUNNING &&
+                buf[2] == BLE_PROFILE_ERR_NONE && buf[3] == 7 && buf[4] == 20);
+    ble_profile_status_payload_t sp;
+    TEST_ASSERT(ble_parse_profile_status_response(buf, 5, &sp));
+    TEST_ASSERT(sp.status == BLE_PROFILE_APPLY_OK &&
+                sp.state == BLE_PROFILE_STATE_RUNNING &&
+                sp.error == BLE_PROFILE_ERR_NONE && sp.processed == 7 && sp.total == 20);
+    TEST_ASSERT(!ble_parse_profile_status_response(buf, 4, &sp));
+    TEST_ASSERT(!ble_parse_profile_status_response(buf, 6, &sp));
+    TEST_ASSERT(!ble_parse_profile_status_response(NULL, 5, &sp));
+    TEST_ASSERT(!ble_parse_profile_status_response(buf, 5, NULL));
+
+    s.status = BLE_PROFILE_APPLY_AUTH_REQUIRED;
+    n = ble_build_profile_status_response(&s, buf, sizeof(buf));
+    TEST_ASSERT(n == 1 && buf[0] == BLE_PROFILE_APPLY_AUTH_REQUIRED);
+    TEST_ASSERT(ble_parse_profile_status_response(buf, 1, &sp));
+    TEST_ASSERT(sp.status == BLE_PROFILE_APPLY_AUTH_REQUIRED);
+    TEST_ASSERT(!ble_parse_profile_status_response(buf, 2, &sp));
+
+    /* Invalid status fields are rejected by builder and parser. */
+    s.status = BLE_PROFILE_APPLY_OK;
+    s.state = 4;
+    TEST_ASSERT(ble_build_profile_status_response(&s, buf, sizeof(buf)) == 0);
+    s.state = BLE_PROFILE_STATE_FAILED;
+    s.error = 7;
+    TEST_ASSERT(ble_build_profile_status_response(&s, buf, sizeof(buf)) == 0);
+    s.error = BLE_PROFILE_ERR_CANCELLED;
+    s.processed = 21;
+    TEST_ASSERT(ble_build_profile_status_response(&s, buf, sizeof(buf)) == 0);
+    s.processed = 7;
+    s.total = BLE_PROFILE_MAX_FIELDS + 1;
+    TEST_ASSERT(ble_build_profile_status_response(&s, buf, sizeof(buf)) == 0);
+    s.total = 20;
+    TEST_ASSERT(ble_build_profile_status_response(&s, buf, 4) == 0);
+
+    uint8_t good_status[5] = { 0, BLE_PROFILE_STATE_DONE, BLE_PROFILE_ERR_NONE, 20, 20 };
+    TEST_ASSERT(ble_parse_profile_status_response(good_status, 5, &sp));
+    uint8_t bad_status[5];
+    memcpy(bad_status, good_status, 5);
+    bad_status[1] = 4;
+    TEST_ASSERT(!ble_parse_profile_status_response(bad_status, 5, &sp));
+    memcpy(bad_status, good_status, 5);
+    bad_status[2] = 7;
+    TEST_ASSERT(!ble_parse_profile_status_response(bad_status, 5, &sp));
+    memcpy(bad_status, good_status, 5);
+    bad_status[3] = 21;
+    TEST_ASSERT(!ble_parse_profile_status_response(bad_status, 5, &sp));
+    memcpy(bad_status, good_status, 5);
+    bad_status[4] = BLE_PROFILE_MAX_FIELDS + 1;
+    TEST_ASSERT(!ble_parse_profile_status_response(bad_status, 5, &sp));
+
+    /* New opcodes/capability follow the request|0x80 and bitmap conventions. */
+    TEST_ASSERT(BLE_OP_PROFILES_RESP == (BLE_OP_GET_PROFILES | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_SAVE_PROFILE_RESP == (BLE_OP_SAVE_PROFILE | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_APPLY_PROFILE_RESP == (BLE_OP_APPLY_PROFILE | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_PROFILE_STATUS_RESP == (BLE_OP_PROFILE_STATUS | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT((BLE_CAP_ALL & BLE_CAP_PROFILES) != 0);
+    TEST_ASSERT(BLE_CAP_ALL == 0x01FFu);
+}
+
 void test_ble_protocol(void)
 {
     test_crc();
@@ -1082,4 +1284,5 @@ void test_ble_protocol(void)
     test_param_descriptor();
     test_telemetry();
     test_fc_codecs();
+    test_profiles();
 }

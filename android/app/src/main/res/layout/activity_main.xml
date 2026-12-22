@@ -12,50 +12,35 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingLeft="14dp"
-        android:paddingTop="14dp"
-        android:paddingRight="14dp"
-        android:paddingBottom="22dp">
+        android:paddingLeft="12dp"
+        android:paddingTop="12dp"
+        android:paddingRight="12dp"
+        android:paddingBottom="24dp">
 
-        <!-- Header: full-width title (alert/threshold buttons live in the telemetry card) -->
+        <com.elrshelper.remote.ui.FullWidthTitleView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical">
+            android:layout_marginTop="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1"
+                android:background="@color/border_soft" />
 
-                <com.elrshelper.remote.ui.FullWidthTitleView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="BLE 遥测 · 参数配置 · 语音告警"
-                        android:textColor="@color/text_muted"
-                        android:textSize="11sp" />
-
-                    <Button
-                        android:id="@+id/btnThemeEditor"
-                        style="@style/BtnGhostSmall"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="8dp"
-                        android:text="@string/theme_editor_title" />
-                </LinearLayout>
-            </LinearLayout>
+            <Button
+                android:id="@+id/btnThemeEditor"
+                style="@style/BtnGhostSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_marginStart="10dp"
+                android:text="@string/theme_editor_title" />
         </LinearLayout>
 
         <include layout="@layout/section_connection" />

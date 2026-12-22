@@ -2,18 +2,15 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     style="@style/Card">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+    <LinearLayout style="@style/SectionHeader">
+        <View style="@style/SectionMarker" />
 
         <TextView
             style="@style/SectionTitle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="配置模式 / 参数设置" />
+            android:text="参数配置" />
 
         <TextView
             android:id="@+id/tvConfigModeChip"
@@ -21,25 +18,17 @@
             android:text="监控模式" />
     </LinearLayout>
 
-    <TextView
-        android:id="@+id/tvConfigHint"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:lineSpacingExtra="2dp"
-        android:text="进入配置模式需要先完成 PIN 认证。配置模式下 RC 转发保持正常，参数读写通过转发空隙完成。"
-        android:textColor="@color/text_secondary"
-        android:textSize="12sp" />
+    <View style="@style/SectionRule" />
 
     <TextView
         android:id="@+id/tvConfigStatus"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="10dp"
         android:lineSpacingExtra="2dp"
-        android:text="尚未连接设备"
         android:textColor="@color/text_primary"
-        android:textSize="13sp" />
+        android:textSize="12sp"
+        android:visibility="gone" />
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -65,17 +54,215 @@
             android:text="退出配置模式" />
     </LinearLayout>
 
-    <TextView
-        android:id="@+id/tvParamsMeta"
+    <View style="@style/Divider" />
+
+    <LinearLayout
+        android:id="@+id/profileSection"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:fontFamily="monospace"
-        android:text="参数已加载: 否 · 数量: -- · 修订: --"
-        android:textColor="@color/text_muted"
-        android:textSize="11sp" />
+        android:orientation="vertical"
+        android:visibility="gone">
 
-    <View style="@style/Divider" />
+        <TextView
+            style="@style/BlockTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="槽位" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_param_row"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingLeft="8dp"
+                android:paddingTop="8dp"
+                android:paddingRight="4dp"
+                android:paddingBottom="8dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/RowValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="槽位 1" />
+
+                    <TextView
+                        android:id="@+id/tvProfileSlot0"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:ellipsize="end"
+                        android:singleLine="true"
+                        android:text="空"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btnProfileSave0"
+                    style="@style/BtnGhostSmall"
+                    android:layout_width="52dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:text="保存" />
+
+                <Button
+                    android:id="@+id/btnProfileApply0"
+                    style="@style/BtnPrimarySmall"
+                    android:layout_width="52dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:text="应用" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_param_row"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingLeft="8dp"
+                android:paddingTop="8dp"
+                android:paddingRight="4dp"
+                android:paddingBottom="8dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/RowValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="槽位 2" />
+
+                    <TextView
+                        android:id="@+id/tvProfileSlot1"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:ellipsize="end"
+                        android:singleLine="true"
+                        android:text="空"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btnProfileSave1"
+                    style="@style/BtnGhostSmall"
+                    android:layout_width="52dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:text="保存" />
+
+                <Button
+                    android:id="@+id/btnProfileApply1"
+                    style="@style/BtnPrimarySmall"
+                    android:layout_width="52dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:text="应用" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_param_row"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingLeft="8dp"
+                android:paddingTop="8dp"
+                android:paddingRight="4dp"
+                android:paddingBottom="8dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/RowValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="槽位 3" />
+
+                    <TextView
+                        android:id="@+id/tvProfileSlot2"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:ellipsize="end"
+                        android:singleLine="true"
+                        android:text="空"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btnProfileSave2"
+                    style="@style/BtnGhostSmall"
+                    android:layout_width="52dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:text="保存" />
+
+                <Button
+                    android:id="@+id/btnProfileApply2"
+                    style="@style/BtnPrimarySmall"
+                    android:layout_width="52dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:text="应用" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/profileStatusRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <ProgressBar
+                android:id="@+id/pbProfile"
+                style="?android:attr/progressBarStyleSmall"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:layout_marginEnd="8dp"
+                android:indeterminate="true"
+                android:indeterminateTint="@color/accent"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvProfileStatus"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:lineSpacingExtra="2dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <View style="@style/Divider" />
+    </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -88,7 +275,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="参数设置" />
+            android:text="参数" />
 
         <Button
             android:id="@+id/btnReloadParams"
@@ -99,11 +286,13 @@
     </LinearLayout>
 
     <LinearLayout
+        android:id="@+id/paramStatusRow"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:orientation="horizontal"
+        android:visibility="gone">
 
         <ProgressBar
             android:id="@+id/pbParams"
@@ -121,7 +310,6 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:lineSpacingExtra="2dp"
-            android:text="认证并进入配置模式后自动读取参数。"
             android:textColor="@color/text_secondary"
             android:textSize="12sp" />
     </LinearLayout>
@@ -132,14 +320,4 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
         android:orientation="vertical" />
-
-    <TextView
-        android:id="@+id/tvParamsEmpty"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:lineSpacingExtra="2dp"
-        android:text="尚无参数。请先连接设备、完成认证并进入配置模式。"
-        android:textColor="@color/text_muted"
-        android:textSize="12sp" />
 </LinearLayout>

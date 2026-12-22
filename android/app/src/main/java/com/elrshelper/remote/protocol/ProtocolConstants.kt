@@ -57,6 +57,10 @@ object Opcodes {
     const val GET_UID = 0x23
     const val SET_BIND_PHRASE = 0x24
     const val SET_MODEL_ID = 0x25
+    const val GET_PROFILES = 0x26
+    const val SAVE_PROFILE = 0x27
+    const val APPLY_PROFILE = 0x28
+    const val PROFILE_STATUS = 0x29
 
     const val FC_FETCH_START = 0x30
     const val FC_FETCH_STATUS = 0x31
@@ -75,6 +79,10 @@ object Opcodes {
     const val GET_UID_RESP = GET_UID or 0x80
     const val SET_BIND_PHRASE_RESP = SET_BIND_PHRASE or 0x80
     const val SET_MODEL_ID_RESP = SET_MODEL_ID or 0x80
+    const val PROFILES_RESP = GET_PROFILES or 0x80
+    const val SAVE_PROFILE_RESP = SAVE_PROFILE or 0x80
+    const val APPLY_PROFILE_RESP = APPLY_PROFILE or 0x80
+    const val PROFILE_STATUS_RESP = PROFILE_STATUS or 0x80
     const val FC_FETCH_START_RESP = FC_FETCH_START or 0x80
     const val FC_FETCH_STATUS_RESP = FC_FETCH_STATUS or 0x80
     const val FC_GET_MODE_RESP = FC_GET_MODE or 0x80
@@ -93,4 +101,5 @@ object Capabilities {
     const val FC_MODES = 0x20
     const val LARGE_CHUNKS = 0x40
     const val MODEL_ID_WRITE = 0x80
+    const val PROFILES = 0x100
 }

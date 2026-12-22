@@ -51,28 +51,28 @@ class ModeRangeBarView @JvmOverloads constructor(
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
 
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF1B2A3A")
+        color = context.getColor(R.color.track)
     }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = context.getColor(R.color.accent)
     }
     private val handleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF0C131C")
+        color = Color.parseColor("#FF000000")
         style = Paint.Style.STROKE
         strokeWidth = dp(2f)
     }
     private val markerOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF0C131C")
+        color = Color.parseColor("#FF000000")
     }
     private val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = context.getColor(R.color.accent)
     }
     private val pipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF40556B")
+        color = Color.parseColor("#FF34343E")
         strokeWidth = dp(1f)
     }
     private val pipLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF7C90A5")
+        color = Color.parseColor("#FF80808C")
         textSize = sp(9.5f)
         typeface = Typeface.MONOSPACE
         textAlign = Paint.Align.CENTER

@@ -58,3 +58,58 @@ void v2_ui_ble_config_notify(bool active);
  * once after the cache is filled. No effect when the cache is empty.
  */
 void v2_ui_refresh_dashboard(void);
+
+/* ---- parameter profile slots (shared with the local Profiles pages) ---- */
+#define V2_PROFILE_SLOTS 3
+#define V2_PROFILE_DEVICE_MAX 23
+
+typedef struct {
+    bool occupied;
+    uint8_t model;
+    uint8_t param_count;
+    char device[V2_PROFILE_DEVICE_MAX + 1]; /* NUL-terminated */
+} v2_profile_meta_t;
+
+typedef enum {
+    V2_PROFILE_SAVE_OK = 0,
+    V2_PROFILE_SAVE_NOT_LOADED = 1,
+    V2_PROFILE_SAVE_EMPTY = 2,
+    V2_PROFILE_SAVE_BAD_SLOT = 3,
+    V2_PROFILE_SAVE_STORAGE_ERROR = 4,
+} v2_profile_save_status_t;
+
+typedef enum {
+    V2_PROFILE_APPLY_IDLE = 0,
+    V2_PROFILE_APPLY_RUNNING = 1,
+    V2_PROFILE_APPLY_DONE = 2,
+    V2_PROFILE_APPLY_FAILED = 3,
+} v2_profile_apply_state_t;
+
+typedef enum {
+    V2_PROFILE_ERR_NONE = 0,
+    V2_PROFILE_ERR_EMPTY = 1,
+    V2_PROFILE_ERR_NOT_LOADED = 2,
+    V2_PROFILE_ERR_DISCONNECTED = 3,
+    V2_PROFILE_ERR_RELOAD_TIMEOUT = 4,
+    V2_PROFILE_ERR_APPLY_ERROR = 5,
+    V2_PROFILE_ERR_CANCELLED = 6,
+    V2_PROFILE_ERR_BUSY = 7,
+} v2_profile_apply_error_t;
+
+typedef struct {
+    uint8_t state;      /* v2_profile_apply_state_t */
+    uint8_t error;      /* v2_profile_apply_error_t */
+    uint8_t processed;  /* entries processed so far (0..total) */
+    uint8_t total;      /* entries in the slot */
+} v2_profile_apply_status_t;
+
+/*
+ * BLE-facing profile API. Safe to call from the BLE task: get_meta/save only
+ * touch NVS and the thread-safe CRSF snapshots; apply_request/apply_cancel/
+ * get_status communicate with the UI task through a spinlock-protected box.
+ */
+bool v2_ui_profile_get_meta(uint8_t slot, v2_profile_meta_t *out);
+uint8_t v2_ui_profile_save(uint8_t slot);
+bool v2_ui_profile_apply_request(uint8_t slot);
+void v2_ui_profile_apply_cancel(void);
+void v2_ui_profile_apply_get_status(v2_profile_apply_status_t *out);

@@ -76,6 +76,16 @@ import com.elrshelper.remote.protocol.ParamStatus
 import com.elrshelper.remote.protocol.ParamType
 import com.elrshelper.remote.protocol.Pong
 import com.elrshelper.remote.protocol.PongCodec
+import com.elrshelper.remote.protocol.ProfileApplyError
+import com.elrshelper.remote.protocol.ProfileApplyStartStatus
+import com.elrshelper.remote.protocol.ProfileApplyState
+import com.elrshelper.remote.protocol.ProfileApplyStatus
+import com.elrshelper.remote.protocol.ProfileRequestStatus
+import com.elrshelper.remote.protocol.ProfileSaveStatus
+import com.elrshelper.remote.protocol.ProfileSlotInfo
+import com.elrshelper.remote.protocol.ProfileStatusResponse
+import com.elrshelper.remote.protocol.ProfilesCodec
+import com.elrshelper.remote.protocol.ProfilesResponse
 import com.elrshelper.remote.protocol.ProtocolConstants
 import com.elrshelper.remote.protocol.ProtocolController
 import com.elrshelper.remote.protocol.ProtocolScheduler
@@ -93,6 +103,7 @@ import com.elrshelper.remote.settings.FcConfigMeta
 import com.elrshelper.remote.settings.FcModePrefs
 import com.elrshelper.remote.ui.ChannelBarsView
 import com.elrshelper.remote.ui.ModeRangeBarView
+import com.elrshelper.remote.ui.SegmentedBarView
 import com.elrshelper.remote.ui.SettingsDialog
 import com.elrshelper.remote.ui.Ui
 import com.elrshelper.remote.vibration.VibrationPlayer
@@ -151,13 +162,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     // ---- views: connection ----
     private lateinit var tvBleState: TextView
-    private lateinit var tvDeviceName: TextView
     private lateinit var tvModuleInfo: TextView
-    private lateinit var tvHelperFw: TextView
     private lateinit var tvModeChip: TextView
     private lateinit var tvAuthChip: TextView
-    private lateinit var tvOwnChip: TextView
-    private lateinit var tvCapabilities: TextView
     private lateinit var spinnerDevices: Spinner
     private lateinit var btnScan: Button
     private lateinit var btnConnect: Button
@@ -168,7 +175,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     // ---- views: telemetry ----
     private lateinit var tvTelemetryChip: TextView
     private lateinit var tvAlertLine: TextView
-    private lateinit var tvLinkState: TextView
     private lateinit var tvRssi1: TextView
     private lateinit var tvRssi2: TextView
     private lateinit var tvLq: TextView
@@ -176,50 +182,55 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private lateinit var tvAntenna: TextView
     private lateinit var tvRfMode: TextView
     private lateinit var tvTxPower: TextView
-    private lateinit var tvPackets: TextView
-    private lateinit var tvDownlink: TextView
-    private lateinit var tvBatteryState: TextView
+    private lateinit var tvDownlinkLq: TextView
+    private lateinit var tvDownlinkRssi: TextView
+    private lateinit var tvDownlinkSnr: TextView
+    private lateinit var upLqBar: SegmentedBarView
+    private lateinit var downLqBar: SegmentedBarView
     private lateinit var tvBatteryVoltage: TextView
     private lateinit var tvBatteryCurrent: TextView
     private lateinit var tvBatteryRemaining: TextView
     private lateinit var tvBatteryCells: TextView
     private lateinit var tvBatteryPerCell: TextView
-    private lateinit var tvGpsState: TextView
+    private lateinit var tvBatteryCapacity: TextView
+    private lateinit var batteryBar: SegmentedBarView
     private lateinit var tvGpsLat: TextView
     private lateinit var tvGpsLon: TextView
     private lateinit var tvGpsSats: TextView
     private lateinit var tvGpsAlt: TextView
     private lateinit var tvGpsSpeed: TextView
     private lateinit var tvGpsHeading: TextView
-    private lateinit var tvAttitudeState: TextView
     private lateinit var tvPitch: TextView
     private lateinit var tvRoll: TextView
     private lateinit var tvYaw: TextView
     private lateinit var tvFlightMode: TextView
-    private lateinit var tvElrsState: TextView
     private lateinit var tvElrsLine: TextView
-    private lateinit var tvElrsMessage: TextView
-    private lateinit var tvChannelsState: TextView
     private lateinit var channelBars: ChannelBarsView
 
     // ---- views: config ----
     private lateinit var tvConfigModeChip: TextView
-    private lateinit var tvConfigHint: TextView
     private lateinit var tvConfigStatus: TextView
     private lateinit var btnEnterConfig: Button
     private lateinit var btnExitConfig: Button
-    private lateinit var tvParamsMeta: TextView
 
     // ---- views: parameters ----
     private lateinit var btnReloadParams: Button
     private lateinit var pbParams: ProgressBar
     private lateinit var tvParamStatus: TextView
+    private lateinit var paramStatusRow: LinearLayout
     private lateinit var paramsContainer: LinearLayout
-    private lateinit var tvParamsEmpty: TextView
+
+    // ---- views: parameter profile slots ----
+    private lateinit var profileSection: LinearLayout
+    private lateinit var profileStatusRow: LinearLayout
+    private lateinit var pbProfile: ProgressBar
+    private lateinit var tvProfileStatus: TextView
+    private val profileSlotViews = ArrayList<TextView>()
+    private val profileSaveButtons = ArrayList<Button>()
+    private val profileApplyButtons = ArrayList<Button>()
 
     // ---- views: FC channel mode announcements ----
     private lateinit var tvFcChip: TextView
-    private lateinit var tvFcHint: TextView
     private lateinit var spinnerFcLang: Spinner
     private lateinit var btnFcFetch: Button
     private lateinit var btnFcModeOnly: Button
@@ -227,9 +238,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private lateinit var btnFcDefault: Button
     private lateinit var pbFc: ProgressBar
     private lateinit var tvFcStatus: TextView
-    private lateinit var tvFcSummary: TextView
+    private lateinit var fcStatusRow: LinearLayout
     private lateinit var fcModesContainer: LinearLayout
-    private lateinit var tvFcEmpty: TextView
 
     // ---- core ----
     private lateinit var ble: BleClient
@@ -254,7 +264,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     // ---- BLE / scan state ----
     private var bleState: BleState = BleState.IDLE
-    private var bleDetail: String = ""
     private var scanEntries: List<ScanEntry> = emptyList()
     private var selectedAddress: String? = null
     private var deviceAdapter: ArrayAdapter<String>? = null
@@ -302,7 +311,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var fetchCount = 0
     private var fetchNextField = 1
     private var fetchEndField = 0
-    private var fetchDoneCount = 0
     private var fetchInFlight = HashSet<Int>()
     private var fetchRetryCounts = HashMap<Int, Int>()
     private var fetchRetryPending = HashSet<Int>()
@@ -326,18 +334,26 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var uidSessionToken = 0
     private var uidPollRunnable: Runnable? = null
 
+    // ---- module-stored parameter profile slots ----
+    private var profileSlots: List<ProfileSlotInfo> =
+        List(ProfilesCodec.SLOT_COUNT) { ProfileSlotInfo(false, 0, 0, "") }
+    private var profilesLoaded = false
+    private var profilesFetching = false
+    private var profileFetchToken = 0
+    private var profileOpToken = 0
+    private var profileBusy = false
+    private var profileApplying = false
+    private var profileApplySlot: Int? = null
+    private var profileApplyStartedAt = 0L
+    private var profileStatusInFlight = false
+    private var profileStatusRunnable: Runnable? = null
+    private var profileStatusText: String? = null
+    private var profileStatusIsError = false
+
     // ---- telemetry UI state ----
     private var lastTelemetry: Telemetry? = null
     private var lastTelemetryAtMs = 0L
-    private var telemetryEverReceived = false
     private var lastRenderedStale = false
-    private var everLinkValid = false
-    private var everElrsValid = false
-    private var everBatteryValid = false
-    private var everGpsValid = false
-    private var everAttitudeValid = false
-    private var everFlightModeValid = false
-    private var everChannelsValid = false
 
     // ---- FC channel mode announcements ----
     private var fcLanguage = VoiceLanguage.ZH
@@ -394,7 +410,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             if (lastTelemetry != null && stale != lastRenderedStale) {
                 renderTelemetryFull(stale, now)
             } else {
-                updateTelemetryAgeChip(now, stale)
+                updateTelemetryAgeChip(stale)
             }
             updateAlertLine()
             handler.postDelayed(this, UI_TICK_MS)
@@ -450,7 +466,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         updateMuteUi()
         updateScanResults(emptyList(), false)
         renderTelemetryFull(false, now())
-        updateTelemetryAgeChip(now(), false)
+        updateTelemetryAgeChip(false)
         updateAlertLine()
         updateConnectionUi()
         updateConfigUi()
@@ -459,9 +475,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         handler.postDelayed(uiTick, UI_TICK_MS)
 
         if (!hasBlePermissions()) {
-            tvConnMessage.text = "点击“扫描”授予蓝牙权限并搜索 ELRS-Helper。"
+            setConnMessage("需要蓝牙权限", error = true)
         } else if (!ble.isBluetoothEnabled()) {
-            tvConnMessage.text = "蓝牙未开启：点击“扫描”并允许开启蓝牙。"
+            setConnMessage("蓝牙未开启", error = true)
         } else {
             handler.postDelayed({
                 if (!destroyed && !initialScanDone && bleState == BleState.IDLE) {
@@ -507,7 +523,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         super.onResume()
         if (!destroyed && bleState == BleState.BLUETOOTH_OFF && ble.isBluetoothEnabled()) {
             bleState = BleState.IDLE
-            tvConnMessage.text = "蓝牙已开启，点击“扫描”搜索 ELRS-Helper。"
+            setConnMessage(null)
             updateConnectionUi()
         }
     }
@@ -549,9 +565,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (hasBlePermissions()) {
             action?.invoke()
         } else {
-            tvConnMessage.text = "未授予蓝牙权限：无法扫描或连接。请再次点击“扫描”重新授权，或到系统设置中开启“附近设备”权限。"
+            setConnMessage("未授予蓝牙权限", error = true)
             updateConnectionUi()
-            toast("需要蓝牙权限才能扫描和连接设备")
+            toast("需要蓝牙权限")
         }
     }
 
@@ -565,7 +581,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             action?.invoke()
         } else {
             bleState = BleState.BLUETOOTH_OFF
-            tvConnMessage.text = "蓝牙仍未开启。点击“扫描”可再次请求开启。"
+            setConnMessage("蓝牙未开启", error = true)
             updateConnectionUi()
         }
     }
@@ -580,13 +596,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnThemeEditor = findViewById(R.id.btnThemeEditor)
 
         tvBleState = findViewById(R.id.tvBleState)
-        tvDeviceName = findViewById(R.id.tvDeviceName)
         tvModuleInfo = findViewById(R.id.tvModuleInfo)
-        tvHelperFw = findViewById(R.id.tvHelperFw)
         tvModeChip = findViewById(R.id.tvModeChip)
         tvAuthChip = findViewById(R.id.tvAuthChip)
-        tvOwnChip = findViewById(R.id.tvOwnChip)
-        tvCapabilities = findViewById(R.id.tvCapabilities)
         spinnerDevices = findViewById(R.id.spinnerDevices)
         btnScan = findViewById(R.id.btnScan)
         btnConnect = findViewById(R.id.btnConnect)
@@ -596,7 +608,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
         tvTelemetryChip = findViewById(R.id.tvTelemetryChip)
         tvAlertLine = findViewById(R.id.tvAlertLine)
-        tvLinkState = findViewById(R.id.tvLinkState)
         tvRssi1 = findViewById(R.id.tvRssi1)
         tvRssi2 = findViewById(R.id.tvRssi2)
         tvLq = findViewById(R.id.tvLq)
@@ -604,47 +615,60 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         tvAntenna = findViewById(R.id.tvAntenna)
         tvRfMode = findViewById(R.id.tvRfMode)
         tvTxPower = findViewById(R.id.tvTxPower)
-        tvPackets = findViewById(R.id.tvPackets)
-        tvDownlink = findViewById(R.id.tvDownlink)
-        tvBatteryState = findViewById(R.id.tvBatteryState)
+        tvDownlinkLq = findViewById(R.id.tvDownlinkLq)
+        tvDownlinkRssi = findViewById(R.id.tvDownlinkRssi)
+        tvDownlinkSnr = findViewById(R.id.tvDownlinkSnr)
+        upLqBar = findViewById(R.id.upLqBar)
+        downLqBar = findViewById(R.id.downLqBar)
         tvBatteryVoltage = findViewById(R.id.tvBatteryVoltage)
         tvBatteryCurrent = findViewById(R.id.tvBatteryCurrent)
         tvBatteryRemaining = findViewById(R.id.tvBatteryRemaining)
         tvBatteryCells = findViewById(R.id.tvBatteryCells)
         tvBatteryPerCell = findViewById(R.id.tvBatteryPerCell)
-        tvGpsState = findViewById(R.id.tvGpsState)
+        tvBatteryCapacity = findViewById(R.id.tvBatteryCapacity)
+        batteryBar = findViewById(R.id.batteryBar)
         tvGpsLat = findViewById(R.id.tvGpsLat)
         tvGpsLon = findViewById(R.id.tvGpsLon)
         tvGpsSats = findViewById(R.id.tvGpsSats)
         tvGpsAlt = findViewById(R.id.tvGpsAlt)
         tvGpsSpeed = findViewById(R.id.tvGpsSpeed)
         tvGpsHeading = findViewById(R.id.tvGpsHeading)
-        tvAttitudeState = findViewById(R.id.tvAttitudeState)
         tvPitch = findViewById(R.id.tvPitch)
         tvRoll = findViewById(R.id.tvRoll)
         tvYaw = findViewById(R.id.tvYaw)
         tvFlightMode = findViewById(R.id.tvFlightMode)
-        tvElrsState = findViewById(R.id.tvElrsState)
         tvElrsLine = findViewById(R.id.tvElrsLine)
-        tvElrsMessage = findViewById(R.id.tvElrsMessage)
-        tvChannelsState = findViewById(R.id.tvChannelsState)
         channelBars = findViewById(R.id.channelBars)
 
         tvConfigModeChip = findViewById(R.id.tvConfigModeChip)
-        tvConfigHint = findViewById(R.id.tvConfigHint)
         tvConfigStatus = findViewById(R.id.tvConfigStatus)
         btnEnterConfig = findViewById(R.id.btnEnterConfig)
         btnExitConfig = findViewById(R.id.btnExitConfig)
-        tvParamsMeta = findViewById(R.id.tvParamsMeta)
 
         btnReloadParams = findViewById(R.id.btnReloadParams)
         pbParams = findViewById(R.id.pbParams)
         tvParamStatus = findViewById(R.id.tvParamStatus)
+        paramStatusRow = findViewById(R.id.paramStatusRow)
         paramsContainer = findViewById(R.id.paramsContainer)
-        tvParamsEmpty = findViewById(R.id.tvParamsEmpty)
+
+        profileSection = findViewById(R.id.profileSection)
+        profileStatusRow = findViewById(R.id.profileStatusRow)
+        pbProfile = findViewById(R.id.pbProfile)
+        tvProfileStatus = findViewById(R.id.tvProfileStatus)
+        profileSlotViews.clear()
+        profileSaveButtons.clear()
+        profileApplyButtons.clear()
+        profileSlotViews.add(findViewById(R.id.tvProfileSlot0))
+        profileSlotViews.add(findViewById(R.id.tvProfileSlot1))
+        profileSlotViews.add(findViewById(R.id.tvProfileSlot2))
+        profileSaveButtons.add(findViewById(R.id.btnProfileSave0))
+        profileSaveButtons.add(findViewById(R.id.btnProfileSave1))
+        profileSaveButtons.add(findViewById(R.id.btnProfileSave2))
+        profileApplyButtons.add(findViewById(R.id.btnProfileApply0))
+        profileApplyButtons.add(findViewById(R.id.btnProfileApply1))
+        profileApplyButtons.add(findViewById(R.id.btnProfileApply2))
 
         tvFcChip = findViewById(R.id.tvFcChip)
-        tvFcHint = findViewById(R.id.tvFcHint)
         spinnerFcLang = findViewById(R.id.spinnerFcLang)
         btnFcFetch = findViewById(R.id.btnFcFetch)
         btnFcModeOnly = findViewById(R.id.btnFcModeOnly)
@@ -652,9 +676,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnFcDefault = findViewById(R.id.btnFcDefault)
         pbFc = findViewById(R.id.pbFc)
         tvFcStatus = findViewById(R.id.tvFcStatus)
-        tvFcSummary = findViewById(R.id.tvFcSummary)
+        fcStatusRow = findViewById(R.id.fcStatusRow)
         fcModesContainer = findViewById(R.id.fcModesContainer)
-        tvFcEmpty = findViewById(R.id.tvFcEmpty)
     }
 
     private fun setupHeader() {
@@ -665,7 +688,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             vibration.setEnabled(!muted)
             updateMuteUi()
             updateAlertLine()
-            toast(if (muted) "语音与振动告警已静音" else "语音与振动告警已开启")
+            toast(if (muted) "已静音" else "已开启")
         }
         btnSettings.setOnClickListener {
             SettingsDialog.show(this, engine.thresholds) { updated ->
@@ -681,7 +704,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun setupConnectionViews() {
-        val initial = listOf("未发现设备，点击“扫描”")
+        val initial = listOf("未发现设备")
         val adapter = ArrayAdapter(this, R.layout.item_spinner_selected, android.R.id.text1, initial)
         adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
         spinnerDevices.adapter = adapter
@@ -694,9 +717,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 if (entry.address != selectedAddress) {
                     selectedAddress = entry.address
                     cancelAutoConnect()
-                    if (bleState == BleState.SCANNING) {
-                        tvConnMessage.text = "已选择 ${entry.name} · ${entry.address}，点击“连接”建立连接。"
-                    }
                 }
             }
         }
@@ -721,14 +741,14 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnAuth.setOnClickListener {
             when (bleState) {
                 BleState.READY -> authenticate()
-                BleState.SCANNING, BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> toast("正在连接，请稍候…")
+                BleState.SCANNING, BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> toast("正在连接")
                 else -> {
                     withBlePermissions {
                         withBluetoothEnabled {
                             pendingReconnectAuth = true
                             if (!ble.reconnectLast()) {
                                 pendingReconnectAuth = false
-                                toast("请先扫描并连接 ELRS-Helper")
+                                toast("请先连接设备")
                             }
                         }
                     }
@@ -744,6 +764,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun setupConfigViews() {
         btnEnterConfig.setOnClickListener { confirmEnterConfig() }
         btnExitConfig.setOnClickListener { confirmExitConfig() }
+        for (slot in 0 until ProfilesCodec.SLOT_COUNT) {
+            profileSaveButtons[slot].setOnClickListener { confirmSaveProfile(slot) }
+            profileApplyButtons[slot].setOnClickListener { confirmApplyProfile(slot) }
+        }
     }
 
     private fun setupParamsViews() {
@@ -766,7 +790,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 fcPrefs.saveLanguage(selected)
                 voice.preloadLanguage(selected)
                 updateFcUi()
-                toast("播报语言：${selected.label}")
+                toast("语言：${selected.label}")
             }
         }
         btnFcFetch.setOnClickListener { startFcFetch() }
@@ -804,7 +828,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
         if (adapter == null) {
             bleState = BleState.UNAVAILABLE
-            tvConnMessage.text = "此设备不支持蓝牙。"
+            setConnMessage("不支持 BLE", error = true)
             updateConnectionUi()
             return
         }
@@ -842,7 +866,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun connectSelected() {
         val entry = scanEntries.firstOrNull { it.address == selectedAddress } ?: scanEntries.firstOrNull()
         if (entry == null) {
-            toast("未发现设备，请点击“扫描”")
+            toast("未发现设备")
             return
         }
         selectedAddress = entry.address
@@ -863,9 +887,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             selectedAddress = entries.first().address
         }
         val labels = if (entries.isEmpty()) {
-            listOf(if (scanning) "正在扫描 ELRS-Helper…" else "未发现设备，点击“扫描”")
+            listOf(if (scanning) "扫描中…" else "未发现设备")
         } else {
-            entries.map { "${it.name} · ${it.address} · ${it.rssi} dBm" }
+            entries.map { it.name }
         }
         val signature = entries.joinToString(",") { it.address } + (if (scanning) "|S" else "|I")
         if (signature != spinnerSignature) {
@@ -879,25 +903,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (selIdx >= 0 && spinnerDevices.selectedItemPosition != selIdx) {
             spinnerDevices.setSelection(selIdx, false)
         }
-        if (scanning) {
-            if (entries.isEmpty()) {
-                tvConnMessage.text = "正在扫描 ELRS-Helper…（12 秒后自动停止）"
-            } else if (!autoConnectConsidered) {
-                // Arm auto-connect only once per scan, so a manual selection or cancellation is
-                // never overridden by later scan results.
-                autoConnectConsidered = true
-                autoConnectEntry = entries.maxByOrNull { it.rssi }
-                autoConnectArmed = true
-                tvConnMessage.text = "发现 ${entries.size} 个设备，正在自动连接信号最强的 ELRS-Helper；也可手动选择后点“连接”。"
-                handler.postDelayed(autoConnectRunnable, 1100L)
-            }
+        if (scanning && entries.isNotEmpty() && !autoConnectConsidered) {
+            // Arm auto-connect only once per scan, so a manual selection or cancellation is
+            // never overridden by later scan results.
+            autoConnectConsidered = true
+            autoConnectEntry = entries.maxByOrNull { it.rssi }
+            autoConnectArmed = true
+            handler.postDelayed(autoConnectRunnable, 1100L)
         }
         updateConnectionUi()
     }
 
     private fun handleBleStateChanged(state: BleState, detail: String) {
         bleState = state
-        bleDetail = detail
         if (state == BleState.SCANNING) {
             autoConnectEntry = null
             autoConnectArmed = false
@@ -905,13 +923,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             handler.removeCallbacks(autoConnectRunnable)
         }
         when (state) {
-            BleState.RETRY_WAIT -> tvConnMessage.text = "连接中断，正在自动重连…（固件会在断开后自动退出配置模式；RC 转发不受影响）"
-            BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> tvConnMessage.text = detail
-            BleState.BLUETOOTH_OFF -> tvConnMessage.text = "蓝牙未开启：点击“扫描”并允许开启蓝牙。"
-            BleState.UNAVAILABLE -> tvConnMessage.text = "此设备不支持低功耗蓝牙（BLE）。"
+            BleState.RETRY_WAIT -> setConnMessage("连接中断，正在重连…")
+            BleState.BLUETOOTH_OFF -> setConnMessage("蓝牙未开启", error = true)
+            BleState.UNAVAILABLE -> setConnMessage("不支持 BLE", error = true)
             BleState.IDLE -> if (detail == "扫描已停止" && scanEntries.isEmpty()) {
-                tvConnMessage.text = "未发现 ELRS-Helper。请确认模块已上电并靠近手机后重试。"
+                setConnMessage("未发现设备")
+            } else {
+                setConnMessage(null)
             }
+            BleState.SCANNING, BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> setConnMessage(null)
             else -> {}
         }
         setKeepScreenOn(state == BleState.READY)
@@ -924,7 +944,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         resetProtocolSession()
         effectiveMtu = mtu
         engine.setBleConnected(now(), true)
-        tvConnMessage.text = "已连接，通知已启用（MTU $mtu）。${if (autoAuth) "正在自动认证…" else "认证后可进入配置模式并读取参数。"}"
+        setConnMessage(if (autoAuth) "正在认证…" else null)
         updateConnectionUi()
         sendPing(autoAuth)
     }
@@ -940,12 +960,14 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         voice.stopAll()
         vibration.stopAll()
         cancelAutoConnect()
-        val configNote = if (wasConfig) "固件已自动退出配置模式。" else ""
-        tvConnMessage.text = when {
-            willRetry -> "连接中断（$reason），正在自动重连…$configNote"
-            reason == "已断开连接" -> "已断开连接。$configNote 点击“扫描”重新连接。"
-            else -> "连接已断开：$reason。$configNote 点击“扫描”或“认证 / 重连”重试。"
-        }
+        setConnMessage(
+            when {
+                willRetry -> "连接中断，正在重连…"
+                reason == "已断开连接" -> "已断开连接"
+                else -> "连接已断开"
+            },
+            error = !willRetry
+        )
         updateConnectionUi()
         updateConfigUi()
         updateParamsStatusUi()
@@ -1003,6 +1025,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         cancelPendingRefetch()
         invalidateFetch()
         resetUidState()
+        resetProfileSession()
         modelIdOverride = null
         authenticated = false
         authInFlight = false
@@ -1071,9 +1094,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 }
             } else if (outcome is RequestOutcome.Failure) {
                 statusFailures++
-                if (statusFailures >= 2) {
-                    tvConnMessage.text = "设备响应超时（GET_STATUS：${failureText(outcome.reason)}），继续重试…"
-                }
             }
             val wait = if (now() < fastPollUntil) FAST_POLL_MS else 2000L
             schedulePoll(wait)
@@ -1147,7 +1167,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         currentMode = status.mode
         engine.setConfigMode(now(), status.isConfigMode)
         if (status.isConfigMode && fcFetching) {
-            abortFcFetch("已进入配置模式，FC 功能读取已取消。")
+            abortFcFetch("FC 读取已取消")
         }
         paramCount = status.paramCount.coerceIn(0, MAX_PARAMS)
         deviceId = status.deviceId
@@ -1158,8 +1178,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (status.isConfigMode) {
             if (status.paramsLoaded) {
                 awaitingParamsLoaded = false
-                fastPollUntil = 0L
-                if (authenticated && !fetchingParams) {
+                if (!profileApplying) fastPollUntil = 0L
+                if (authenticated && !fetchingParams && !profileOperationActive()) {
                     when (paramsState) {
                         ParamsState.NOT_LOADED -> startFetchParams()
                         ParamsState.ERROR -> if (now() - lastLoadFailureAt >= PARAM_RETRY_DELAY_MS) startFetchParams()
@@ -1167,7 +1187,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         ParamsState.LOADING -> {}
                     }
                 }
-            } else {
+            } else if (!profileApplying) {
                 if (!awaitingParamsLoaded) {
                     awaitingParamsLoaded = true
                     fastPollUntil = maxOf(fastPollUntil, now() + 15_000L)
@@ -1182,7 +1202,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     paramsError = null
                 }
             }
+            maybeFetchProfiles()
         } else {
+            if (prevMode == 1) cancelProfileOps(clearStatus = true, resetSlots = true)
             awaitingParamsLoaded = false
             if (prevMode == 1 || paramsState != ParamsState.NOT_LOADED || descriptors.isNotEmpty()) {
                 invalidateFetch()
@@ -1197,10 +1219,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 modelIdOverride = null
                 if (prevMode == 1) {
                     if (configOverride == null || !configOverrideIsError) {
-                        configOverride = "配置模式已结束；RC 转发保持正常。"
+                        configOverride = "配置模式已退出"
                         configOverrideIsError = false
                     }
-                    if (authenticated) toast("配置模式已自动退出（超时或设备端操作）")
+                    if (authenticated) toast("配置模式已退出")
                 }
             }
         }
@@ -1221,8 +1243,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (authInFlight) return
         val pin = etPin.text.toString().trim().toLongOrNull()
         if (pin == null || pin < 0 || pin > 0xFFFFFFFFL) {
-            etPin.error = "PIN 格式无效"
-            toast("请输入有效的数字 PIN")
+            etPin.error = "PIN 无效"
+            toast("PIN 无效")
             return
         }
         etPin.error = null
@@ -1235,7 +1257,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     AuthStatus.OK -> {
                         authenticated = true
                         lastAuthError = null
-                        tvConnMessage.text = "认证成功。可以进入配置模式并读取参数。"
+                        setConnMessage(null)
                         updateConnectionInfoUi()
                         updateConfigUi()
                         schedulePoll(50L)
@@ -1243,7 +1265,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     AuthStatus.BAD_PIN -> {
                         authenticated = false
                         lastAuthError = "PIN 错误"
-                        tvConnMessage.text = "认证失败：PIN 错误，请重试（连续失败 5 次将锁定到断开连接）。"
+                        setConnMessage("PIN 错误", error = true)
                         updateConnectionInfoUi()
                         updateConfigUi()
                         toast("PIN 错误")
@@ -1251,14 +1273,14 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     AuthStatus.LOCKED -> {
                         authenticated = false
                         lastAuthError = "已锁定"
-                        tvConnMessage.text = "认证已锁定：失败次数过多，请断开并重新连接设备。"
+                        setConnMessage("已锁定，请断开重连", error = true)
                         updateConnectionInfoUi()
                         updateConfigUi()
                         toast("认证已锁定，请断开重连")
                     }
                     null -> {
-                        lastAuthError = "响应格式错误"
-                        tvConnMessage.text = "认证失败：AUTH_RESP 格式错误。"
+                        lastAuthError = "响应异常"
+                        setConnMessage("认证失败：响应异常", error = true)
                         updateConnectionInfoUi()
                         updateConfigUi()
                     }
@@ -1270,7 +1292,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         // look like a failed PIN.
                         authenticate(retried = true)
                     } else {
-                        tvConnMessage.text = "认证失败：${failureText(outcome.reason)}"
+                        setConnMessage("认证失败：${failureText(outcome.reason)}", error = true)
                         toast("认证失败：${failureText(outcome.reason)}")
                     }
                 }
@@ -1290,7 +1312,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return false
         }
         if (!authenticated) {
-            toast("请先完成 PIN 认证")
+            toast("请先认证")
             updateConfigUi()
             return false
         }
@@ -1303,18 +1325,18 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             toast("已处于配置模式")
             return
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("进入配置模式")
-            .setMessage("进入配置模式后 RC 转发保持正常，遥控链路不会中断；参数读写会在转发空隙中完成。\n\n确认进入配置模式？")
-            .setPositiveButton("确认进入") { _, _ -> sendEnterConfig() }
+            .setPositiveButton("进入") { _, _ -> sendEnterConfig() }
             .setNegativeButton("取消", null)
             .show()
+        Ui.styleDialogButtons(dialog)
     }
 
     private fun sendEnterConfig() {
         if (!readyForConfigAction()) return
         cancelDebouncedRefetch()
-        setConfigOverride("正在请求进入配置模式…")
+        setConfigOverride("正在进入配置模式…")
         controller.request(Opcodes.ENTER_CONFIG, RequestPayloads.EMPTY) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             when (outcome) {
@@ -1327,7 +1349,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         reloadRequested = false
                         paramsState = ParamsState.NOT_LOADED
                         lastLoadFailureAt = 0L
-                        setConfigOverride("已进入配置模式：RC 转发保持正常，正在等待固件加载参数树（params_loaded）…")
+                        setConfigOverride("已进入配置模式")
                         updateParamsStatusUi()
                         updateConnectionInfoUi()
                         resetUidState()
@@ -1335,13 +1357,13 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         voice.play(VoiceClip.CONFIG_ENTER)
                         schedulePoll(80L)
                     }
-                    EnterConfigStatus.AUTH_REQUIRED -> setConfigOverride("进入配置模式失败：需要先认证（AUTH_REQUIRED）", true)
-                    EnterConfigStatus.BUSY -> setConfigOverride("进入配置模式失败：物理界面正在使用设置模式（BUSY），请先退出设备端设置", true)
-                    EnterConfigStatus.NO_MODULE -> setConfigOverride("进入配置模式失败：模块未连接（NO_MODULE）", true)
-                    EnterConfigStatus.FAILED -> setConfigOverride("进入配置模式失败：固件返回 FAILED", true)
-                    null -> setConfigOverride("进入配置模式失败：响应格式错误", true)
+                    EnterConfigStatus.AUTH_REQUIRED -> setConfigOverride("进入失败：需要认证", true)
+                    EnterConfigStatus.BUSY -> setConfigOverride("进入失败：设备端设置中", true)
+                    EnterConfigStatus.NO_MODULE -> setConfigOverride("进入失败：模块未连接", true)
+                    EnterConfigStatus.FAILED -> setConfigOverride("进入失败：固件错误", true)
+                    null -> setConfigOverride("进入失败：响应异常", true)
                 }
-                is RequestOutcome.Failure -> setConfigOverride("进入配置模式失败：${failureText(outcome.reason)}", true)
+                is RequestOutcome.Failure -> setConfigOverride("进入失败：${failureText(outcome.reason)}", true)
             }
         }
     }
@@ -1352,18 +1374,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             toast("当前不在配置模式")
             return
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("退出配置模式")
-            .setMessage("退出配置模式后参数列表会被清空，尚未确认的写入可能不会保留；RC 转发始终正常。\n\n确认退出配置模式？")
-            .setPositiveButton("确认退出") { _, _ -> sendExitConfig() }
+            .setMessage("参数列表将被清空。")
+            .setPositiveButton("退出") { _, _ -> sendExitConfig() }
             .setNegativeButton("取消", null)
             .show()
+        Ui.styleDialogButtons(dialog)
     }
 
     private fun sendExitConfig() {
         if (!readyForConfigAction()) return
         cancelDebouncedRefetch()
-        setConfigOverride("正在请求退出配置模式…")
+        setConfigOverride("正在退出配置模式…")
         controller.request(Opcodes.EXIT_CONFIG, RequestPayloads.EMPTY) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             when (outcome) {
@@ -1386,19 +1409,428 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         lastLoadFailureAt = 0L
                         paramOverrideText = null
                         paramOverrideIsError = false
-                        setConfigOverride("已退出配置模式；RC 转发保持正常。")
+                        cancelProfileOps(clearStatus = true, resetSlots = true)
+                        setConfigOverride("已退出配置模式")
                         updateParamsStatusUi()
                         updateConfigUi()
                         updateConnectionInfoUi()
                         schedulePoll(300L)
                     }
-                    ExitConfigStatus.AUTH_REQUIRED -> setConfigOverride("退出配置模式失败：需要先认证（AUTH_REQUIRED）", true)
-                    ExitConfigStatus.NOT_OWNER -> setConfigOverride("退出配置模式失败：当前配置模式不由本机控制（NOT_OWNER）", true)
-                    ExitConfigStatus.FAILED -> setConfigOverride("退出配置模式失败：固件返回 FAILED", true)
-                    null -> setConfigOverride("退出配置模式失败：响应格式错误", true)
+                    ExitConfigStatus.AUTH_REQUIRED -> setConfigOverride("退出失败：需要认证", true)
+                    ExitConfigStatus.NOT_OWNER -> setConfigOverride("退出失败：非本机占用", true)
+                    ExitConfigStatus.FAILED -> setConfigOverride("退出失败：固件错误", true)
+                    null -> setConfigOverride("退出失败：响应异常", true)
                 }
-                is RequestOutcome.Failure -> setConfigOverride("退出配置模式失败：${failureText(outcome.reason)}", true)
+                is RequestOutcome.Failure -> setConfigOverride("退出失败：${failureText(outcome.reason)}", true)
             }
+        }
+    }
+
+    // =============================================================================================
+    // Module-stored parameter profile slots
+    // =============================================================================================
+
+    private fun moduleSupportsProfiles(): Boolean = pong?.supportsProfiles == true
+
+    private fun profileOperationActive(): Boolean = profileBusy || profileApplying
+
+    private fun resetProfileSession() {
+        cancelProfileOps(clearStatus = true, resetSlots = true)
+    }
+
+    private fun cancelProfileStatusPoll() {
+        profileStatusRunnable?.let { handler.removeCallbacks(it) }
+        profileStatusRunnable = null
+    }
+
+    private fun cancelProfileOps(clearStatus: Boolean, resetSlots: Boolean) {
+        cancelProfileStatusPoll()
+        profileFetchToken++
+        profilesFetching = false
+        profileOpToken++
+        profileBusy = false
+        profileApplying = false
+        profileApplySlot = null
+        profileStatusInFlight = false
+        if (clearStatus) {
+            profileStatusText = null
+            profileStatusIsError = false
+        }
+        if (resetSlots) {
+            profilesLoaded = false
+            profileSlots = List(ProfilesCodec.SLOT_COUNT) { ProfileSlotInfo(false, 0, 0, "") }
+        }
+    }
+
+    private fun maybeFetchProfiles(force: Boolean = false) {
+        if (destroyed || bleState != BleState.READY) return
+        if (!authenticated || currentMode != 1 || !moduleSupportsProfiles()) return
+        if (profilesFetching) return
+        if (profilesLoaded && !force) return
+        val token = ++profileFetchToken
+        profilesFetching = true
+        controller.request(Opcodes.GET_PROFILES, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || token != profileFetchToken) return@request
+            profilesFetching = false
+            if (bleState != BleState.READY || !authenticated || currentMode != 1) {
+                updateProfileUi()
+                return@request
+            }
+            if (outcome is RequestOutcome.Success) {
+                val parsed = ProfilesCodec.parseList(outcome.payload)
+                if (parsed is ProfilesResponse.Ok) {
+                    profileSlots = parsed.slots
+                    profilesLoaded = true
+                }
+            }
+            updateProfileUi()
+        }
+    }
+
+    private fun profileSlotSubtitle(info: ProfileSlotInfo): String {
+        if (!info.occupied) return "空"
+        val parts = ArrayList<String>()
+        val device = info.deviceName.trim()
+        if (device.isNotEmpty()) parts.add(device)
+        parts.add("Model ${info.modelId}")
+        parts.add("${info.paramCount} 项")
+        return parts.joinToString(" · ")
+    }
+
+    private fun readyForProfileAction(): Boolean {
+        if (bleState != BleState.READY) {
+            toast("请先连接设备")
+            return false
+        }
+        if (!moduleSupportsProfiles()) {
+            toast("当前固件不支持槽位")
+            return false
+        }
+        if (!authenticated) {
+            toast("请先认证")
+            updateConfigUi()
+            return false
+        }
+        if (currentMode != 1) {
+            toast("请先进入配置模式")
+            return false
+        }
+        if (profileOperationActive()) {
+            toast("正在处理槽位，请稍候")
+            return false
+        }
+        return true
+    }
+
+    private fun profileParamsReady(): Boolean =
+        paramsLoadedFlag && paramsState == ParamsState.LOADED
+
+    private fun confirmSaveProfile(slot: Int) {
+        if (!readyForProfileAction()) return
+        if (!profilesLoaded) {
+            toast("正在读取槽位信息，请稍候")
+            return
+        }
+        val info = profileSlots.getOrNull(slot)
+        val occupied = info?.occupied == true
+        val message = if (occupied) {
+            "槽位 ${slot + 1} 已保存参数（${profileSlotSubtitle(info!!)}），覆盖吗？"
+        } else {
+            "将当前模块参数保存到槽位 ${slot + 1}？"
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("保存槽位 ${slot + 1}")
+            .setMessage(message)
+            .setPositiveButton("保存") { _, _ -> sendSaveProfile(slot) }
+            .setNegativeButton("取消", null)
+            .show()
+        Ui.styleDialogButtons(dialog)
+    }
+
+    private fun confirmApplyProfile(slot: Int) {
+        if (!readyForProfileAction()) return
+        val info = profileSlots.getOrNull(slot)
+        if (info == null || !info.occupied) {
+            toast("槽位 ${slot + 1} 为空")
+            return
+        }
+        if (!profileParamsReady()) {
+            toast("参数尚未加载完成")
+            return
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("应用槽位 ${slot + 1}")
+            .setMessage("将槽位 ${slot + 1}（${profileSlotSubtitle(info)}）的参数写入模块当前配置？")
+            .setPositiveButton("应用") { _, _ -> sendApplyProfile(slot) }
+            .setNegativeButton("取消", null)
+            .show()
+        Ui.styleDialogButtons(dialog)
+    }
+
+    private fun setProfileStatus(text: String, isError: Boolean) {
+        profileStatusText = text
+        profileStatusIsError = isError
+        updateProfileUi()
+    }
+
+    private fun sendSaveProfile(slot: Int) {
+        if (destroyed || bleState != BleState.READY || !authenticated || currentMode != 1) return
+        if (profileOperationActive()) return
+        val token = ++profileOpToken
+        profileBusy = true
+        profileStatusText = "正在保存到槽位 ${slot + 1}…"
+        profileStatusIsError = false
+        updateProfileUi()
+        controller.request(Opcodes.SAVE_PROFILE, ProfilesCodec.encodeSlot(slot)) { outcome ->
+            if (destroyed || token != profileOpToken) return@request
+            profileBusy = false
+            if (bleState != BleState.READY || !authenticated || currentMode != 1) {
+                profileStatusText = "保存已取消"
+                profileStatusIsError = true
+                updateProfileUi()
+                return@request
+            }
+            if (outcome is RequestOutcome.Success) {
+                when (val status = ProfilesCodec.parseSaveStatus(outcome.payload)) {
+                    ProfileSaveStatus.OK -> {
+                        profileStatusText = "已保存到槽位 ${slot + 1}"
+                        profileStatusIsError = false
+                        updateProfileUi()
+                        toast("已保存到槽位 ${slot + 1}")
+                        profilesLoaded = false
+                        maybeFetchProfiles(force = true)
+                    }
+                    ProfileSaveStatus.AUTH_REQUIRED -> failSaveProfile("保存失败：需要认证")
+                    ProfileSaveStatus.NOT_CONFIG -> failSaveProfile("保存失败：未进入配置模式")
+                    ProfileSaveStatus.BAD_ARGS -> failSaveProfile("保存失败：槽位无效")
+                    ProfileSaveStatus.NOT_LOADED -> failSaveProfile("保存失败：模块参数未加载")
+                    ProfileSaveStatus.EMPTY -> failSaveProfile("保存失败：没有可保存的参数")
+                    ProfileSaveStatus.STORAGE_ERROR -> failSaveProfile("保存失败：模块存储写入失败")
+                    ProfileSaveStatus.BUSY -> failSaveProfile("保存失败：模块正忙")
+                    null -> failSaveProfile("保存失败：响应异常")
+                }
+            } else if (outcome is RequestOutcome.Failure) {
+                failSaveProfile("保存失败：${failureText(outcome.reason)}")
+            }
+        }
+    }
+
+    private fun failSaveProfile(message: String) {
+        profileStatusText = message
+        profileStatusIsError = true
+        updateProfileUi()
+        toast(message)
+    }
+
+    private fun sendApplyProfile(slot: Int) {
+        if (destroyed || bleState != BleState.READY || !authenticated || currentMode != 1) return
+        if (profileOperationActive()) return
+        val token = ++profileOpToken
+        profileBusy = true
+        profileApplying = false
+        profileApplySlot = slot
+        profileStatusText = "正在应用槽位 ${slot + 1}…"
+        profileStatusIsError = false
+        updateProfileUi()
+        controller.request(Opcodes.APPLY_PROFILE, ProfilesCodec.encodeSlot(slot)) { outcome ->
+            if (destroyed || token != profileOpToken) return@request
+            profileBusy = false
+            if (bleState != BleState.READY || !authenticated || currentMode != 1) {
+                profileApplying = false
+                profileApplySlot = null
+                profileStatusText = "应用已取消"
+                profileStatusIsError = true
+                updateProfileUi()
+                return@request
+            }
+            if (outcome is RequestOutcome.Success) {
+                when (val status = ProfilesCodec.parseApplyStartStatus(outcome.payload)) {
+                    ProfileApplyStartStatus.OK -> {
+                        profileApplying = true
+                        profileApplyStartedAt = now()
+                        invalidateFetch()
+                        cancelPendingRefetch()
+                        profileStatusText = "正在应用槽位 ${slot + 1}…"
+                        profileStatusIsError = false
+                        updateProfileUi()
+                        scheduleProfileStatusPoll(token, 120L)
+                    }
+                    ProfileApplyStartStatus.AUTH_REQUIRED -> failApplyStart("应用失败：需要认证")
+                    ProfileApplyStartStatus.NOT_CONFIG -> failApplyStart("应用失败：未进入配置模式")
+                    ProfileApplyStartStatus.BAD_ARGS -> failApplyStart("应用失败：槽位无效")
+                    ProfileApplyStartStatus.NOT_LOADED -> failApplyStart("应用失败：模块参数未加载")
+                    ProfileApplyStartStatus.EMPTY -> failApplyStart("应用失败：槽位为空")
+                    ProfileApplyStartStatus.BUSY -> failApplyStart("应用失败：模块正忙")
+                    ProfileApplyStartStatus.FAILED -> failApplyStart("应用失败：模块拒绝应用")
+                    null -> failApplyStart("应用失败：响应异常")
+                }
+            } else if (outcome is RequestOutcome.Failure) {
+                failApplyStart("应用失败：${failureText(outcome.reason)}")
+            }
+        }
+    }
+
+    private fun failApplyStart(message: String) {
+        profileBusy = false
+        profileApplying = false
+        profileApplySlot = null
+        profileStatusText = message
+        profileStatusIsError = true
+        updateProfileUi()
+        toast(message)
+    }
+
+    private fun scheduleProfileStatusPoll(token: Int, delayMs: Long) {
+        if (destroyed) return
+        profileStatusRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable {
+            profileStatusRunnable = null
+            pollProfileStatus(token)
+        }
+        profileStatusRunnable = runnable
+        handler.postDelayed(runnable, delayMs)
+    }
+
+    private fun pollProfileStatus(token: Int) {
+        if (destroyed || token != profileOpToken || !profileApplying) return
+        if (bleState != BleState.READY || !authenticated || currentMode != 1) {
+            failProfileApply("应用已取消", reload = false)
+            return
+        }
+        if (profileStatusInFlight) {
+            scheduleProfileStatusPoll(token, PROFILE_POLL_MS)
+            return
+        }
+        if (now() - profileApplyStartedAt > PROFILE_APPLY_TIMEOUT_MS) {
+            failProfileApply("应用失败：等待模块响应超时", reload = true)
+            return
+        }
+        profileStatusInFlight = true
+        controller.request(Opcodes.PROFILE_STATUS, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || token != profileOpToken) return@request
+            profileStatusInFlight = false
+            if (!profileApplying) return@request
+            if (outcome is RequestOutcome.Success) {
+                when (val parsed = ProfilesCodec.parseStatus(outcome.payload)) {
+                    is ProfileStatusResponse.Ok -> handleProfileApplyStatus(token, parsed.status)
+                    is ProfileStatusResponse.Error -> when (parsed.status) {
+                        ProfileRequestStatus.AUTH_REQUIRED ->
+                            failProfileApply("应用失败：需要认证", reload = true)
+                        ProfileRequestStatus.NOT_CONFIG ->
+                            failProfileApply("应用已取消：配置模式已退出", reload = false)
+                        ProfileRequestStatus.BAD_ARGS, ProfileRequestStatus.OK ->
+                            scheduleProfileStatusPoll(token, PROFILE_POLL_MS)
+                    }
+                    null -> scheduleProfileStatusPoll(token, PROFILE_POLL_MS)
+                }
+            } else if (outcome is RequestOutcome.Failure) {
+                if (outcome.reason == RequestOutcome.FailureReason.DISCONNECTED) {
+                    failProfileApply("应用已取消：连接已断开", reload = false)
+                } else {
+                    scheduleProfileStatusPoll(token, PROFILE_POLL_MS)
+                }
+            }
+        }
+    }
+
+    private fun handleProfileApplyStatus(token: Int, status: ProfileApplyStatus) {
+        val slot = profileApplySlot ?: 0
+        when (status.state) {
+            ProfileApplyState.IDLE, ProfileApplyState.RUNNING -> {
+                if (status.state == ProfileApplyState.RUNNING && status.total > 0) {
+                    val processed = status.processed.coerceAtMost(status.total)
+                    profileStatusText = "正在应用槽位 ${slot + 1}… $processed/${status.total}"
+                } else {
+                    profileStatusText = "正在应用槽位 ${slot + 1}…"
+                }
+                profileStatusIsError = false
+                updateProfileUi()
+                scheduleProfileStatusPoll(token, PROFILE_POLL_MS)
+            }
+            ProfileApplyState.DONE -> {
+                cancelProfileStatusPoll()
+                profileStatusInFlight = false
+                profileApplying = false
+                profileBusy = false
+                profileApplySlot = null
+                profileStatusText = "已应用槽位 ${slot + 1}"
+                profileStatusIsError = false
+                // Force a full parameter refetch once the firmware's post-apply
+                // reload lands; its revision bump will trigger any follow-up.
+                loadedRevision = -1L
+                fastPollUntil = maxOf(fastPollUntil, now() + 8_000L)
+                updateProfileUi()
+                toast("已应用槽位 ${slot + 1}")
+                schedulePoll(150L)
+            }
+            ProfileApplyState.FAILED -> {
+                val message = if (status.error == ProfileApplyError.CANCELLED) {
+                    "应用已取消"
+                } else {
+                    "应用失败：${profileApplyErrorText(status.error)}"
+                }
+                failProfileApply(message, reload = true)
+            }
+        }
+    }
+
+    private fun profileApplyErrorText(error: ProfileApplyError): String = when (error) {
+        ProfileApplyError.NONE -> "未知错误"
+        ProfileApplyError.EMPTY -> "槽位为空"
+        ProfileApplyError.NOT_LOADED -> "模块参数未加载"
+        ProfileApplyError.DISCONNECTED -> "高频头未连接"
+        ProfileApplyError.RELOAD_TIMEOUT -> "参数重载超时"
+        ProfileApplyError.APPLY_ERROR -> "参数写入失败"
+        ProfileApplyError.CANCELLED -> "应用已取消"
+    }
+
+    private fun failProfileApply(message: String, reload: Boolean) {
+        cancelProfileStatusPoll()
+        profileStatusInFlight = false
+        profileApplying = false
+        profileBusy = false
+        profileApplySlot = null
+        profileStatusText = message
+        profileStatusIsError = true
+        if (reload) {
+            loadedRevision = -1L
+            fastPollUntil = maxOf(fastPollUntil, now() + 5_000L)
+            schedulePoll(250L)
+        }
+        updateProfileUi()
+        toast(message)
+    }
+
+    private fun updateProfileUi() {
+        val visible = bleState == BleState.READY && moduleSupportsProfiles() && currentMode == 1
+        profileSection.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) {
+            profileStatusRow.visibility = View.GONE
+            pbProfile.visibility = View.GONE
+            return
+        }
+        val ready = authenticated && !profileOperationActive()
+        val canSave = ready && profilesLoaded && profileParamsReady()
+        for (i in 0 until ProfilesCodec.SLOT_COUNT) {
+            val info = profileSlots.getOrNull(i) ?: ProfileSlotInfo(false, 0, 0, "")
+            val tv = profileSlotViews[i]
+            tv.text = if (!profilesLoaded) "读取中…" else profileSlotSubtitle(info)
+            tv.setTextColor(getColor(if (info.occupied) R.color.text_secondary else R.color.text_muted))
+            profileSaveButtons[i].isEnabled = canSave
+            profileApplyButtons[i].isEnabled =
+                ready && profilesLoaded && profileParamsReady() && info.occupied
+        }
+        val status = profileStatusText
+        if (status == null) {
+            profileStatusRow.visibility = View.GONE
+            pbProfile.visibility = View.GONE
+        } else {
+            profileStatusRow.visibility = View.VISIBLE
+            pbProfile.visibility = if (profileOperationActive()) View.VISIBLE else View.GONE
+            tvProfileStatus.text = status
+            tvProfileStatus.setTextColor(
+                getColor(if (profileStatusIsError) R.color.danger else R.color.text_secondary)
+            )
         }
     }
 
@@ -1432,7 +1864,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val runnable = Runnable {
             refetchRunnable = null
             if (destroyed || bleState != BleState.READY) return@Runnable
-            if (authenticated && currentMode == 1 && paramsLoadedFlag && paramsState == ParamsState.LOADED && paramsRevision != loadedRevision) {
+            if (authenticated && currentMode == 1 && paramsLoadedFlag && paramsState == ParamsState.LOADED &&
+                paramsRevision != loadedRevision && !profileOperationActive()
+            ) {
                 startFetchParams()
             }
         }
@@ -1442,6 +1876,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun startFetchParams() {
         if (destroyed || bleState != BleState.READY || !authenticated || currentMode != 1 || !paramsLoadedFlag || fetchingParams) return
+        if (profileOperationActive()) return
         cancelPendingRefetch()
         fetchingParams = true
         fetchToken++
@@ -1449,7 +1884,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fetchEndField = fetchCount
         fetchDeviceId = deviceId
         fetchNextField = 1 // field 0 is the ELRS root folder; real fields are 1..paramCount-1
-        fetchDoneCount = 0
         fetchInFlight.clear()
         fetchRetryCounts.clear()
         fetchRetryPending.clear()
@@ -1500,7 +1934,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         }
                         fetchCollected[fieldId] = response.descriptor
                         fetchRetryCounts.remove(fieldId)
-                        fetchDoneCount++
                         if (fetchRetryPending.isEmpty()) {
                             paramOverrideText = null
                             paramOverrideIsError = false
@@ -1511,7 +1944,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         if (response.status == ParamStatus.NOT_FOUND.code) {
                             // Skip a single missing field; keep reading the rest of the tree.
                             fetchRetryCounts.remove(fieldId)
-                            fetchDoneCount++
                             if (fetchRetryPending.isEmpty()) {
                                 paramOverrideText = null
                                 paramOverrideIsError = false
@@ -1520,7 +1952,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         } else if (isRetryableParamError(response.status)) {
                             retryFetchField(token, fieldId, paramErrorText(response.status))
                         } else {
-                            failFetch(token, "读取字段 $fieldId 失败：${paramErrorText(response.status)}")
+                            failFetch(token, "读取参数失败：${paramErrorText(response.status)}")
                         }
                     }
                     null -> retryFetchField(token, fieldId, "描述符格式错误")
@@ -1531,7 +1963,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     ) {
                         retryFetchField(token, fieldId, failureText(outcome.reason))
                     } else {
-                        failFetch(token, "读取字段 $fieldId 失败：${failureText(outcome.reason)}")
+                        failFetch(token, "读取参数失败：${failureText(outcome.reason)}")
                     }
                 }
             }
@@ -1547,13 +1979,13 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (token != fetchToken) return
         val attempts = fetchRetryCounts[fieldId] ?: 0
         if (attempts >= MAX_FIELD_RETRIES) {
-            failFetch(token, "读取字段 $fieldId 失败（已重试 $MAX_FIELD_RETRIES 次）：$reason")
+            failFetch(token, "读取参数失败：$reason")
             return
         }
         val nextAttempt = attempts + 1
         fetchRetryCounts[fieldId] = nextAttempt
         fetchRetryPending.add(fieldId)
-        setParamOverride("读取字段 $fieldId 重试 $nextAttempt/$MAX_FIELD_RETRIES：$reason", false)
+        setParamOverride("重试中…", false)
         // Keep filling the remaining pipeline slots while this field waits.
         pumpFetchParams(token)
         handler.postDelayed({
@@ -1608,18 +2040,23 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         if (!authenticated) {
-            setParamOverride("重载失败：需要先认证（AUTH_REQUIRED）", true)
-            toast("请先完成 PIN 认证")
+            setParamOverride("重载失败：需要认证", true)
+            toast("请先认证")
             return
         }
         if (currentMode != 1) {
-            setParamOverride("重载失败：未进入配置模式（NOT_CONFIG）", true)
+            setParamOverride("重载失败：未进入配置模式", true)
             toast("请先进入配置模式")
+            return
+        }
+        if (profileOperationActive()) {
+            setParamOverride("正在处理槽位，请稍候", true)
+            toast("正在处理槽位，请稍候")
             return
         }
         cancelPendingRefetch()
         invalidateFetch()
-        setParamOverride("正在请求固件重载参数树…", false)
+        setParamOverride("正在重载参数…", false)
         controller.request(Opcodes.RELOAD_PARAMS, RequestPayloads.EMPTY) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             when (outcome) {
@@ -1638,10 +2075,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         updateParamsStatusUi()
                         schedulePoll(300L)
                     }
-                    ReloadStatus.AUTH_REQUIRED -> setParamOverride("重载失败：需要先认证（AUTH_REQUIRED）", true)
-                    ReloadStatus.NOT_CONFIG -> setParamOverride("重载失败：未进入配置模式（NOT_CONFIG）", true)
-                    ReloadStatus.FAILED -> setParamOverride("重载失败：固件返回 FAILED", true)
-                    null -> setParamOverride("重载失败：响应格式错误", true)
+                    ReloadStatus.AUTH_REQUIRED -> setParamOverride("重载失败：需要认证", true)
+                    ReloadStatus.NOT_CONFIG -> setParamOverride("重载失败：未进入配置模式", true)
+                    ReloadStatus.FAILED -> setParamOverride("重载失败：固件错误", true)
+                    null -> setParamOverride("重载失败：响应异常", true)
                 }
                 is RequestOutcome.Failure -> setParamOverride("重载失败：${failureText(outcome.reason)}", true)
             }
@@ -1661,61 +2098,66 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun writeParam(
         d: ParamDescriptor,
         valueBytes: ByteArray,
-        label: String,
         onFailure: (() -> Unit)? = null
     ) {
         if (bleState != BleState.READY) {
-            setParamOverride("写入「${d.name}」失败：设备未连接", true)
-            toast("设备未连接")
+            setParamOverride("写入失败：未连接", true)
+            toast("未连接")
             onFailure?.invoke()
             return
         }
         if (!authenticated) {
-            setParamOverride("写入「${d.name}」失败：需要先认证（AUTH_REQUIRED）", true)
-            toast("请先完成 PIN 认证")
+            setParamOverride("写入失败：需要认证", true)
+            toast("请先认证")
             onFailure?.invoke()
             return
         }
         if (currentMode != 1) {
-            setParamOverride("写入「${d.name}」失败：未进入配置模式（NOT_CONFIG）", true)
+            setParamOverride("写入失败：未进入配置模式", true)
             toast("请先进入配置模式")
             onFailure?.invoke()
             return
         }
+        if (profileOperationActive()) {
+            setParamOverride("正在处理槽位，暂不能修改参数", true)
+            toast("正在处理槽位，请稍候")
+            onFailure?.invoke()
+            return
+        }
         if (paramsState != ParamsState.LOADED || !paramsLoadedFlag) {
-            setParamOverride("写入「${d.name}」失败：参数尚未加载完成（NOT_LOADED）", true)
-            toast("参数尚未加载完成")
+            setParamOverride("写入失败：参数未加载", true)
+            toast("参数未加载")
             onFailure?.invoke()
             return
         }
         val payload = try {
             ParamCodec.writeParamPayload(deviceId, d.fieldId, valueBytes)
         } catch (e: IllegalArgumentException) {
-            setParamOverride("写入「${d.name}」失败：${e.message ?: "参数值无效"}", true)
+            setParamOverride("写入失败：${e.message ?: "参数值无效"}", true)
             onFailure?.invoke()
             return
         }
-        setParamOverride("正在写入「${d.name}」($label)…", false)
+        setParamOverride("正在写入 ${d.name}…", false)
         controller.request(Opcodes.WRITE_PARAM, payload) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             when (outcome) {
                 is RequestOutcome.Success -> when (val status = StatusByteCodec.write(outcome.payload)) {
                     WriteStatus.QUEUED -> {
-                        setParamOverride("已排队写入「${d.name}」($label)，等待模块确认后自动回读…", false)
+                        setParamOverride("已发送", false)
                         scheduleFieldRefresh(d.fieldId, 350L)
                         scheduleFieldRefresh(d.fieldId, 1500L)
                     }
-                    WriteStatus.AUTH_REQUIRED -> { setParamOverride("写入「${d.name}」失败：需要先认证（AUTH_REQUIRED）", true); onFailure?.invoke() }
-                    WriteStatus.NOT_CONFIG -> { setParamOverride("写入「${d.name}」失败：未进入配置模式（NOT_CONFIG）", true); onFailure?.invoke() }
-                    WriteStatus.NOT_LOADED -> { setParamOverride("写入「${d.name}」失败：参数尚未加载完成（NOT_LOADED）", true); onFailure?.invoke() }
-                    WriteStatus.NOT_FOUND -> { setParamOverride("写入「${d.name}」失败：字段不存在（NOT_FOUND）", true); onFailure?.invoke() }
-                    WriteStatus.BAD_VALUE -> { setParamOverride("写入「${d.name}」失败：值无效或超出范围（BAD_VALUE）", true); toast("值无效或超出范围"); onFailure?.invoke() }
-                    WriteStatus.TX_QUEUE_FULL -> { setParamOverride("写入「${d.name}」失败：固件发送队列已满（TX_QUEUE_FULL），请稍后重试", true); toast("发送队列已满，请稍后重试"); onFailure?.invoke() }
-                    WriteStatus.BAD_ARGS -> { setParamOverride("写入「${d.name}」失败：参数错误（BAD_ARGS）", true); onFailure?.invoke() }
-                    null -> { setParamOverride("写入「${d.name}」失败：响应格式错误", true); onFailure?.invoke() }
+                    WriteStatus.AUTH_REQUIRED -> { setParamOverride("写入失败：需要认证", true); onFailure?.invoke() }
+                    WriteStatus.NOT_CONFIG -> { setParamOverride("写入失败：未进入配置模式", true); onFailure?.invoke() }
+                    WriteStatus.NOT_LOADED -> { setParamOverride("写入失败：参数未加载", true); onFailure?.invoke() }
+                    WriteStatus.NOT_FOUND -> { setParamOverride("写入失败：字段不存在", true); onFailure?.invoke() }
+                    WriteStatus.BAD_VALUE -> { setParamOverride("写入失败：值无效或超出范围", true); toast("值无效或超出范围"); onFailure?.invoke() }
+                    WriteStatus.TX_QUEUE_FULL -> { setParamOverride("写入失败：发送队列已满", true); toast("发送队列已满"); onFailure?.invoke() }
+                    WriteStatus.BAD_ARGS -> { setParamOverride("写入失败：参数错误", true); onFailure?.invoke() }
+                    null -> { setParamOverride("写入失败：响应异常", true); onFailure?.invoke() }
                 }
                 is RequestOutcome.Failure -> {
-                    setParamOverride("写入「${d.name}」失败：${failureText(outcome.reason)}", true)
+                    setParamOverride("写入失败：${failureText(outcome.reason)}", true)
                     toast("写入失败：${failureText(outcome.reason)}")
                     onFailure?.invoke()
                 }
@@ -1726,7 +2168,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun scheduleFieldRefresh(fieldId: Int, delayMs: Long) {
         handler.postDelayed({
             if (destroyed || bleState != BleState.READY) return@postDelayed
-            if (authenticated && currentMode == 1 && paramsLoadedFlag && paramsState == ParamsState.LOADED) {
+            if (authenticated && currentMode == 1 && paramsLoadedFlag && paramsState == ParamsState.LOADED &&
+                !profileOperationActive()
+            ) {
                 refreshField(fieldId)
             }
         }, delayMs)
@@ -1736,6 +2180,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         controller.request(Opcodes.GET_PARAM, ParamCodec.getParamPayload(deviceId, fieldId)) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             if (!authenticated || currentMode != 1) return@request
+            if (profileOperationActive()) return@request
             when (outcome) {
                 is RequestOutcome.Success -> when (val response = ParamResponseCodec.parse(outcome.payload)) {
                     is ParamResponse.Ok -> applyUpdatedDescriptor(response.descriptor)
@@ -1743,7 +2188,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         if (paramsState == ParamsState.LOADED && paramsLoadedFlag &&
                             response.status != ParamStatus.NOT_LOADED.code && response.status != ParamStatus.NOT_CONFIG.code
                         ) {
-                            setParamOverride("回读字段 $fieldId 失败：${paramErrorText(response.status)}", true)
+                            setParamOverride("回读失败：${paramErrorText(response.status)}", true)
                         }
                     }
                     null -> {}
@@ -1777,6 +2222,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         } else if (holder != null) {
             holder.descriptor = newDescriptor
             updateRowValue(holder)
+        }
+        if (paramOverrideText != null && !paramOverrideIsError) {
+            paramOverrideText = null
+            updateParamsStatusUi()
         }
     }
 
@@ -1954,12 +2403,12 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8 + depth * 12), dp(7), dp(4), dp(7))
+            setPadding(dp(8 + depth * 12), dp(8), dp(4), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(2) }
-            if (isFolder) setBackgroundResource(R.drawable.bg_folder_row)
+            )
+            setBackgroundResource(if (isFolder) R.drawable.bg_folder_row else R.drawable.bg_param_row)
         }
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2077,19 +2526,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     row.addView(sp)
                 }
                 ParamType.COMMAND -> {
-                    val vt = TextView(this).apply {
-                        textSize = 12f
-                        typeface = Typeface.MONOSPACE
-                        setTextColor(getColor(R.color.text_secondary))
-                        text = "状态 ${d.commandStatus()}"
-                        maxLines = 2
-                        gravity = Gravity.END
-                    }
-                    valueText = vt
-                    row.addView(vt, LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = dp(6) })
                     val btn = styledButton("执行", R.style.BtnPrimarySmall).apply {
                         layoutParams = LinearLayout.LayoutParams(dp(58), dp(36))
                     }
@@ -2143,7 +2579,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         return
                     }
                     h.spinnerShownIndex = position
-                    writeParam(cur, ParamCodec.encodeSelect(cur, wireIndex), "选项", onFailure = { syncSpinnerRow(h) })
+                    writeParam(cur, ParamCodec.encodeSelect(cur, wireIndex), onFailure = { syncSpinnerRow(h) })
                 }
             }
         }
@@ -2158,7 +2594,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     syncSpinnerRow(h)
                     return@setOnCheckedChangeListener
                 }
-                writeParam(cur, ParamCodec.encodeSelect(cur, wireIndex), "开关", onFailure = { syncSpinnerRow(h) })
+                writeParam(cur, ParamCodec.encodeSelect(cur, wireIndex), onFailure = { syncSpinnerRow(h) })
             }
         }
         actionButton?.setOnClickListener {
@@ -2212,7 +2648,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         holder.valueText?.let { tv ->
             tv.text = when {
                 d.fieldId == SYNTH_MODEL_ID_FIELD -> modelIdOverride?.let { "ID: $it" } ?: d.text
-                d.type == ParamType.COMMAND -> "状态 ${d.commandStatus()}"
                 else -> rowValueText(d)
             }
         }
@@ -2249,7 +2684,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 if (d.unit.isNotEmpty()) "$formatted ${d.unit}" else formatted
             }
             ParamType.INFO -> d.text
-            ParamType.COMMAND -> "状态 ${d.commandStatus()}"
+            ParamType.COMMAND -> ""
             null, ParamType.UINT64, ParamType.INT64 -> d.displayValue()
             else -> {
                 val base = d.displayValue()
@@ -2274,9 +2709,9 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun uidLineText(): String = when {
-        !moduleSupportsBindingPhrase() -> "UID: 需 ELRS 4.1+ 模块"
+        !moduleSupportsBindingPhrase() -> "UID: 需 ELRS 4.1+"
         uidValid && uidHex.isNotEmpty() -> "UID: $uidHex"
-        uidRebootPending -> "UID: 模块重启中…"
+        uidRebootPending -> "UID: 重启中…"
         uidTimedOut -> "UID: 读取失败"
         else -> "UID: 读取中…"
     }
@@ -2306,7 +2741,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun maybeStartUidPolling() {
         if (destroyed || bleState != BleState.READY || !authenticated ||
-            currentMode != 1 || !paramsLoadedFlag
+            currentMode != 1 || !paramsLoadedFlag || profileOperationActive()
         ) return
         if (!moduleSupportsBindingPhrase()) {
             updateBindUidRow()
@@ -2337,6 +2772,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (token != uidSessionToken || destroyed || bleState != BleState.READY ||
             !authenticated || currentMode != 1 || !paramsLoadedFlag
         ) return
+        if (profileOperationActive()) {
+            scheduleUidPoll(UID_POLL_RETRY_MS)
+            return
+        }
         if (!moduleSupportsBindingPhrase() || (uidValid && uidHex.isNotEmpty())) {
             updateBindUidRow()
             return
@@ -2384,15 +2823,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         if (!authenticated) {
-            toast("请先完成 PIN 认证")
+            toast("请先认证")
             return
         }
         if (currentMode != 1) {
             toast("请先进入配置模式")
             return
         }
+        if (profileOperationActive()) {
+            toast("正在处理槽位，请稍候")
+            return
+        }
         if (pong?.supportsModelIdWrite != true) {
-            toast("当前固件不支持设置 Model ID，请先更新 Helper 固件")
+            toast("当前固件不支持 Model ID")
             return
         }
         val current = modelIdOverride
@@ -2402,12 +2845,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
         }
-        container.addView(TextView(this).apply {
-            textSize = 12f
-            setTextColor(getColor(R.color.text_secondary))
-            setLineSpacing(0f, 1.15f)
-            text = "ELRS Model Match 使用的模型 ID，范围 0–63。设置后 Helper 会在配置模式和正常 RC 转发时把该 ID 告知高频头。"
-        })
         val edit = EditText(this).apply {
             setBackgroundResource(R.drawable.bg_input)
             setTextColor(getColor(R.color.text_primary))
@@ -2418,7 +2855,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(48)
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(2) }
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_NUMBER
             setText(current.toString())
@@ -2444,19 +2881,24 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             }
         }
         dialog.show()
+        Ui.styleDialogButtons(dialog)
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
     private fun sendModelId(value: Int) {
         if (bleState != BleState.READY || !authenticated || currentMode != 1) {
-            toast("请先连接设备、认证并进入配置模式")
+            toast("请先进入配置模式")
+            return
+        }
+        if (profileOperationActive()) {
+            toast("正在处理槽位，请稍候")
             return
         }
         if (value !in 0..ModelIdCodec.MAX_MODEL_ID) {
-            toast("Model ID 必须在 0–${ModelIdCodec.MAX_MODEL_ID} 之间")
+            toast("Model ID 范围 0–${ModelIdCodec.MAX_MODEL_ID}")
             return
         }
-        setParamOverride("正在设置 Model ID：$value…", false)
+        setParamOverride("正在设置 Model ID…", false)
         controller.request(Opcodes.SET_MODEL_ID, ModelIdCodec.encodeModelId(value)) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             when (outcome) {
@@ -2468,22 +2910,22 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                             holder.descriptor = holder.descriptor.copy(text = "ID: $value")
                             updateRowValue(holder)
                         }
-                        setParamOverride("已设置 Model ID：$value，正在刷新模块参数…", false)
+                        setParamOverride("已设置 Model ID：$value", false)
                         toast("已设置 Model ID：$value")
                         // Firmware reloads the CRSF tree right after the module
                         // accepts the command; poll fast for the revision bump.
                         fastPollUntil = now() + 4_000L
                         schedulePoll(150L)
                     }
-                    ModelIdStatus.AUTH_REQUIRED -> setParamOverride("设置 Model ID 失败：需要先认证（AUTH_REQUIRED）", true)
-                    ModelIdStatus.NOT_CONFIG -> setParamOverride("设置 Model ID 失败：未进入配置模式（NOT_CONFIG）", true)
-                    ModelIdStatus.BAD_ARGS -> setParamOverride("设置 Model ID 失败：参数无效（应为 0–63）", true)
-                    ModelIdStatus.FAILED -> setParamOverride("设置 Model ID 失败：固件返回 FAILED", true)
-                    null -> setParamOverride("设置 Model ID 失败：响应格式错误", true)
+                    ModelIdStatus.AUTH_REQUIRED -> setParamOverride("设置失败：需要认证", true)
+                    ModelIdStatus.NOT_CONFIG -> setParamOverride("设置失败：未进入配置模式", true)
+                    ModelIdStatus.BAD_ARGS -> setParamOverride("设置失败：参数无效", true)
+                    ModelIdStatus.FAILED -> setParamOverride("设置失败：固件错误", true)
+                    null -> setParamOverride("设置失败：响应异常", true)
                 }
                 is RequestOutcome.Failure -> {
-                    setParamOverride("设置 Model ID 失败：${failureText(outcome.reason)}", true)
-                    toast("设置 Model ID 失败：${failureText(outcome.reason)}")
+                    setParamOverride("设置失败：${failureText(outcome.reason)}", true)
+                    toast("设置失败：${failureText(outcome.reason)}")
                 }
             }
         }
@@ -2495,27 +2937,25 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         if (!authenticated) {
-            toast("请先完成 PIN 认证")
+            toast("请先认证")
             return
         }
         if (currentMode != 1) {
             toast("请先进入配置模式")
             return
         }
+        if (profileOperationActive()) {
+            toast("正在处理槽位，请稍候")
+            return
+        }
         if (!moduleSupportsBindingPhrase()) {
-            toast("绑定短语需要 ELRS 4.1 及以上模块固件")
+            toast("需要 ELRS 4.1+ 模块固件")
             return
         }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
         }
-        container.addView(TextView(this).apply {
-            textSize = 12f
-            setTextColor(getColor(R.color.text_secondary))
-            setLineSpacing(0f, 1.15f)
-            text = "1–16 字节（UTF-8），与接收机的绑定短语保持一致；留空可清除绑定。写入后模块会重启并重新绑定接收机。"
-        })
         val edit = EditText(this).apply {
             setBackgroundResource(R.drawable.bg_input)
             setTextColor(getColor(R.color.text_primary))
@@ -2526,7 +2966,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(48)
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(2) }
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT
             filters = arrayOf(Utf8ByteLimitFilter(BindingCodec.MAX_PHRASE_BYTES))
@@ -2555,12 +2995,17 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             }
         }
         dialog.show()
+        Ui.styleDialogButtons(dialog)
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
     private fun sendBindPhrase(phrase: String, bytes: ByteArray) {
         if (bleState != BleState.READY || !authenticated || currentMode != 1) {
-            toast("请先连接设备、认证并进入配置模式")
+            toast("请先进入配置模式")
+            return
+        }
+        if (profileOperationActive()) {
+            toast("正在处理槽位，请稍候")
             return
         }
         setParamOverride("正在设置 Binding Phrase…", false)
@@ -2593,57 +3038,67 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                             updateBindUidRow()
                             maybeStartUidPolling()
                         }, UID_REBOOT_DELAY_MS)
-                        val doneText = if (phrase.isEmpty()) "已清除绑定短语，模块将重启" else "已设置绑定短语，模块将重启并重新绑定接收机"
+                        val doneText = if (phrase.isEmpty()) "已清除绑定短语" else "已设置绑定短语"
                         setParamOverride(doneText, false)
                         toast(doneText)
                     }
-                    BindingStatus.AUTH_REQUIRED -> setParamOverride("设置绑定短语失败：需要先认证（AUTH_REQUIRED）", true)
-                    BindingStatus.NOT_CONFIG -> setParamOverride("设置绑定短语失败：未进入配置模式（NOT_CONFIG）", true)
+                    BindingStatus.AUTH_REQUIRED -> setParamOverride("设置失败：需要认证", true)
+                    BindingStatus.NOT_CONFIG -> setParamOverride("设置失败：未进入配置模式", true)
                     BindingStatus.BAD_ARGS -> {
-                        setParamOverride("设置绑定短语失败：短语长度无效（最多 16 字节）", true)
-                        toast("绑定短语最多 16 字节（UTF-8）")
+                        setParamOverride("设置失败：短语过长", true)
+                        toast("绑定短语最多 16 字节")
                     }
                     BindingStatus.QUEUE_FULL -> {
-                        setParamOverride("设置绑定短语失败：发送队列已满，请稍后重试", true)
-                        toast("发送队列已满，请稍后重试")
+                        setParamOverride("设置失败：发送队列已满", true)
+                        toast("发送队列已满")
                     }
-                    null -> setParamOverride("设置绑定短语失败：响应格式错误", true)
+                    null -> setParamOverride("设置失败：响应异常", true)
                 }
                 is RequestOutcome.Failure -> {
-                    setParamOverride("设置绑定短语失败：${failureText(outcome.reason)}", true)
-                    toast("设置绑定短语失败：${failureText(outcome.reason)}")
+                    setParamOverride("设置失败：${failureText(outcome.reason)}", true)
+                    toast("设置失败：${failureText(outcome.reason)}")
                 }
             }
         }
     }
 
     private fun confirmCommand(d: ParamDescriptor) {
-        val info = if (d.text.isNotEmpty()) "\n\n${d.text}" else ""
-        AlertDialog.Builder(this)
-            .setTitle("执行命令：${d.name}")
-            .setMessage("将向模块发送命令确认（0x04），可能触发立即动作。$info\n\n确认执行？")
-            .setPositiveButton("确认执行") { _, _ ->
+        if (profileOperationActive()) {
+            toast("正在处理槽位，请稍候")
+            return
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle("执行：${d.name}")
+            .setPositiveButton("执行") { _, _ ->
                 val cur = rowHolders[d.fieldId]?.descriptor ?: d
-                writeParam(cur, ParamCodec.encodeCommand(), "命令")
+                writeParam(cur, ParamCodec.encodeCommand())
             }
             .setNegativeButton("取消", null)
-            .show()
+        if (d.text.isNotEmpty()) builder.setMessage(d.text)
+        val dialog = builder.show()
+        Ui.styleDialogButtons(dialog)
     }
 
     private fun showEditDialog(d: ParamDescriptor) {
         val type = d.type ?: return
         if (!d.isEditable || type == ParamType.SELECT || type == ParamType.COMMAND) return
+        if (profileOperationActive()) {
+            toast("正在处理槽位，请稍候")
+            return
+        }
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
         }
-        container.addView(TextView(this).apply {
-            textSize = 12f
-            setTextColor(getColor(R.color.text_secondary))
-            setLineSpacing(0f, 1.15f)
-            text = buildEditHint(d)
-        })
+        val hint = buildEditHint(d)
+        if (hint.isNotEmpty()) {
+            container.addView(TextView(this).apply {
+                textSize = 12f
+                setTextColor(getColor(R.color.text_secondary))
+                text = hint
+            })
+        }
         val edit = EditText(this).apply {
             setBackgroundResource(R.drawable.bg_input)
             setTextColor(getColor(R.color.text_primary))
@@ -2653,7 +3108,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(48)
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(if (hint.isEmpty()) 2 else 8) }
             isSingleLine = true
             inputType = when (type) {
                 ParamType.FLOAT -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
@@ -2672,7 +3127,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         container.addView(edit)
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle(if (type == ParamType.STRING) "编辑字符串：${d.name}" else "编辑 ${d.name}")
+            .setTitle("编辑 ${d.name}")
             .setView(container)
             .setPositiveButton("写入", null)
             .setNegativeButton("取消", null)
@@ -2700,10 +3155,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 }
                 dialog.dismiss()
                 val latest = rowHolders[d.fieldId]?.descriptor ?: d
-                writeParam(latest, bytes, if (type == ParamType.STRING) "字符串" else "数值")
+                writeParam(latest, bytes)
             }
         }
         dialog.show()
+        Ui.styleDialogButtons(dialog)
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
@@ -2720,30 +3176,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         return when (d.type) {
             ParamType.FLOAT -> {
                 val range = ParamCodec.floatRange(d)
-                val rangeText = if (range != null) {
+                if (range != null) {
                     "范围 ${ParamCodec.formatFloat(range.start, d.decimals)} ~ ${ParamCodec.formatFloat(range.endInclusive, d.decimals)}$unit"
                 } else {
-                    "描述符未提供范围限制（任意有限数值）"
+                    ""
                 }
-                "$rangeText · 小数位 ${d.decimals} · 以 IEEE-754 大端 4 字节写入"
             }
             ParamType.STRING -> {
                 val limit = ParamCodec.stringWireLimit(d.stringMaxLen)
-                val currentBytes = d.text.toByteArray(Charsets.UTF_8).size
-                "UTF-8 编码 + 结尾 NUL，最多 $limit 字节（内容最多 ${limit - 1} 字节，中文每字 3 字节）· 当前 $currentBytes 字节"
+                "最多 ${(limit - 1).coerceAtLeast(0)} 字节"
             }
             else -> {
-                val type = d.type
                 val range = ParamCodec.intRange(d)
-                val rangeText = if (range != null) "范围 ${range.first} ~ ${range.last}$unit" else "无法确定范围"
-                "类型 ${type?.label ?: "?"} · $rangeText · 以 ${
-                    when (type) {
-                        ParamType.UINT8, ParamType.INT8 -> "1 字节"
-                        ParamType.UINT16, ParamType.INT16 -> "2 字节大端"
-                        ParamType.UINT32, ParamType.INT32 -> "4 字节大端"
-                        else -> "CRSF 线格式"
-                    }
-                }写入"
+                if (range != null) "范围 ${range.first} ~ ${range.last}$unit" else ""
             }
         }
     }
@@ -2760,14 +3205,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val now = now()
         lastTelemetry = telemetry
         lastTelemetryAtMs = now
-        telemetryEverReceived = true
-        if (telemetry.linkValid) everLinkValid = true
-        if (telemetry.elrsValid) everElrsValid = true
-        if (telemetry.batteryValid) everBatteryValid = true
-        if (telemetry.gpsValid) everGpsValid = true
-        if (telemetry.attitudeValid) everAttitudeValid = true
-        if (telemetry.flightModeValid) everFlightModeValid = true
-        if (telemetry.channelsValid) everChannelsValid = true
         lastRenderedStale = false
         renderTelemetryFull(false, now)
         handleAlerts(engine.feed(now, telemetry))
@@ -2778,27 +3215,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun resetTelemetryUi() {
         lastTelemetry = null
         lastTelemetryAtMs = 0L
-        telemetryEverReceived = false
         lastRenderedStale = false
-        everLinkValid = false
-        everElrsValid = false
-        everBatteryValid = false
-        everGpsValid = false
-        everAttitudeValid = false
-        everFlightModeValid = false
-        everChannelsValid = false
         channelBars.setChannels(null)
         applyFcModeLiveChannels(null)
         renderTelemetryFull(false, now())
-        updateTelemetryAgeChip(now(), false)
-    }
-
-    private fun setSectionChip(tv: TextView, valid: Boolean, ever: Boolean, shown: Boolean) {
-        when {
-            shown && valid -> Ui.applyChip(tv, "有效", Ui.Tone.OK)
-            ever -> Ui.applyChip(tv, "过期", Ui.Tone.WARN)
-            else -> Ui.applyChip(tv, "--", Ui.Tone.NEUTRAL)
-        }
+        updateTelemetryAgeChip(false)
     }
 
     private fun setMetric(tv: TextView, value: String, shown: Boolean, color: Int? = null) {
@@ -2815,8 +3236,17 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun fmtRssiDbmValue(magnitude: Int): String =
         if (magnitude > 0) "-$magnitude" else "--"
 
-    private fun fmtRssiDbm(magnitude: Int): String =
-        if (magnitude > 0) "-$magnitude dBm" else "--"
+    private fun lqColor(lq: Int): Int = when {
+        lq == 0 -> getColor(R.color.danger)
+        lq < engine.thresholds.lowLq -> getColor(R.color.warn)
+        else -> getColor(R.color.text_value)
+    }
+
+    private fun lqBarColor(lq: Int): Int = when {
+        lq == 0 -> getColor(R.color.danger)
+        lq < engine.thresholds.lowLq -> getColor(R.color.warn)
+        else -> getColor(R.color.accent)
+    }
 
     private fun renderTelemetryFull(stale: Boolean, now: Long) {
         val t = lastTelemetry
@@ -2825,42 +3255,48 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
         // Link
         val linkOk = show && t != null && t.linkValid
-        setSectionChip(tvLinkState, valid = t?.linkValid == true, ever = everLinkValid, shown = show)
         if (linkOk && t != null) {
             setMetric(tvRssi1, fmtRssiDbmValue(t.uplinkRssi1), true)
             setMetric(tvRssi2, fmtRssiDbmValue(t.uplinkRssi2), true)
-            val lqColor = when {
-                t.uplinkLq == 0 -> getColor(R.color.danger)
-                t.uplinkLq < engine.thresholds.lowLq -> getColor(R.color.warn)
-                else -> getColor(R.color.text_value)
-            }
-            setMetric(tvLq, t.uplinkLq.toString(), true, lqColor)
+            setMetric(tvLq, t.uplinkLq.toString(), true, lqColor(t.uplinkLq))
+            setMetric(tvDownlinkLq, t.downlinkLq.toString(), true, lqColor(t.downlinkLq))
+            upLqBar.setProgress(t.uplinkLq, lqBarColor(t.uplinkLq))
+            downLqBar.setProgress(t.downlinkLq, lqBarColor(t.downlinkLq))
             setMetric(tvSnr, t.uplinkSnr.toString(), true)
-            setMetric(tvAntenna, if (t.activeAntenna == 0) "1 (RSSI1)" else "2 (RSSI2)", true)
+            setMetric(tvAntenna, if (t.activeAntenna == 0) "A1" else "A2", true)
             setMetric(tvRfMode, t.rfMode.toString(), true)
             setMetric(tvTxPower, t.txPower.toString(), true)
-            setMetric(tvPackets, "${t.pktsGood}/${t.pktsBad}", true)
-            tvDownlink.text = "下行 RSSI ${fmtRssiDbm(t.downlinkRssi)} · LQ ${t.downlinkLq}% · SNR ${t.downlinkSnr} dB"
-            tvDownlink.setTextColor(getColor(R.color.text_muted))
+            setMetric(tvDownlinkRssi, fmtRssiDbmValue(t.downlinkRssi), true)
+            setMetric(tvDownlinkSnr, t.downlinkSnr.toString(), true)
         } else {
             setMetric(tvRssi1, "", false)
             setMetric(tvRssi2, "", false)
             setMetric(tvLq, "", false)
+            setMetric(tvDownlinkLq, "", false)
+            upLqBar.setProgress(null)
+            downLqBar.setProgress(null)
             setMetric(tvSnr, "", false)
             setMetric(tvAntenna, "", false)
             setMetric(tvRfMode, "", false)
             setMetric(tvTxPower, "", false)
-            setMetric(tvPackets, "", false)
-            tvDownlink.text = "下行 RSSI -- · LQ -- · SNR --"
-            tvDownlink.setTextColor(getColor(R.color.text_muted))
+            setMetric(tvDownlinkRssi, "", false)
+            setMetric(tvDownlinkSnr, "", false)
+        }
+
+        // ELRS model mismatch is the only status line worth surfacing.
+        if (show && t != null && t.elrsValid && t.elrsModelMismatch) {
+            tvElrsLine.visibility = View.VISIBLE
+            tvElrsLine.text = "型号不匹配 · RX ID ${t.rxModelIdText ?: "未知"}"
+            tvElrsLine.setTextColor(getColor(R.color.danger))
+        } else {
+            tvElrsLine.visibility = View.GONE
         }
 
         // Battery
         val batteryOk = show && t != null && t.batteryValid
-        setSectionChip(tvBatteryState, valid = t?.batteryValid == true, ever = everBatteryValid, shown = show)
         if (batteryOk && t != null) {
-            val lqWarn = getColor(R.color.warn)
-            val lqDanger = getColor(R.color.danger)
+            val warning = getColor(R.color.warn)
+            val danger = getColor(R.color.danger)
             setMetric(tvBatteryVoltage, fmt1(t.batteryVoltageV), true)
             setMetric(tvBatteryCurrent, fmt1(t.batteryCurrentA), true)
             val perCellMv = if (t.batteryCellCount > 0) {
@@ -2869,27 +3305,36 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 null
             }
             val remainingColor = when {
-                perCellMv != null && perCellMv <= engine.thresholds.criticalBatteryCellMv.toLong() -> lqDanger
-                perCellMv != null && perCellMv <= engine.thresholds.lowBatteryCellMv.toLong() -> lqWarn
+                perCellMv != null && perCellMv <= engine.thresholds.criticalBatteryCellMv.toLong() -> danger
+                perCellMv != null && perCellMv <= engine.thresholds.lowBatteryCellMv.toLong() -> warning
                 else -> getColor(R.color.text_value)
             }
             setMetric(tvBatteryRemaining, t.batteryRemainingPct.toString(), true, remainingColor)
             setMetric(tvBatteryCells, if (t.batteryCellCount > 0) "${t.batteryCellCount}S" else "--", true)
             val perCell = t.batteryPerCellV
-            tvBatteryPerCell.text = "单芯 ${if (perCell != null) fmt2(perCell) + " V" else "--"} · 已用容量 ${t.batteryCapacityMah} mAh"
-            tvBatteryPerCell.setTextColor(getColor(R.color.text_muted))
+            if (perCell != null) setMetric(tvBatteryPerCell, fmt2(perCell), true)
+            else setMetric(tvBatteryPerCell, "", false)
+            setMetric(tvBatteryCapacity, t.batteryCapacityMah.toString(), true)
+            val barPct = t.batteryRemainingPct.takeIf { it in 0..100 }
+            val barColor = when {
+                perCellMv != null && perCellMv <= engine.thresholds.criticalBatteryCellMv.toLong() -> danger
+                barPct != null && barPct <= 20 -> danger
+                perCellMv != null && perCellMv <= engine.thresholds.lowBatteryCellMv.toLong() -> warning
+                else -> getColor(R.color.accent)
+            }
+            batteryBar.setProgress(barPct, barColor)
         } else {
             setMetric(tvBatteryVoltage, "", false)
             setMetric(tvBatteryCurrent, "", false)
             setMetric(tvBatteryRemaining, "", false)
             setMetric(tvBatteryCells, "", false)
-            tvBatteryPerCell.text = "单芯 -- · 已用容量 -- mAh"
-            tvBatteryPerCell.setTextColor(getColor(R.color.text_muted))
+            setMetric(tvBatteryPerCell, "", false)
+            setMetric(tvBatteryCapacity, "", false)
+            batteryBar.setProgress(null)
         }
 
         // GPS
         val gpsOk = show && t != null && t.gpsValid
-        setSectionChip(tvGpsState, valid = t?.gpsValid == true, ever = everGpsValid, shown = show)
         if (gpsOk && t != null) {
             setMetric(tvGpsLat, String.format(Locale.US, "%.6f°", t.gpsLatitudeDeg), true)
             setMetric(tvGpsLon, String.format(Locale.US, "%.6f°", t.gpsLongitudeDeg), true)
@@ -2909,12 +3354,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         // Attitude + flight mode
         val attOk = show && t != null && t.attitudeValid
         val fmOk = show && t != null && t.flightModeValid
-        when {
-            show && t != null && t.attitudeValid && t.flightModeValid -> Ui.applyChip(tvAttitudeState, "有效", Ui.Tone.OK)
-            show && t != null && (t.attitudeValid || t.flightModeValid) -> Ui.applyChip(tvAttitudeState, "部分", Ui.Tone.WARN)
-            (t != null) && (everAttitudeValid || everFlightModeValid) -> Ui.applyChip(tvAttitudeState, "过期", Ui.Tone.WARN)
-            else -> Ui.applyChip(tvAttitudeState, "--", Ui.Tone.NEUTRAL)
-        }
         if (attOk && t != null) {
             setMetric(tvPitch, fmt1(t.pitchDeg), true)
             setMetric(tvRoll, fmt1(t.rollDeg), true)
@@ -2930,51 +3369,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             setMetric(tvFlightMode, "", false)
         }
 
-        // ELRS status
-        val elrsOk = show && t != null && t.elrsValid
-        setSectionChip(tvElrsState, valid = t?.elrsValid == true, ever = everElrsValid, shown = show)
-        if (elrsOk && t != null) {
-            tvElrsLine.text = buildString {
-                append(if (t.elrsConnected) "已连接" else "未连接")
-                append(" · ")
-                append(if (t.elrsArmed) "已解锁" else "未解锁")
-                append(" · ")
-                if (t.elrsModelMismatch) {
-                    val rxId = t.rxModelIdText
-                    append("型号不匹配（RX Model ID: ${rxId ?: "未知"}）")
-                } else {
-                    append("型号匹配")
-                }
-            }
-            val elrsColor = when {
-                t.elrsModelMismatch || !t.elrsConnected -> getColor(R.color.danger)
-                t.elrsArmed -> getColor(R.color.accent)
-                else -> getColor(R.color.text_primary)
-            }
-            tvElrsLine.setTextColor(elrsColor)
-            tvElrsMessage.text = "状态消息：${t.statusMessage.ifEmpty { "—" }}"
-            tvElrsMessage.setTextColor(if (t.elrsModelMismatch) getColor(R.color.warn) else getColor(R.color.text_secondary))
-        } else {
-            tvElrsLine.text = "—"
-            tvElrsLine.setTextColor(getColor(R.color.text_muted))
-            tvElrsMessage.text = "状态消息：—"
-            tvElrsMessage.setTextColor(getColor(R.color.text_secondary))
-        }
-
         // Channels
         val channelsOk = show && t != null && t.channelsValid
-        setSectionChip(tvChannelsState, valid = t?.channelsValid == true, ever = everChannelsValid, shown = show)
         channelBars.setChannels(if (channelsOk && t != null) t.channels else null)
 
-        updateTelemetryAgeChip(now, stale)
+        updateTelemetryAgeChip(stale)
     }
 
-    private fun updateTelemetryAgeChip(now: Long, stale: Boolean) {
+    private fun updateTelemetryAgeChip(stale: Boolean) {
         val t = lastTelemetry
         when {
-            t == null -> Ui.applyChip(tvTelemetryChip, if (telemetryEverReceived) "等待遥测" else "等待数据", Ui.Tone.NEUTRAL)
-            stale -> Ui.applyChip(tvTelemetryChip, "遥测过期 ${fmt1((now - lastTelemetryAtMs) / 1000.0)}s", Ui.Tone.DANGER)
-            else -> Ui.applyChip(tvTelemetryChip, "实时 ${fmt1((now - lastTelemetryAtMs) / 1000.0)}s", Ui.Tone.INFO)
+            t == null -> Ui.applyChip(tvTelemetryChip, "等待", Ui.Tone.NEUTRAL)
+            stale -> Ui.applyChip(tvTelemetryChip, "过期", Ui.Tone.DANGER)
+            else -> Ui.applyChip(tvTelemetryChip, "实时", Ui.Tone.OK)
         }
     }
 
@@ -3097,7 +3504,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         fcAutoRetriesLeft--
-        val remaining = fcAutoRetriesLeft
         val scheduledToken = ++fcFetchToken
         handler.removeCallbacks(fcPollRunnable)
         fcPolling = false
@@ -3107,7 +3513,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         fcRequestRetries = 0
         fcErrorText = null
         fcSessionInfo = FcFetchInfo(status = FcStatus.OK, state = FcFetchState.RUNNING, progress = 0)
-        fcRetryHint = "FC 读取失败（$message），正在自动重试（剩余 $remaining 次）…"
+        fcRetryHint = "重试中…"
         updateFcUi()
         handler.postDelayed({
             if (destroyed || scheduledToken != fcFetchToken || !fcFetching ||
@@ -3123,15 +3529,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         if (!authenticated) {
-            toast("需要先完成 PIN 认证")
+            toast("请先认证")
             return
         }
         if (currentMode == 1) {
-            toast("配置模式下无法读取 FC 模式，请先退出配置模式")
+            toast("请先退出配置模式")
             return
         }
         if (pong?.supportsFcModes != true) {
-            toast("Helper 固件不支持 FC 功能读取，请更新模块固件")
+            toast("当前固件不支持 FC 读取")
             return
         }
         if (fcFetching) return
@@ -3200,7 +3606,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         fcRequestRetries++
                         retryFcAfter(token, 250L) { requestFcStart(token) }
                     } else {
-                        failFcFetch("启动 FC 读取失败：${failureText(outcome.reason)}", retryable = transient)
+                        failFcFetch("读取失败：${failureText(outcome.reason)}", retryable = transient)
                     }
                 }
             }
@@ -3225,7 +3631,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         fcRequestRetries++
                         retryFcAfter(token, 250L) { pollFcFetchStatus(token) }
                     } else {
-                        failFcFetch("读取 FC 状态失败：${failureText(outcome.reason)}", retryable = transient)
+                        failFcFetch("读取失败：${failureText(outcome.reason)}", retryable = transient)
                     }
                 }
                 is RequestOutcome.Success -> {
@@ -3235,7 +3641,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                             fcRequestRetries++
                             retryFcAfter(token, 250L) { pollFcFetchStatus(token) }
                         } else {
-                            failFcFetch("FC 状态响应格式错误", retryable = true)
+                            failFcFetch("读取失败：响应异常", retryable = true)
                         }
                         return@request
                     }
@@ -3260,10 +3666,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         FcFetchState.FAILED -> {
                             val retryable = info.error == FcFetchError.TIMEOUT ||
                                 info.error == FcFetchError.BAD_RESPONSE
-                            failFcFetch("FC 读取失败：${fcFetchErrorLabel(info.error)}", retryable = retryable)
+                            failFcFetch("读取失败：${fcFetchErrorLabel(info.error)}", retryable = retryable)
                         }
                         FcFetchState.IDLE -> {
-                            failFcFetch("FC 读取未启动", retryable = true)
+                            failFcFetch("读取未启动", retryable = true)
                         }
                     }
                 }
@@ -3301,7 +3707,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         retryFcAfter(token, 250L) { downloadNextFcMode(token) }
                     } else {
                         failFcFetch(
-                            "读取模式 ${index + 1}/$fcDownloadTotal 失败：${failureText(outcome.reason)}",
+                            "读取失败：${failureText(outcome.reason)}",
                             retryable = transient
                         )
                     }
@@ -3313,7 +3719,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                             fcRequestRetries++
                             retryFcAfter(token, 250L) { downloadNextFcMode(token) }
                         } else {
-                            failFcFetch("读取模式 ${index + 1}/$fcDownloadTotal 失败：响应格式错误", retryable = true)
+                            failFcFetch("读取失败：响应异常", retryable = true)
                         }
                     } else if (decoded.status != FcStatus.OK || decoded.mode == null) {
                         val transient = decoded.status == FcStatus.NOT_READY || decoded.status == FcStatus.BUSY
@@ -3322,8 +3728,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                             retryFcAfter(token, 250L) { downloadNextFcMode(token) }
                         } else {
                             failFcFetch(
-                                "读取模式 ${index + 1}/$fcDownloadTotal 失败：" +
-                                    fcStatusText(decoded.status, decoded.status.code),
+                                "读取失败：" + fcStatusText(decoded.status, decoded.status.code),
                                 retryable = transient
                             )
                         }
@@ -3362,46 +3767,36 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         applyFcRulesToEngine()
         renderFcModeRows()
         updateFcUi()
-        toast("已读取 ${fcRules.size} 个通道功能")
+        toast("已读取通道功能")
     }
 
     private fun fcStatusText(status: FcStatus?, rawCode: Int?): String = when (status) {
         FcStatus.OK -> "成功"
-        FcStatus.AUTH_REQUIRED -> "需要先完成 PIN 认证"
-        FcStatus.BAD_ARGS -> "请求参数错误"
-        FcStatus.NOT_MONITOR -> "需处于监控模式（RC 转发），且未在配置或 OTA 中"
+        FcStatus.AUTH_REQUIRED -> "需要认证"
+        FcStatus.BAD_ARGS -> "请求错误"
+        FcStatus.NOT_MONITOR -> "请先进入监控模式"
         FcStatus.NO_MODULE -> "模块未连接"
-        FcStatus.NO_LINK -> "ELRS 接收机未连接，请确认接收机已上电并连接"
-        FcStatus.BUSY -> "正在读取中，请稍候"
-        FcStatus.NOT_READY -> "FC 配置尚未读取完成"
+        FcStatus.NO_LINK -> "接收机未连接"
+        FcStatus.BUSY -> "正在读取"
+        FcStatus.NOT_READY -> "FC 配置未就绪"
         FcStatus.BAD_INDEX -> "模式索引无效"
-        FcStatus.FAILED -> "固件启动读取失败"
-        null -> "未知状态码 ${rawCode ?: -1}"
+        FcStatus.FAILED -> "启动读取失败"
+        null -> "未知错误"
     }
 
     private fun fcFetchErrorLabel(error: FcFetchError): String = when (error) {
         FcFetchError.NONE -> "未知错误"
-        FcFetchError.TIMEOUT -> "FC 无响应（超时）"
+        FcFetchError.TIMEOUT -> "FC 无响应"
         FcFetchError.BAD_RESPONSE -> "FC 响应异常"
-        FcFetchError.CANCELLED -> "读取被取消"
+        FcFetchError.CANCELLED -> "读取已取消"
         FcFetchError.LINK_LOST -> "链路断开"
-    }
-
-    private fun fcVariantLabel(variant: String): String = when (variant.uppercase(Locale.US)) {
-        "BTFL" -> "Betaflight"
-        "INAV" -> "INAV"
-        "" -> "FC"
-        else -> variant
     }
 
     private fun updateFcUi() {
         if (!::tvFcChip.isInitialized) return
-        val progress = fcSessionInfo?.progress?.coerceIn(0, 100) ?: 0
-        val hasCache = fcMeta != null && fcRules.isNotEmpty()
         when {
-            fcFetching && fcDownloading -> Ui.applyChip(tvFcChip, "读取模式", Ui.Tone.INFO)
-            fcFetching -> Ui.applyChip(tvFcChip, "读取中 $progress%", Ui.Tone.INFO)
-            fcErrorText != null -> Ui.applyChip(tvFcChip, "读取失败", Ui.Tone.DANGER)
+            fcFetching -> Ui.applyChip(tvFcChip, "读取中", Ui.Tone.INFO)
+            fcErrorText != null -> Ui.applyChip(tvFcChip, "失败", Ui.Tone.DANGER)
             fcMeta != null && fcRules.isEmpty() -> Ui.applyChip(tvFcChip, "无模式", Ui.Tone.WARN)
             fcMeta != null -> Ui.applyChip(tvFcChip, "已读取", Ui.Tone.OK)
             else -> Ui.applyChip(tvFcChip, "未读取", Ui.Tone.NEUTRAL)
@@ -3409,33 +3804,21 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         pbFc.visibility = if (fcFetching) View.VISIBLE else View.GONE
 
         val statusText = when {
-            fcFetching && fcRetryHint != null -> fcRetryHint!!
-            fcFetching && fcDownloading ->
-                "正在读取模式列表 ${fcDownloadIndex.coerceAtMost(fcDownloadTotal)}/${fcDownloadTotal.coerceAtLeast(1)}…"
-            fcFetching -> "正在读取 FC 信息… $progress%"
-            fcErrorText != null -> fcErrorText!!
-            bleState != BleState.READY ->
-                if (hasCache) "未连接；显示上次读取的配置。" else "连接设备并完成认证后读取 FC 通道功能。"
-            !authenticated ->
-                if (hasCache) "已保存上次读取的配置；认证后可重新读取。" else "需要先完成 PIN 认证。"
-            currentMode == 1 -> "配置模式下无法读取 FC 模式；请退出配置模式后读取。"
-            pong?.supportsFcModes != true -> "Helper 固件不支持 FC 功能读取，请更新模块固件。"
-            hasCache -> "已保存读取结果；接收机在线时可重新读取更新。"
-            else -> "连接接收机并保持 ELRS 链路后，点击“读取 FC 功能”。"
+            fcFetching -> if (fcRetryHint != null) "重试中…" else "读取中…"
+            fcErrorText != null -> fcErrorText
+            fcMeta != null && fcRules.isEmpty() -> "未读取到通道功能"
+            else -> null
         }
-        tvFcStatus.text = statusText
-        tvFcStatus.setTextColor(
-            if (fcErrorText != null) getColor(R.color.danger) else getColor(R.color.text_secondary)
-        )
-
-        val meta = fcMeta
-        tvFcSummary.text = if (meta == null) {
-            "尚未读取 FC 功能配置"
+        if (statusText == null) {
+            fcStatusRow.visibility = View.GONE
         } else {
-            "${fcVariantLabel(meta.variant)} ${meta.fwVersion.ifEmpty { "—" }} · API ${
-                meta.apiVersion.ifEmpty { "—" }
-            } · 通道映射 ${meta.rxMap.ifEmpty { "—" }} · ${fcRules.size} 个模式"
+            fcStatusRow.visibility = View.VISIBLE
+            tvFcStatus.text = statusText
+            tvFcStatus.setTextColor(
+                if (fcErrorText != null) getColor(R.color.danger) else getColor(R.color.text_secondary)
+            )
         }
+
         btnFcFetch.isEnabled = bleState == BleState.READY && authenticated && currentMode == 0 &&
             !fcFetching && pong?.supportsFcModes == true
 
@@ -3443,14 +3826,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnFcModeOnly.isEnabled = hasRows
         btnFcModeOnOff.isEnabled = hasRows
         btnFcDefault.isEnabled = hasRows
-        tvFcEmpty.visibility = if (hasRows) View.GONE else View.VISIBLE
-        if (!hasRows) {
-            tvFcEmpty.text = when {
-                fcFetching -> "正在读取…"
-                fcMeta != null -> "FC 未返回已分配到通道的模式。"
-                else -> "尚未读取到通道功能。"
-            }
-        }
     }
 
     /**
@@ -3540,7 +3915,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 setTextColor(getColor(R.color.text_primary))
                 includeFontPadding = false
                 setPadding(dp(8), dp(4), dp(8), dp(4))
-                background = roundedBg(getColor(R.color.bg_input), dp(6).toFloat(), getColor(R.color.border))
+                background = roundedBg(getColor(R.color.bg_input), dp(2).toFloat(), getColor(R.color.border))
             }
             meta.addView(auxBox)
             meta.addView(TextView(this).apply {
@@ -3739,29 +4114,25 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val stateText: String
         when {
             !enabled -> {
-                infoBg = Color.parseColor("#FF3A1E23")
+                infoBg = Color.parseColor("#FF20090C")
                 nameColor = getColor(R.color.text_primary)
-                stateColor = Color.parseColor("#FFFF9EA2")
-                stateText = when (active) {
-                    true -> "ON · 播报关闭"
-                    false -> "OFF · 播报关闭"
-                    null -> "播报关闭"
-                }
+                stateColor = Color.parseColor("#FFFF5A62")
+                stateText = "禁用"
             }
             active == true -> {
                 infoBg = getColor(R.color.accent)
                 nameColor = getColor(R.color.on_accent)
-                stateColor = Color.parseColor("#FF2B1200")
+                stateColor = Color.parseColor("#FF351406")
                 stateText = "ON"
             }
             else -> {
-                infoBg = Color.parseColor("#FF1B2A3B")
+                infoBg = Color.parseColor("#FF121216")
                 nameColor = getColor(R.color.text_primary)
-                stateColor = getColor(R.color.text_secondary)
+                stateColor = getColor(R.color.text_muted)
                 stateText = if (active == false) "OFF" else "—"
             }
         }
-        holder.info.background = roundedTopBg(infoBg, dp(10).toFloat())
+        holder.info.background = roundedTopBg(infoBg, dp(2).toFloat())
         holder.name.setTextColor(nameColor)
         holder.state.text = stateText
         holder.state.setTextColor(stateColor)
@@ -3778,7 +4149,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         applyFcRulesToEngine()
         renderFcModeRows()
         updateFcUi()
-        toast("已批量设置为“${preset.label}”，仍可逐个编辑")
+        toast("已应用：${preset.label}")
     }
 
     /** One-shot restore of every draggable trigger range to the values read from the FC. */
@@ -3788,7 +4159,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return
         }
         if (fcRules.all { it.isRangeDefault }) {
-            toast("触发范围已与 FC 一致")
+            toast("范围已与 FC 一致")
             return
         }
         fcRules = FcModeRule.resetRangesToFc(fcRules)
@@ -3796,7 +4167,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         applyFcRulesToEngine()
         renderFcModeRows()
         updateFcUi()
-        toast("已将全部触发范围恢复为 FC 设置")
+        toast("已恢复 FC 范围")
     }
 
     // =============================================================================================
@@ -3823,14 +4194,13 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun updateAlertLine() {
         if (!::tvAlertLine.isInitialized) return
-        val prefix = if (muted) "语音告警：已静音" else "语音告警：开启"
         val active = engine.activeAlertIds()
         if (active.isEmpty()) {
-            tvAlertLine.text = "$prefix · 当前无告警"
-            tvAlertLine.setTextColor(getColor(R.color.text_muted))
+            tvAlertLine.visibility = View.GONE
         } else {
-            tvAlertLine.text = "$prefix · 当前告警：${active.joinToString("、") { alertLabel(it) }}"
-            tvAlertLine.setTextColor(getColor(R.color.warn))
+            tvAlertLine.visibility = View.VISIBLE
+            tvAlertLine.text = "告警 · ${active.joinToString(" / ") { alertLabel(it) }}"
+            tvAlertLine.setTextColor(getColor(if (muted) R.color.warn else R.color.danger))
         }
     }
 
@@ -3848,14 +4218,11 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val (stateText, tone) = when (bleState) {
             BleState.UNAVAILABLE -> "不支持 BLE" to Ui.Tone.DANGER
             BleState.BLUETOOTH_OFF -> "蓝牙未开启" to Ui.Tone.WARN
-            BleState.IDLE -> "未连接" to Ui.Tone.NEUTRAL
-            BleState.SCANNING -> "扫描中…" to Ui.Tone.INFO
-            BleState.CONNECTING -> "连接中…" to Ui.Tone.INFO
-            BleState.DISCOVERING -> "发现服务…" to Ui.Tone.INFO
-            BleState.CONFIGURING -> "启用通知…" to Ui.Tone.INFO
+            BleState.IDLE, BleState.DISCONNECTED -> "未连接" to Ui.Tone.NEUTRAL
+            BleState.SCANNING -> "扫描中" to Ui.Tone.INFO
+            BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> "连接中" to Ui.Tone.INFO
             BleState.READY -> "已连接" to Ui.Tone.OK
-            BleState.RETRY_WAIT -> "重连中…" to Ui.Tone.WARN
-            BleState.DISCONNECTED -> "未连接" to Ui.Tone.NEUTRAL
+            BleState.RETRY_WAIT -> "重连中" to Ui.Tone.WARN
         }
         Ui.applyChip(tvBleState, stateText, tone)
 
@@ -3871,117 +4238,51 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun updateConnectionInfoUi() {
-        val address = ble.lastDevice?.address
-        tvDeviceName.text = when {
-            address == null -> "—"
-            bleState == BleState.READY -> "${ProtocolConstants.DEVICE_NAME} · $address"
-            else -> "${ProtocolConstants.DEVICE_NAME} · $address（${bleDetail.ifEmpty { stateLabel() }}）"
-        }
-
         val status = lastStatus
         tvModuleInfo.text = when {
-            bleState != BleState.READY -> "—"
-            status == null -> "等待 STATUS…"
-            status.deviceInfoReady || status.moduleName.isNotEmpty() -> {
+            bleState == BleState.READY && status != null &&
+                (status.deviceInfoReady || status.moduleName.isNotEmpty()) -> {
                 val name = status.moduleName.ifEmpty { "未命名模块" }
                 "$name · FW ${status.moduleFwVersion}"
             }
-            else -> "模块未连接 / 信息未就绪"
-        }
-        tvHelperFw.text = when {
-            bleState != BleState.READY -> "Helper 固件 — · 协议 —"
-            pong != null -> "Helper 固件 ${pong!!.fwVersion} · 协议 v${pong!!.protocolVersion} · MTU $effectiveMtu"
-            else -> "Helper 固件 — · 协议 — · MTU $effectiveMtu"
+            else -> "—"
         }
 
-        // mode chip
         when {
             bleState != BleState.READY -> Ui.applyChip(tvModeChip, "未知模式", Ui.Tone.NEUTRAL)
-            currentMode == 1 -> Ui.applyChip(tvModeChip, "配置模式 · RC 正常", Ui.Tone.ACCENT)
-            else -> Ui.applyChip(tvModeChip, "监控模式 · RC 转发", Ui.Tone.OK)
+            currentMode == 1 -> Ui.applyChip(tvModeChip, "配置模式", Ui.Tone.ACCENT)
+            else -> Ui.applyChip(tvModeChip, "监控模式", Ui.Tone.OK)
         }
-        // auth chip
         when {
             bleState != BleState.READY -> Ui.applyChip(tvAuthChip, "未认证", Ui.Tone.NEUTRAL)
             authenticated -> Ui.applyChip(tvAuthChip, "已认证", Ui.Tone.OK)
-            lastAuthError != null -> Ui.applyChip(tvAuthChip, "认证失败：$lastAuthError", Ui.Tone.DANGER)
+            lastAuthError != null -> Ui.applyChip(tvAuthChip, lastAuthError!!, Ui.Tone.DANGER)
             else -> Ui.applyChip(tvAuthChip, "未认证", Ui.Tone.WARN)
-        }
-        // BLE config ownership chip
-        if (bleState == BleState.READY && lastStatus?.bleOwnsConfig == true) {
-            tvOwnChip.visibility = View.VISIBLE
-            Ui.applyChip(tvOwnChip, "BLE 占用配置", Ui.Tone.ACCENT)
-        } else {
-            tvOwnChip.visibility = View.GONE
-        }
-        // capabilities
-        val p = pong
-        tvCapabilities.text = if (p == null) {
-            "—"
-        } else {
-            "遥测${mark(p.supportsTelemetry)} · 读参${mark(p.supportsParamRead)} · 写参${mark(p.supportsParamWrite)} · 配置${mark(p.supportsConfigMode)} · 重载${mark(p.supportsReloadParams)} · FC${mark(p.supportsFcModes)} · 大分片${mark(p.supportsLargeChunks)} · 模型ID${mark(p.supportsModelIdWrite)}"
         }
         updateFcUi()
     }
 
-    private fun mark(supported: Boolean): String = if (supported) "✓" else "✗"
-
-    private fun stateLabel(): String = when (bleState) {
-        BleState.CONNECTING -> "连接中"
-        BleState.DISCOVERING -> "发现服务"
-        BleState.CONFIGURING -> "启用通知"
-        BleState.RETRY_WAIT -> "等待重连"
-        else -> "未连接"
-    }
-
     private fun updateConfigUi() {
-        // mode chip
         when {
             bleState != BleState.READY -> Ui.applyChip(tvConfigModeChip, "未连接", Ui.Tone.NEUTRAL)
             currentMode == 1 -> Ui.applyChip(tvConfigModeChip, "配置模式", Ui.Tone.ACCENT)
             else -> Ui.applyChip(tvConfigModeChip, "监控模式", Ui.Tone.OK)
         }
-        // hint
-        tvConfigHint.text = when {
-            bleState != BleState.READY -> "连接设备并完成 PIN 认证后，可进入配置模式。配置模式下 RC 转发保持正常，参数读写通过转发空隙完成。"
-            !authenticated -> "请先输入 PIN 并点击“认证 / 重连”。配置模式不会中断 RC 转发，断开连接或长时间无操作会自动退出配置。"
-            currentMode == 1 -> "配置模式中：RC 转发保持正常。固件在断开连接或 60 秒无认证请求时自动退出配置；本应用每 2 秒轮询以保持会话。"
-            else -> "监控模式：RC 转发正常。点击“进入配置模式”会弹出确认，确认后即可读写模块参数，RC 转发保持正常。"
-        }
-        // status text: override or derived
         val overrideText = configOverride
-        val overrideIsError = configOverrideIsError
-        val derived: String = when {
-            bleState != BleState.READY -> when (bleState) {
-                BleState.RETRY_WAIT -> "连接中断，正在自动重连…（固件会自动退出配置模式；RC 转发不受影响）"
-                BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> "正在建立连接…"
-                else -> "尚未连接设备。"
-            }
-            !authenticated -> "未认证：请输入 PIN 并点击“认证 / 重连”。"
-            currentMode == 1 -> when {
-                paramsState == ParamsState.LOADING || fetchingParams -> "配置模式：RC 转发保持正常；正在读取参数…"
-                paramsState == ParamsState.ERROR -> "配置模式：参数读取失败，可点击“重载参数”重试。"
-                !paramsLoadedFlag -> "配置模式：RC 转发保持正常，正在等待固件加载参数树（params_loaded）…"
-                paramsState == ParamsState.LOADED -> "配置模式：RC 转发保持正常；参数已加载（${descriptors.size} 项）。"
-                else -> "配置模式：RC 转发保持正常，已收到 params_loaded，准备读取参数…"
-            }
-            else -> "监控模式：RC 转发正常；参数列表仅在配置模式下读取。"
+        if (overrideText == null) {
+            tvConfigStatus.visibility = View.GONE
+        } else {
+            tvConfigStatus.visibility = View.VISIBLE
+            tvConfigStatus.text = overrideText
+            tvConfigStatus.setTextColor(
+                getColor(if (configOverrideIsError) R.color.danger else R.color.text_secondary)
+            )
         }
-        tvConfigStatus.text = overrideText ?: derived
-        tvConfigStatus.setTextColor(
-            if (overrideText != null && overrideIsError) getColor(R.color.danger)
-            else if (overrideText != null) getColor(R.color.text_primary)
-            else if (derived.contains("失败") || derived.contains("未认证") && bleState == BleState.READY) getColor(R.color.warn)
-            else getColor(R.color.text_primary)
-        )
-        // buttons
         btnEnterConfig.isEnabled = bleState == BleState.READY && authenticated && currentMode == 0
         btnExitConfig.isEnabled = bleState == BleState.READY && authenticated && currentMode == 1
-        btnReloadParams.isEnabled = bleState == BleState.READY && authenticated && currentMode == 1 && paramsLoadedFlag
-
-        tvParamsMeta.text = "参数已加载: ${if (paramsLoadedFlag) "是" else "否"} · 数量: ${
-            if (bleState == BleState.READY) paramCount.toString() else "--"
-        } · 修订: ${if (paramsRevision >= 0) paramsRevision.toString() else "--"} · 已读取: ${if (paramsState == ParamsState.LOADED) descriptors.size else 0}"
+        btnReloadParams.isEnabled = bleState == BleState.READY && authenticated && currentMode == 1 &&
+            paramsLoadedFlag && !profileOperationActive()
+        updateProfileUi()
     }
 
     private fun updateParamsStatusUi() {
@@ -3989,66 +4290,34 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         pbParams.visibility = if (loading) View.VISIBLE else View.GONE
 
         val overrideText = paramOverrideText
-        val overrideIsError = paramOverrideIsError
-        val text: String
-        val isError: Boolean
+        var text: String? = null
+        var isError = false
         if (overrideText != null) {
             text = overrideText
-            isError = overrideIsError
+            isError = paramOverrideIsError
         } else {
             when (paramsState) {
-                ParamsState.LOADING -> {
-                    val shownIndex = fetchDoneCount.coerceAtMost(fetchCount.coerceAtLeast(1))
-                    text = "正在读取参数 $shownIndex/$fetchCount…"
-                    isError = false
-                }
+                ParamsState.LOADING -> text = "读取中…"
                 ParamsState.ERROR -> {
-                    text = "${paramsError ?: "读取参数失败"}（约 ${PARAM_RETRY_DELAY_MS / 1000} 秒后自动重试，或点击“重载参数”）"
+                    text = paramsError ?: "读取参数失败"
                     isError = true
                 }
-                ParamsState.LOADED -> {
-                    text = if (descriptors.isEmpty()) "固件报告参数树为空（0 项）。"
-                    else "已加载 ${descriptors.size} 个字段 · 修订 $loadedRevision · 点击“编辑/执行”或下拉选项修改，写入后自动回读。"
-                    isError = false
-                }
+                ParamsState.LOADED -> if (descriptors.isEmpty()) text = "参数为空"
                 ParamsState.NOT_LOADED -> when {
-                    bleState != BleState.READY -> { text = "认证并进入配置模式后自动读取参数。"; isError = false }
-                    !authenticated -> { text = "需要先完成 PIN 认证，然后进入配置模式。"; isError = false }
-                    currentMode != 1 -> { text = "当前为监控模式；进入配置模式后将自动读取参数。"; isError = false }
-                    reloadRequested -> { text = "固件正在重载参数树，等待 params_loaded…"; isError = false }
-                    !paramsLoadedFlag -> { text = "配置模式：等待固件加载参数树（params_loaded）…"; isError = false }
-                    else -> { text = "准备读取参数…"; isError = false }
+                    reloadRequested -> text = "正在重载参数…"
+                    currentMode == 1 && authenticated && bleState == BleState.READY && !paramsLoadedFlag ->
+                        text = "等待参数…"
+                    else -> {}
                 }
             }
         }
-        tvParamStatus.text = text
-        tvParamStatus.setTextColor(
-            when {
-                isError -> getColor(R.color.danger)
-                paramsState == ParamsState.LOADED && descriptors.isNotEmpty() -> getColor(R.color.text_secondary)
-                else -> getColor(R.color.text_secondary)
-            }
-        )
-
-        // empty placeholder
-        val hasRows = rowHolders.isNotEmpty()
-        if (hasRows) {
-            tvParamsEmpty.visibility = View.GONE
+        if (text == null) {
+            paramStatusRow.visibility = View.GONE
         } else {
-            tvParamsEmpty.visibility = View.VISIBLE
-            tvParamsEmpty.text = when {
-                paramsState == ParamsState.LOADING -> "正在读取参数…"
-                paramsState == ParamsState.ERROR -> "读取参数失败：${paramsError ?: "未知错误"}"
-                paramsState == ParamsState.LOADED -> "参数树为空（0 项）。"
-                reloadRequested -> "固件正在重载参数树，等待 params_loaded…"
-                bleState != BleState.READY -> "尚无参数。请先连接设备并完成认证。"
-                !authenticated -> "需要先完成 PIN 认证。"
-                currentMode != 1 -> "监控模式下不读取参数；进入配置模式后自动加载。"
-                !paramsLoadedFlag -> "配置模式中：等待固件加载参数（params_loaded）…"
-                else -> "准备读取参数…"
-            }
-            tvParamsEmpty.setTextColor(
-                if (paramsState == ParamsState.ERROR) getColor(R.color.danger) else getColor(R.color.text_muted)
+            paramStatusRow.visibility = View.VISIBLE
+            tvParamStatus.text = text
+            tvParamStatus.setTextColor(
+                getColor(if (isError) R.color.danger else R.color.text_secondary)
             )
         }
     }
@@ -4065,24 +4334,35 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         if (!destroyed) Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
+    private fun setConnMessage(text: String?, error: Boolean = false) {
+        if (text == null) {
+            tvConnMessage.visibility = View.GONE
+            tvConnMessage.text = ""
+        } else {
+            tvConnMessage.visibility = View.VISIBLE
+            tvConnMessage.text = text
+            tvConnMessage.setTextColor(getColor(if (error) R.color.danger else R.color.text_secondary))
+        }
+    }
+
     private fun fmt1(v: Double): String = String.format(Locale.US, "%.1f", v)
 
     private fun fmt2(v: Double): String = String.format(Locale.US, "%.2f", v)
 
     private fun failureText(reason: RequestOutcome.FailureReason): String = when (reason) {
-        RequestOutcome.FailureReason.TIMEOUT -> "请求超时（3 秒）"
-        RequestOutcome.FailureReason.DISCONNECTED -> "连接已断开"
-        RequestOutcome.FailureReason.SEND_FAILED -> "BLE 写入失败"
+        RequestOutcome.FailureReason.TIMEOUT -> "请求超时"
+        RequestOutcome.FailureReason.DISCONNECTED -> "连接断开"
+        RequestOutcome.FailureReason.SEND_FAILED -> "写入失败"
     }
 
     private fun paramErrorText(status: Int): String = when (ParamStatus.fromCode(status)) {
-        ParamStatus.AUTH_REQUIRED -> "需要先认证（AUTH_REQUIRED）"
-        ParamStatus.NOT_CONFIG -> "未进入配置模式（NOT_CONFIG）"
-        ParamStatus.NOT_LOADED -> "参数尚未加载完成（NOT_LOADED）"
-        ParamStatus.NOT_FOUND -> "字段不存在（NOT_FOUND）"
-        ParamStatus.BAD_ARGS -> "参数错误（BAD_ARGS）"
+        ParamStatus.AUTH_REQUIRED -> "需要认证"
+        ParamStatus.NOT_CONFIG -> "未进入配置模式"
+        ParamStatus.NOT_LOADED -> "参数未加载"
+        ParamStatus.NOT_FOUND -> "字段不存在"
+        ParamStatus.BAD_ARGS -> "参数错误"
         ParamStatus.OK -> "状态异常"
-        null -> "未知状态码 $status"
+        null -> "未知错误"
     }
 
     companion object {
@@ -4105,6 +4385,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         private const val FC_AUTO_RETRIES = 2
         private const val FC_REQUEST_RETRIES = 3
         private const val FC_RETRY_DELAY_MS = 700L
+        private const val PROFILE_APPLY_TIMEOUT_MS = 30_000L
+        private const val PROFILE_POLL_MS = 250L
     }
 }
 

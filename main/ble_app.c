@@ -55,6 +55,21 @@ static const char *TAG = "ble_app";
  * other fields) are refreshed; the revision bump tells the app to refetch. */
 #define BLE_PARAM_REFRESH_DELAY_MS 800u
 
+/* The BLE wire enums mirror v2_ui.h's profile state/error numbering. */
+_Static_assert((int)V2_PROFILE_APPLY_IDLE == (int)BLE_PROFILE_STATE_IDLE &&
+               (int)V2_PROFILE_APPLY_RUNNING == (int)BLE_PROFILE_STATE_RUNNING &&
+               (int)V2_PROFILE_APPLY_DONE == (int)BLE_PROFILE_STATE_DONE &&
+               (int)V2_PROFILE_APPLY_FAILED == (int)BLE_PROFILE_STATE_FAILED,
+               "profile apply state enums must match");
+_Static_assert((int)V2_PROFILE_ERR_NONE == (int)BLE_PROFILE_ERR_NONE &&
+               (int)V2_PROFILE_ERR_EMPTY == (int)BLE_PROFILE_ERR_EMPTY &&
+               (int)V2_PROFILE_ERR_NOT_LOADED == (int)BLE_PROFILE_ERR_NOT_LOADED &&
+               (int)V2_PROFILE_ERR_DISCONNECTED == (int)BLE_PROFILE_ERR_DISCONNECTED &&
+               (int)V2_PROFILE_ERR_RELOAD_TIMEOUT == (int)BLE_PROFILE_ERR_RELOAD_TIMEOUT &&
+               (int)V2_PROFILE_ERR_APPLY_ERROR == (int)BLE_PROFILE_ERR_APPLY_ERROR &&
+               (int)V2_PROFILE_ERR_CANCELLED == (int)BLE_PROFILE_ERR_CANCELLED,
+               "profile apply error enums must match");
+
 /* ------------------------------------------------------------------------- */
 /* GATT layout                                                               */
 /* ------------------------------------------------------------------------- */
@@ -145,6 +160,9 @@ static bool s_telemetry_now;
 static TickType_t s_next_load_tick;
 static TickType_t s_next_status_tick;
 static TickType_t s_param_refresh_due;
+/* True after APPLY_PROFILE was accepted; ble_periodic watches the UI task's
+ * apply state and schedules one final parameter-tree refresh on completion. */
+static bool s_profile_apply_watched;
 /* Command reassembler is for phone -> firmware. Response and telemetry carry
  * their own ble_msg_id_t counters (separate chunk streams); the matching RX
  * reassemblers live on the phone side. */
@@ -517,6 +535,11 @@ static void ble_exit_config(bool notify_ui)
         s_next_telemetry_tick = xTaskGetTickCount();
     }
     if (was_owned) {
+        /* Abort an in-flight BLE profile apply; the UI task exits the apply
+         * state machine on its next poll tick (or immediately if the local UI
+         * enters settings first). */
+        s_profile_apply_watched = false;
+        v2_ui_profile_apply_cancel();
         v2_bridge_ble_config_exit();
         if (notify_ui) {
             v2_ui_ble_config_notify(false);
@@ -1095,6 +1118,163 @@ static void ble_handle_fc_get_mode(const ble_frame_t *frame)
     }
 }
 
+/* ---- parameter profile slots (0x26..0x29) ---- */
+
+static void ble_handle_get_profiles(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_PROFILE_LIST_OK;
+    if (!s_authenticated) {
+        status = BLE_PROFILE_LIST_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        status = BLE_PROFILE_LIST_NOT_CONFIG;
+    } else if (frame->payload_len != 0) {
+        status = BLE_PROFILE_LIST_BAD_ARGS;
+    }
+    if (status != BLE_PROFILE_LIST_OK) {
+        ble_send_u8_response(BLE_OP_PROFILES_RESP, frame->seq, status);
+        return;
+    }
+
+    ble_profiles_payload_t p;
+    memset(&p, 0, sizeof(p));
+    p.status = BLE_PROFILE_LIST_OK;
+    p.slot_count = BLE_PROFILE_SLOTS;
+    for (uint8_t i = 0; i < BLE_PROFILE_SLOTS; i++) {
+        v2_profile_meta_t meta;
+        if (!v2_ui_profile_get_meta(i, &meta) || !meta.occupied) {
+            continue;
+        }
+        p.occupied[i] = 1;
+        p.model[i] = meta.model;
+        p.count[i] = meta.param_count;
+        size_t len = strlen(meta.device);
+        if (len > BLE_PROFILE_DEVICE_MAX) {
+            len = BLE_PROFILE_DEVICE_MAX;
+        }
+        p.device_len[i] = (uint8_t)len;
+        if (len > 0) {
+            memcpy(p.device[i], meta.device, len);
+        }
+    }
+    uint8_t payload[128];
+    const size_t plen = ble_build_profiles_response(&p, payload, sizeof(payload));
+    if (plen > 0) {
+        ble_send_response(BLE_OP_PROFILES_RESP, frame->seq, payload, plen);
+    }
+}
+
+static void ble_handle_save_profile(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_PROFILE_SAVE_OK;
+    uint8_t slot = 0;
+    if (!s_authenticated) {
+        status = BLE_PROFILE_SAVE_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        status = BLE_PROFILE_SAVE_NOT_CONFIG;
+    } else if (!ble_parse_profile_slot_request(frame->payload,
+                                               frame->payload_len, &slot)) {
+        status = BLE_PROFILE_SAVE_BAD_ARGS;
+    } else {
+        v2_profile_apply_status_t ps;
+        v2_ui_profile_apply_get_status(&ps);
+        if (ps.state == V2_PROFILE_APPLY_RUNNING) {
+            status = BLE_PROFILE_SAVE_BUSY;
+        } else if (!crsf_params_is_loaded(BLE_STATUS_MODULE_ID)) {
+            status = BLE_PROFILE_SAVE_NOT_LOADED;
+        } else {
+            switch (v2_ui_profile_save(slot)) {
+            case V2_PROFILE_SAVE_OK:
+                status = BLE_PROFILE_SAVE_OK;
+                break;
+            case V2_PROFILE_SAVE_NOT_LOADED:
+                status = BLE_PROFILE_SAVE_NOT_LOADED;
+                break;
+            case V2_PROFILE_SAVE_EMPTY:
+                status = BLE_PROFILE_SAVE_EMPTY;
+                break;
+            case V2_PROFILE_SAVE_BAD_SLOT:
+                status = BLE_PROFILE_SAVE_BAD_ARGS;
+                break;
+            default:
+                status = BLE_PROFILE_SAVE_STORAGE_ERROR;
+                break;
+            }
+        }
+    }
+    ble_send_u8_response(BLE_OP_SAVE_PROFILE_RESP, frame->seq, status);
+}
+
+static void ble_handle_apply_profile(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_PROFILE_APPLY_OK;
+    uint8_t slot = 0;
+    if (!s_authenticated) {
+        status = BLE_PROFILE_APPLY_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        status = BLE_PROFILE_APPLY_NOT_CONFIG;
+    } else if (!ble_parse_profile_slot_request(frame->payload,
+                                               frame->payload_len, &slot)) {
+        status = BLE_PROFILE_APPLY_BAD_ARGS;
+    } else {
+        v2_profile_apply_status_t ps;
+        v2_ui_profile_apply_get_status(&ps);
+        v2_profile_meta_t meta;
+        if (ps.state == V2_PROFILE_APPLY_RUNNING || s_profile_apply_watched) {
+            status = BLE_PROFILE_APPLY_BUSY;
+        } else if (!crsf_params_is_loaded(BLE_STATUS_MODULE_ID)) {
+            status = BLE_PROFILE_APPLY_NOT_LOADED;
+        } else if (crsf_driver_param_load_active()) {
+            status = BLE_PROFILE_APPLY_BUSY;
+        } else if (!v2_ui_profile_get_meta(slot, &meta) || !meta.occupied) {
+            status = BLE_PROFILE_APPLY_EMPTY;
+        } else if (!v2_ui_profile_apply_request(slot)) {
+            status = BLE_PROFILE_APPLY_BUSY;
+        } else {
+            /* The apply state machine owns its own intermediate reloads; let
+             * ble_periodic arm the final refresh once it reaches a terminal
+             * state. Do not let a pending post-write reload race with it. */
+            s_param_refresh_due = 0;
+            s_profile_apply_watched = true;
+        }
+    }
+    ble_send_u8_response(BLE_OP_APPLY_PROFILE_RESP, frame->seq, status);
+}
+
+static void ble_handle_profile_status(const ble_frame_t *frame)
+{
+    ble_profile_status_payload_t p;
+    memset(&p, 0, sizeof(p));
+    p.status = BLE_PROFILE_APPLY_OK;
+    if (!s_authenticated) {
+        p.status = BLE_PROFILE_APPLY_AUTH_REQUIRED;
+    } else if (!s_config_owned) {
+        p.status = BLE_PROFILE_APPLY_NOT_CONFIG;
+    } else if (frame->payload_len != 0) {
+        p.status = BLE_PROFILE_APPLY_BAD_ARGS;
+    } else {
+        v2_profile_apply_status_t v;
+        v2_ui_profile_apply_get_status(&v);
+        p.state = v.state;
+        p.error = v.error;
+        uint8_t total = v.total;
+        uint8_t processed = v.processed;
+        if (total > BLE_PROFILE_MAX_FIELDS) {
+            total = BLE_PROFILE_MAX_FIELDS;
+        }
+        if (processed > total) {
+            processed = total;
+        }
+        p.processed = processed;
+        p.total = total;
+    }
+    uint8_t payload[8];
+    const size_t plen = ble_build_profile_status_response(&p, payload,
+                                                           sizeof(payload));
+    if (plen > 0) {
+        ble_send_response(BLE_OP_PROFILE_STATUS_RESP, frame->seq, payload, plen);
+    }
+}
+
 static bool ble_is_request_opcode(uint8_t opcode)
 {
     switch (opcode) {
@@ -1109,6 +1289,10 @@ static bool ble_is_request_opcode(uint8_t opcode)
     case BLE_OP_GET_UID:
     case BLE_OP_SET_BIND_PHRASE:
     case BLE_OP_SET_MODEL_ID:
+    case BLE_OP_GET_PROFILES:
+    case BLE_OP_SAVE_PROFILE:
+    case BLE_OP_APPLY_PROFILE:
+    case BLE_OP_PROFILE_STATUS:
     case BLE_OP_FC_FETCH_START:
     case BLE_OP_FC_FETCH_STATUS:
     case BLE_OP_FC_GET_MODE:
@@ -1176,6 +1360,18 @@ static void ble_handle_frame(const ble_frame_t *frame)
         break;
     case BLE_OP_SET_MODEL_ID:
         ble_handle_set_model_id(frame);
+        break;
+    case BLE_OP_GET_PROFILES:
+        ble_handle_get_profiles(frame);
+        break;
+    case BLE_OP_SAVE_PROFILE:
+        ble_handle_save_profile(frame);
+        break;
+    case BLE_OP_APPLY_PROFILE:
+        ble_handle_apply_profile(frame);
+        break;
+    case BLE_OP_PROFILE_STATUS:
+        ble_handle_profile_status(frame);
         break;
     case BLE_OP_FC_FETCH_START:
         ble_handle_fc_fetch_start(frame);
@@ -1410,8 +1606,24 @@ static void ble_periodic(TickType_t now)
     const bool loaded = crsf_params_is_loaded(BLE_STATUS_MODULE_ID);
     const bool settings_active = v2_bridge_settings_active();
 
+    /* A BLE-started profile apply is driven by the UI task (which stays in
+     * monitor mode while BLE owns CONFIG). Once it finishes, refresh the
+     * parameter tree so the app sees the applied values/option lists. */
+    v2_profile_apply_status_t profile_status;
+    v2_ui_profile_apply_get_status(&profile_status);
+    const bool profile_running =
+        s_profile_apply_watched &&
+        profile_status.state == V2_PROFILE_APPLY_RUNNING;
+    if (s_profile_apply_watched && !profile_running) {
+        s_profile_apply_watched = false;
+        s_param_refresh_due = now + pdMS_TO_TICKS(BLE_PARAM_REFRESH_DELAY_MS);
+        ESP_LOGI(TAG, "profile apply finished state=%u error=%u",
+                 (unsigned)profile_status.state,
+                 (unsigned)profile_status.error);
+    }
+
     if (st.connected && st.device_info_ready && !loaded && settings_active &&
-        ble_tick_due(now, s_next_load_tick)) {
+        !profile_running && ble_tick_due(now, s_next_load_tick)) {
         if (crsf_driver_trigger_param_load()) {
             s_next_load_tick = now + pdMS_TO_TICKS(BLE_PARAM_LOAD_RETRY_MS);
             ESP_LOGI(TAG, "triggered CRSF param load");
@@ -1422,7 +1634,8 @@ static void ble_periodic(TickType_t now)
 
     /* Refresh the whole parameter tree once writes settle. The revision bump
      * at load completion makes the app refetch visibility/options. */
-    if (s_param_refresh_due != 0 && ble_tick_due(now, s_param_refresh_due)) {
+    if (s_param_refresh_due != 0 && !profile_running &&
+        ble_tick_due(now, s_param_refresh_due)) {
         if (st.connected && st.device_info_ready && loaded && settings_active) {
             if (crsf_driver_trigger_param_load()) {
                 ESP_LOGI(TAG, "refreshing CRSF params after write");
@@ -1440,7 +1653,7 @@ static void ble_periodic(TickType_t now)
     /* Ask the module for ELRS status once parsing is done; a pending write
      * would otherwise take a slot from the parameter tree loader. */
     if (st.connected && st.device_info_ready && loaded && settings_active &&
-        ble_tick_due(now, s_next_status_tick)) {
+        !profile_running && ble_tick_due(now, s_next_status_tick)) {
         s_next_status_tick = now + pdMS_TO_TICKS(BLE_ELRS_STATUS_PERIOD_MS);
         (void)crsf_driver_request_elrs_status();
     }
@@ -1545,6 +1758,7 @@ static void ble_reset_session_state(void)
     s_next_load_tick = 0;
     s_next_status_tick = 0;
     s_param_refresh_due = 0;
+    s_profile_apply_watched = false;
     s_cmd_val_handle = 0;
     s_resp_val_handle = 0;
     s_tlm_val_handle = 0;

@@ -135,7 +135,9 @@ Response payload:
 Capabilities: bit0 telemetry notify, bit1 parameter read, bit2 parameter write,
 bit3 config mode request, bit4 reload parameters, bit5 FC mode fetch
 (`0x30..0x32`), bit6 large chunk transport (`0x40`), bit7 model ID write
-(`0x80`, `SET_MODEL_ID`). `BLE_CAP_ALL` is `0x00FF` for this firmware revision.
+(`0x80`, `SET_MODEL_ID`), bit8 parameter profile slots (`0x100`,
+`GET_PROFILES`/`SAVE_PROFILE`/`APPLY_PROFILE`/`PROFILE_STATUS`). `BLE_CAP_ALL`
+is `0x01FF` for this firmware revision.
 
 **Large-chunk negotiation:** after a PONG reports capability bit 6, the phone
 may send `PING` with a 1-byte payload holding the desired `chunk_data_max` N
@@ -357,6 +359,99 @@ Response payload `[status u8]`:
 | 2 | NOT_CONFIG | CONFIG mode required |
 | 3 | BAD_ARGS | Payload not 1 byte or ID > 63 |
 | 4 | FAILED | Firmware rejected the ID |
+
+### 0x26 GET_PROFILES -> 0xA6 PROFILES_RESP
+
+Requires AUTH + CONFIG. Request payload empty. The three slots are stored on
+the ELRS Helper board in NVS namespace `profiles` (`p0`, `p1`, `p2`) and are
+the same slots used by the physical UI's Profiles pages, so slots saved from
+either side are visible from the other. A slot stores a name/label-keyed
+snapshot of the module's parameters (numeric UINT8/INT8/UINT16/INT16/UINT32/
+INT32 and SELECT fields; FLOAT, STRING, COMMAND and Model Match/Model ID fields
+are not stored) together with the module device name, firmware version and
+model ID at save time.
+
+Response payload starts with `[status u8]`: 0 OK, 1 AUTH_REQUIRED,
+2 NOT_CONFIG, 3 BAD_ARGS (non-empty request). On non-zero status the payload is
+exactly that one byte. On status 0:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status = 0 |
+| 1 | 1 | slot count = 3 |
+| 2 | 1 | slot 0 occupied (0/1) |
+| 3 | 1 | slot 0 model ID at save time |
+| 4 | 1 | slot 0 stored parameter entry count (0..64) |
+| 5 | 1 | slot 0 device name length `DL0` (0..23) |
+| 6 | DL0 | slot 0 device name UTF-8 |
+| ... | ... | slots 1 and 2 in the same `[occupied][model][count][len][name]` layout |
+
+### 0x27 SAVE_PROFILE -> 0xA7 SAVE_PROFILE_RESP
+
+Requires AUTH + CONFIG. Request payload: `[slot u8]` (`0..2`). The firmware
+snapshots the currently loaded module parameter cache into the same slot
+format used by the physical UI (overwriting any previous contents) and
+persists it in NVS. Parameters must be loaded (`STATUS.params_loaded`).
+Response payload `[status u8]`:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | OK | Snapshot written to the slot |
+| 1 | AUTH_REQUIRED | AUTH first |
+| 2 | NOT_CONFIG | CONFIG mode required |
+| 3 | BAD_ARGS | Payload not exactly one byte or slot > 2 |
+| 4 | NOT_LOADED | Parameter tree not loaded |
+| 5 | EMPTY | No storable numeric/SELECT parameters in the cache |
+| 6 | STORAGE_ERROR | NVS write or allocation failed |
+| 7 | BUSY | A profile apply is currently running |
+
+### 0x28 APPLY_PROFILE -> 0xA8 APPLY_PROFILE_RESP
+
+Requires AUTH + CONFIG. Request payload: `[slot u8]` (`0..2`). Starts an
+asynchronous ordered restore of the slot into the module; poll `PROFILE_STATUS`
+until the state is `DONE` or `FAILED`. The firmware resolves fields by name
+and SELECT option label (never by field id), restores RF Band -> Packet Rate ->
+Link Mode -> Switch Mode -> Antenna Mode first with parameter-tree reloads
+between dependent stages, then writes the remaining entries paced over the
+module bus. RC forwarding continues throughout. Another apply, save or apply
+request while one is running returns `BUSY`; clients should also wait for a
+terminal status before issuing `WRITE_PARAM`/`RELOAD_PARAMS`.
+
+Response payload `[status u8]`:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | OK | Apply queued/started |
+| 1 | AUTH_REQUIRED | AUTH first |
+| 2 | NOT_CONFIG | CONFIG mode required |
+| 3 | BAD_ARGS | Payload not exactly one byte or slot > 2 |
+| 4 | NOT_LOADED | Parameter tree not loaded |
+| 5 | EMPTY | Slot is empty |
+| 6 | BUSY | A parameter load or profile apply is already running |
+| 7 | FAILED | Firmware could not queue the apply |
+
+When the apply reaches `DONE` the firmware schedules a full parameter-tree
+reload ~800 ms later so the cache, option lists and hidden flags reflect the
+applied values; poll `STATUS.params_revision` and re-read `GET_PARAM` as with
+`WRITE_PARAM`. A failed or cancelled apply also refreshes the tree so clients
+see any partially applied writes.
+
+### 0x29 PROFILE_STATUS -> 0xA9 PROFILE_STATUS_RESP
+
+Requires AUTH + CONFIG. Request payload empty. Response payload starts with
+`[status u8]`: 0 OK, 1 AUTH_REQUIRED, 2 NOT_CONFIG, 3 BAD_ARGS (non-empty
+request). On non-zero status only that byte is present. On status 0:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status = 0 |
+| 1 | 1 | apply state: 0 IDLE, 1 RUNNING, 2 DONE, 3 FAILED |
+| 2 | 1 | apply error: 0 NONE, 1 EMPTY, 2 NOT_LOADED, 3 DISCONNECTED, 4 RELOAD_TIMEOUT, 5 APPLY_ERROR, 6 CANCELLED |
+| 3 | 1 | processed entries (0..total) |
+| 4 | 1 | total entries in the slot (0..64) |
+
+The last terminal state is kept until the next apply, config exit or
+disconnect; exiting CONFIG cancels a running apply and resets the status.
 
 ### 0x30 FC_FETCH_START -> 0xB0 FC_FETCH_START_RESP
 

@@ -19,6 +19,7 @@ data class Pong(
     val supportsFcModes: Boolean get() = (capabilities and Capabilities.FC_MODES) != 0
     val supportsLargeChunks: Boolean get() = (capabilities and Capabilities.LARGE_CHUNKS) != 0
     val supportsModelIdWrite: Boolean get() = (capabilities and Capabilities.MODEL_ID_WRITE) != 0
+    val supportsProfiles: Boolean get() = (capabilities and Capabilities.PROFILES) != 0
 }
 
 object PongCodec {

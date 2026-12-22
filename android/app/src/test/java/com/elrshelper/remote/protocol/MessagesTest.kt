@@ -49,7 +49,7 @@ class MessagesTest {
         assertTrue(writeOnly.isConfigMode)
         assertFalse(writeOnly.supportsLargeChunks)
 
-        val allCaps = PongCodec.decode(byteArrayOf(1, 1, 2, 3, 0xFF.toByte(), 0x00, 0x00))!!
+        val allCaps = PongCodec.decode(byteArrayOf(1, 1, 2, 3, 0xFF.toByte(), 0x01, 0x00))!!
         assertTrue(allCaps.supportsTelemetry)
         assertTrue(allCaps.supportsParamRead)
         assertTrue(allCaps.supportsParamWrite)
@@ -58,7 +58,9 @@ class MessagesTest {
         assertTrue(allCaps.supportsFcModes)
         assertTrue(allCaps.supportsLargeChunks)
         assertTrue(allCaps.supportsModelIdWrite)
+        assertTrue(allCaps.supportsProfiles)
         assertFalse(base.supportsModelIdWrite)
+        assertFalse(base.supportsProfiles)
 
         assertNull(PongCodec.decode(ByteArray(0)))
         assertNull(PongCodec.decode(ByteArray(6)))

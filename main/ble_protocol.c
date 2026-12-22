@@ -984,3 +984,192 @@ bool ble_parse_fc_mode_response(const uint8_t *payload, size_t len,
     }
     return true;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Parameter profile slots (0x26..0x29)                                      */
+/* ------------------------------------------------------------------------- */
+
+size_t ble_build_profile_slot_request(uint8_t slot, uint8_t *out, size_t cap)
+{
+    if (slot >= BLE_PROFILE_SLOTS) {
+        return 0;
+    }
+    return build_u8(slot, out, cap);
+}
+
+bool ble_parse_profile_slot_request(const uint8_t *payload, size_t len,
+                                    uint8_t *slot_out)
+{
+    if (!payload || !slot_out || len != 1 || payload[0] >= BLE_PROFILE_SLOTS) {
+        return false;
+    }
+    *slot_out = payload[0];
+    return true;
+}
+
+size_t ble_build_profiles_response(const ble_profiles_payload_t *p,
+                                   uint8_t *out, size_t cap)
+{
+    if (!p || !out) {
+        return 0;
+    }
+    if (p->status != BLE_PROFILE_LIST_OK) {
+        return build_u8(p->status, out, cap);
+    }
+    if (p->slot_count != BLE_PROFILE_SLOTS) {
+        return 0;
+    }
+    size_t total = 2u;
+    for (size_t i = 0; i < BLE_PROFILE_SLOTS; i++) {
+        if (p->occupied[i] > 1u || p->device_len[i] > BLE_PROFILE_DEVICE_MAX) {
+            return 0;
+        }
+        total += 4u + p->device_len[i];
+    }
+    if (cap < total) {
+        return 0;
+    }
+    size_t off = 0;
+    out[off++] = p->status;
+    out[off++] = p->slot_count;
+    for (size_t i = 0; i < BLE_PROFILE_SLOTS; i++) {
+        out[off++] = p->occupied[i];
+        out[off++] = p->model[i];
+        out[off++] = p->count[i];
+        const uint8_t dl = p->device_len[i];
+        out[off++] = dl;
+        if (dl > 0) {
+            memcpy(&out[off], p->device[i], dl);
+            off += dl;
+        }
+    }
+    return off;
+}
+
+bool ble_parse_profiles_response(const uint8_t *payload, size_t len,
+                                 ble_profiles_payload_t *out)
+{
+    if (!payload || !out || len < 1) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const uint8_t status = payload[0];
+    if (status != BLE_PROFILE_LIST_OK) {
+        if (status > BLE_PROFILE_LIST_BAD_ARGS || len != 1) {
+            return false;
+        }
+        out->status = status;
+        return true;
+    }
+    if (len < 2 || payload[1] != BLE_PROFILE_SLOTS) {
+        return false;
+    }
+    size_t off = 2;
+    for (size_t i = 0; i < BLE_PROFILE_SLOTS; i++) {
+        if (off + 4u > len) {
+            return false;
+        }
+        const uint8_t occ = payload[off];
+        const uint8_t model = payload[off + 1];
+        const uint8_t count = payload[off + 2];
+        const uint8_t dl = payload[off + 3];
+        off += 4u;
+        if (occ > 1u || dl > BLE_PROFILE_DEVICE_MAX || off + dl > len) {
+            return false;
+        }
+        out->occupied[i] = occ;
+        out->model[i] = model;
+        out->count[i] = count;
+        out->device_len[i] = dl;
+        if (dl > 0) {
+            copy_fixed_string(out->device[i], sizeof(out->device[i]),
+                              &payload[off], dl);
+            off += dl;
+        }
+    }
+    if (off != len) {
+        return false;
+    }
+    out->status = status;
+    out->slot_count = BLE_PROFILE_SLOTS;
+    return true;
+}
+
+size_t ble_build_profile_save_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_profile_save_response(const uint8_t *payload, size_t len,
+                                     uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_profile_apply_response(uint8_t status, uint8_t *out, size_t cap)
+{
+    return build_u8(status, out, cap);
+}
+
+bool ble_parse_profile_apply_response(const uint8_t *payload, size_t len,
+                                      uint8_t *status_out)
+{
+    return parse_u8(payload, len, status_out);
+}
+
+size_t ble_build_profile_status_response(const ble_profile_status_payload_t *s,
+                                         uint8_t *out, size_t cap)
+{
+    if (!s || !out || cap < 1) {
+        return 0;
+    }
+    if (s->status != BLE_PROFILE_APPLY_OK) {
+        out[0] = s->status;
+        return 1;
+    }
+    if (cap < 5 || s->state > BLE_PROFILE_STATE_FAILED ||
+        s->error > BLE_PROFILE_ERR_CANCELLED ||
+        s->total > BLE_PROFILE_MAX_FIELDS || s->processed > s->total) {
+        return 0;
+    }
+    out[0] = s->status;
+    out[1] = s->state;
+    out[2] = s->error;
+    out[3] = s->processed;
+    out[4] = s->total;
+    return 5;
+}
+
+bool ble_parse_profile_status_response(const uint8_t *payload, size_t len,
+                                       ble_profile_status_payload_t *out)
+{
+    if (!payload || !out || len < 1) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const uint8_t status = payload[0];
+    out->status = status;
+    if (status != BLE_PROFILE_APPLY_OK) {
+        if (status > BLE_PROFILE_APPLY_FAILED || len != 1) {
+            return false;
+        }
+        return true;
+    }
+    if (len != 5) {
+        return false;
+    }
+    const uint8_t state = payload[1];
+    const uint8_t error = payload[2];
+    const uint8_t processed = payload[3];
+    const uint8_t total = payload[4];
+    if (state > BLE_PROFILE_STATE_FAILED ||
+        error > BLE_PROFILE_ERR_CANCELLED ||
+        total > BLE_PROFILE_MAX_FIELDS || processed > total) {
+        return false;
+    }
+    out->state = state;
+    out->error = error;
+    out->processed = processed;
+    out->total = total;
+    return true;
+}

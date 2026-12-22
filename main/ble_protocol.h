@@ -49,6 +49,10 @@ extern "C" {
 #define BLE_OP_GET_UID                0x23
 #define BLE_OP_SET_BIND_PHRASE        0x24
 #define BLE_OP_SET_MODEL_ID           0x25
+#define BLE_OP_GET_PROFILES           0x26
+#define BLE_OP_SAVE_PROFILE           0x27
+#define BLE_OP_APPLY_PROFILE          0x28
+#define BLE_OP_PROFILE_STATUS         0x29
 #define BLE_OP_FC_FETCH_START         0x30
 #define BLE_OP_FC_FETCH_STATUS        0x31
 #define BLE_OP_FC_GET_MODE            0x32
@@ -64,6 +68,10 @@ extern "C" {
 #define BLE_OP_GET_UID_RESP           0xA3
 #define BLE_OP_SET_BIND_PHRASE_RESP   0xA4
 #define BLE_OP_SET_MODEL_ID_RESP      0xA5
+#define BLE_OP_PROFILES_RESP          0xA6
+#define BLE_OP_SAVE_PROFILE_RESP      0xA7
+#define BLE_OP_APPLY_PROFILE_RESP     0xA8
+#define BLE_OP_PROFILE_STATUS_RESP    0xA9
 #define BLE_OP_FC_FETCH_START_RESP    0xB0
 #define BLE_OP_FC_FETCH_STATUS_RESP   0xB1
 #define BLE_OP_FC_GET_MODE_RESP       0xB2
@@ -147,6 +155,78 @@ enum {
     BLE_MODEL_ID_FAILED = 4,
 };
 
+/* ---- parameter profile slots (0x26..0x29) ----
+ * Three slots stored on the helper in NVS and shared with the physical UI's
+ * Profiles pages. Each slot holds a name/label-keyed snapshot of the module's
+ * numeric and SELECT parameters. */
+#define BLE_PROFILE_SLOTS              3
+#define BLE_PROFILE_DEVICE_MAX         23
+#define BLE_PROFILE_MAX_FIELDS         64
+
+enum {
+    BLE_PROFILE_LIST_OK = 0,
+    BLE_PROFILE_LIST_AUTH_REQUIRED = 1,
+    BLE_PROFILE_LIST_NOT_CONFIG = 2,
+    BLE_PROFILE_LIST_BAD_ARGS = 3,
+};
+
+enum {
+    BLE_PROFILE_SAVE_OK = 0,
+    BLE_PROFILE_SAVE_AUTH_REQUIRED = 1,
+    BLE_PROFILE_SAVE_NOT_CONFIG = 2,
+    BLE_PROFILE_SAVE_BAD_ARGS = 3,
+    BLE_PROFILE_SAVE_NOT_LOADED = 4,
+    BLE_PROFILE_SAVE_EMPTY = 5,
+    BLE_PROFILE_SAVE_STORAGE_ERROR = 6,
+    BLE_PROFILE_SAVE_BUSY = 7,
+};
+
+enum {
+    BLE_PROFILE_APPLY_OK = 0,
+    BLE_PROFILE_APPLY_AUTH_REQUIRED = 1,
+    BLE_PROFILE_APPLY_NOT_CONFIG = 2,
+    BLE_PROFILE_APPLY_BAD_ARGS = 3,
+    BLE_PROFILE_APPLY_NOT_LOADED = 4,
+    BLE_PROFILE_APPLY_EMPTY = 5,
+    BLE_PROFILE_APPLY_BUSY = 6,
+    BLE_PROFILE_APPLY_FAILED = 7,
+};
+
+enum {
+    BLE_PROFILE_STATE_IDLE = 0,
+    BLE_PROFILE_STATE_RUNNING = 1,
+    BLE_PROFILE_STATE_DONE = 2,
+    BLE_PROFILE_STATE_FAILED = 3,
+};
+
+enum {
+    BLE_PROFILE_ERR_NONE = 0,
+    BLE_PROFILE_ERR_EMPTY = 1,
+    BLE_PROFILE_ERR_NOT_LOADED = 2,
+    BLE_PROFILE_ERR_DISCONNECTED = 3,
+    BLE_PROFILE_ERR_RELOAD_TIMEOUT = 4,
+    BLE_PROFILE_ERR_APPLY_ERROR = 5,
+    BLE_PROFILE_ERR_CANCELLED = 6,
+};
+
+typedef struct {
+    uint8_t status;      /* BLE_PROFILE_LIST_* */
+    uint8_t slot_count;  /* BLE_PROFILE_SLOTS */
+    uint8_t occupied[BLE_PROFILE_SLOTS];  /* 0 or 1 */
+    uint8_t model[BLE_PROFILE_SLOTS];     /* model ID at save time */
+    uint8_t count[BLE_PROFILE_SLOTS];     /* stored parameter entries */
+    uint8_t device_len[BLE_PROFILE_SLOTS];
+    char device[BLE_PROFILE_SLOTS][BLE_PROFILE_DEVICE_MAX + 1];
+} ble_profiles_payload_t;
+
+typedef struct {
+    uint8_t status;      /* BLE_PROFILE_APPLY_* / PROFILE_STATUS reply status */
+    uint8_t state;       /* BLE_PROFILE_STATE_* */
+    uint8_t error;       /* BLE_PROFILE_ERR_* */
+    uint8_t processed;
+    uint8_t total;
+} ble_profile_status_payload_t;
+
 /* ---- flight-controller mode fetch (0x30..0x32) ---- */
 enum {
     BLE_FC_OK = 0,
@@ -187,7 +267,8 @@ enum {
 #define BLE_CAP_FC_MODES              (1u << 5)
 #define BLE_CAP_LARGE_CHUNKS          (1u << 6)
 #define BLE_CAP_MODEL_ID_WRITE        (1u << 7)
-#define BLE_CAP_ALL                   (0x00FFu)
+#define BLE_CAP_PROFILES              (1u << 8)
+#define BLE_CAP_ALL                   (0x01FFu)
 
 typedef struct {
     uint8_t protocol_version;
@@ -489,6 +570,24 @@ bool ble_parse_reload_response(const uint8_t *payload, size_t len, uint8_t *stat
 size_t ble_build_telemetry(const ble_telemetry_payload_t *t, uint8_t *out, size_t cap);
 bool ble_parse_telemetry(const uint8_t *payload, size_t len,
                          ble_telemetry_payload_t *out);
+
+size_t ble_build_profile_slot_request(uint8_t slot, uint8_t *out, size_t cap);
+bool ble_parse_profile_slot_request(const uint8_t *payload, size_t len,
+                                    uint8_t *slot_out);
+size_t ble_build_profiles_response(const ble_profiles_payload_t *p,
+                                   uint8_t *out, size_t cap);
+bool ble_parse_profiles_response(const uint8_t *payload, size_t len,
+                                 ble_profiles_payload_t *out);
+size_t ble_build_profile_save_response(uint8_t status, uint8_t *out, size_t cap);
+bool ble_parse_profile_save_response(const uint8_t *payload, size_t len,
+                                     uint8_t *status_out);
+size_t ble_build_profile_apply_response(uint8_t status, uint8_t *out, size_t cap);
+bool ble_parse_profile_apply_response(const uint8_t *payload, size_t len,
+                                      uint8_t *status_out);
+size_t ble_build_profile_status_response(const ble_profile_status_payload_t *s,
+                                         uint8_t *out, size_t cap);
+bool ble_parse_profile_status_response(const uint8_t *payload, size_t len,
+                                       ble_profile_status_payload_t *out);
 
 size_t ble_build_fc_fetch_start_response(uint8_t status, uint8_t *out, size_t cap);
 bool ble_parse_fc_fetch_start_response(const uint8_t *payload, size_t len,

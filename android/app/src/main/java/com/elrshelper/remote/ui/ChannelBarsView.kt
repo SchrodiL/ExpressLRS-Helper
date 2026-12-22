@@ -27,32 +27,32 @@ class ChannelBarsView @JvmOverloads constructor(
     private var valid = false
 
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF9EB1C5")
+        color = Color.parseColor("#FF80808C")
         textSize = sp(10f)
         typeface = Typeface.MONOSPACE
     }
     private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFEBF2F9")
+        color = Color.parseColor("#FFEEEEF2")
         textSize = sp(10f)
         typeface = Typeface.MONOSPACE
         textAlign = Paint.Align.RIGHT
     }
     private val invalidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF6C8095")
+        color = Color.parseColor("#FF4C4C58")
         textSize = sp(10f)
         typeface = Typeface.MONOSPACE
         textAlign = Paint.Align.RIGHT
     }
-    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF1B2A3A")
+    private val trackPaint = Paint().apply {
+        color = context.getColor(R.color.track)
     }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val fillPaint = Paint().apply {
         color = context.getColor(R.color.accent)
     }
     private val rect = RectF()
 
     private val rowHeight = dp(23f)
-    private val barHeight = dp(6f)
+    private val barHeight = dp(5f)
     private val labelWidth = dp(31f)
     private val valueWidth = dp(38f)
     private val columnGap = dp(10f)
@@ -91,7 +91,7 @@ class ChannelBarsView @JvmOverloads constructor(
             val barLeft = cellLeft + labelWidth
             val barRight = cellLeft + cellWidth - valueWidth
             rect.set(barLeft, centerY - barHeight / 2f, barRight, centerY + barHeight / 2f)
-            canvas.drawRoundRect(rect, barHeight / 2f, barHeight / 2f, trackPaint)
+            canvas.drawRect(rect, trackPaint)
 
             val valueRight = cellLeft + cellWidth
             if (valid) {
@@ -104,7 +104,7 @@ class ChannelBarsView @JvmOverloads constructor(
                         barLeft + (barRight - barLeft) * frac,
                         centerY + barHeight / 2f
                     )
-                    canvas.drawRoundRect(rect, barHeight / 2f, barHeight / 2f, fillPaint)
+                    canvas.drawRect(rect, fillPaint)
                 }
                 canvas.drawText(value.toString(), valueRight, centerY + baselineOffset, valuePaint)
             } else {
