@@ -89,6 +89,15 @@ test('parseFirmwareManifest rejects invalid or dangerous manifests', () => {
     bad((m) => {
         m.parts = m.parts.filter((p) => p.offset !== 0);
     }, /offset 0/);
+    // The fixed four-part layout is a safety boundary: no part may move into
+    // NVS, be renamed, be appended, or grow past its partition.
+    bad((m) => { m.parts[1].offset = 0x9000; }, /unexpected firmware layout/);
+    bad((m) => { m.parts[2].path = 'partition-table.bin'; }, /unexpected firmware layout/);
+    bad((m) => {
+        m.parts.push({ path: 'extra.bin', offset: 0x9000, size: 4, sha256: 'a'.repeat(64) });
+    }, /expected 4 parts, got 5/);
+    bad((m) => { m.parts[1].size = 0x1001; }, /past its partition end/);
+    bad((m) => { m.parts[3].size = 0x1a0001; }, /past its partition end/);
 });
 
 test('parseFlashSize understands KB and MB strings only', () => {
@@ -127,7 +136,13 @@ test('buildFirmwareFlashRequest maps each verified part to its flash address', (
 test('assertSupportedChip accepts ESP32-C3 descriptions and rejects others', () => {
     assert.equal(assertSupportedChip('ESP32-C3 (QFN32) (revision v0.4)'), 'ESP32-C3 (QFN32) (revision v0.4)');
     assert.equal(assertSupportedChip('ESP32-C3'), 'ESP32-C3');
+    assert.equal(assertSupportedChip('ESP32-C3 AZ (QFN32) (revision v0.4)'), 'ESP32-C3 AZ (QFN32) (revision v0.4)');
+    assert.equal(assertSupportedChip('ESP8685 (QFN28) (revision v0.4)'), 'ESP8685 (QFN28) (revision v0.4)');
+    assert.equal(assertSupportedChip('ESP8686 (QFN24) (revision v0.3)'), 'ESP8686 (QFN24) (revision v0.3)');
+    assert.equal(assertSupportedChip('esp32-c3 (qfn32)'), 'esp32-c3 (qfn32)');
+    assert.throws(() => assertSupportedChip('ESP8685X'), /unsupported chip/);
     assert.throws(() => assertSupportedChip('ESP32-S3 (QFN56)'), /unsupported chip.*ESP32-S3/);
+    assert.throws(() => assertSupportedChip('ESP32-C6'), /unsupported chip/);
     assert.throws(() => assertSupportedChip('ESP32'), /unsupported chip/);
     assert.throws(() => assertSupportedChip(undefined), /unsupported chip/);
 });
@@ -214,6 +229,19 @@ test('flashFirmware rejects a tampered image before opening the serial port', as
     await assert.rejects(() => flashFirmware(manifest, tampered, {
         requestPort: async () => { opened++; return 'port'; },
     }), /SHA-256 mismatch/);
+    assert.equal(opened, 0);
+});
+
+test('flashFirmware rejects a manifest outside the fixed layout before touching serial', async () => {
+    const { manifest, files } = sample();
+    const widened = structuredClone(manifest);
+    widened.parts.push({
+        path: 'extra.bin', offset: 0x9000, size: 4, sha256: hex(bytesOf(1, 2, 3, 4)),
+    });
+    let opened = 0;
+    await assert.rejects(() => flashFirmware(widened, files, {
+        requestPort: async () => { opened++; return 'port'; },
+    }), /unexpected firmware layout/);
     assert.equal(opened, 0);
 });
 

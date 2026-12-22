@@ -149,19 +149,25 @@ function setProgress(fraction) {
   if (elements.progressFill) elements.progressFill.style.width = `${pct}%`;
 }
 
+async function fetchManifest() {
+  const response = await fetch('firmware/manifest.json', { cache: 'no-store' });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return parseFirmwareManifest(await response.text());
+}
+
 async function loadManifest() {
   setStatus('firmwareLoading');
   try {
-    const response = await fetch('firmware/manifest.json', { cache: 'no-store' });
-    if (response.status === 404) {
+    const loaded = await fetchManifest();
+    if (!loaded) {
       manifest = null;
       document.body.dataset.firmware = 'missing';
       setStatus('firmwareMissing');
       if (elements.flashBtn) elements.flashBtn.disabled = true;
       return;
     }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    manifest = parseFirmwareManifest(await response.text());
+    manifest = loaded;
     document.body.dataset.firmware = 'ready';
     renderManifest();
     if (elements.flashBtn) elements.flashBtn.disabled = false;
@@ -179,7 +185,7 @@ async function fetchFirmwareFiles() {
   const files = {};
   for (const part of manifest.parts) {
     const url = new URL(`firmware/${part.path}`, document.baseURI).href;
-    const response = await fetch(url);
+    const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
       throw new Error(`${part.path}: HTTP ${response.status}`);
     }
@@ -201,6 +207,16 @@ if (elements.flashBtn) {
     setProgress(0);
     setStatus('flashLoadingImage');
     try {
+      // The tab may have stayed open across a firmware deploy. Refresh the
+      // manifest before fetching the images so both belong to the same build;
+      // online the worker answers network-first, offline it uses its cache.
+      const latest = await fetchManifest();
+      if (!latest) {
+        manifest = null;
+        throw new Error('HTTP 404');
+      }
+      manifest = latest;
+      renderManifest();
       const files = await fetchFirmwareFiles();
       await verifyFirmwareParts(manifest, files);
       appendLog(`firmware ${manifest.version}: ${manifest.parts.length} parts verified (SHA-256)`);

@@ -10,6 +10,7 @@
  */
 
 import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -40,6 +41,43 @@ function dropFromPrecache(root, entry) {
 /** Append a line to a file. */
 function append(root, file, text) {
     write(root, file, read(root, file) + text);
+}
+
+/** Build a complete four-part firmware payload matching the fixed layout. */
+function firmwarePayload(mutate = () => {}) {
+    const defs = [
+        ['bootloader.bin', 0x0, [0xe9, 0, 0, 1]],
+        ['partition-table.bin', 0x8000, [0xaa, 0x50, 0, 0]],
+        ['ota_data_initial.bin', 0xf000, [0, 0, 0, 0]],
+        ['elrshelper.bin', 0x20000, [0xe9, 1, 2, 3, 4, 5, 6, 7]],
+    ];
+    const files = {};
+    const parts = defs.map(([path, offset, bytes]) => {
+        const data = Buffer.from(bytes);
+        files[path] = data;
+        return {
+            path,
+            offset,
+            size: data.length,
+            sha256: createHash('sha256').update(data).digest('hex'),
+        };
+    });
+    const manifest = {
+        name: 'ELRS Helper',
+        version: 'test',
+        chip: 'ESP32-C3',
+        flash: { mode: 'dio', freq: '80m', size: '4MB' },
+        parts,
+    };
+    mutate(manifest);
+    return { files, manifest };
+}
+
+function writeFirmwarePayload(root, payload) {
+    for (const [path, data] of Object.entries(payload.files)) {
+        write(root, `firmware/${path}`, data);
+    }
+    write(root, 'firmware/manifest.json', JSON.stringify(payload.manifest, null, 2));
 }
 
 const cases = [
@@ -299,26 +337,37 @@ const cases = [
     {
         name: 'firmware manifest references a missing image',
         apply: (root) => {
-            write(root, 'firmware/manifest.json', JSON.stringify({
-                name: 'ELRS Helper',
-                version: 'test',
-                chip: 'ESP32-C3',
-                flash: { mode: 'dio', freq: '80m', size: '4MB' },
-                parts: [{ path: 'bootloader.bin', offset: 0, size: 4, sha256: '0'.repeat(64) }],
-            }, null, 2));
+            const payload = firmwarePayload();
+            delete payload.files['bootloader.bin'];
+            writeFirmwarePayload(root, payload);
         },
     },
     {
         name: 'firmware image hash does not match the manifest',
         apply: (root) => {
-            write(root, 'firmware/bootloader.bin', Buffer.from([0xe9, 0, 0, 0]));
-            write(root, 'firmware/manifest.json', JSON.stringify({
-                name: 'ELRS Helper',
-                version: 'test',
-                chip: 'ESP32-C3',
-                flash: { mode: 'dio', freq: '80m', size: '4MB' },
-                parts: [{ path: 'bootloader.bin', offset: 0, size: 4, sha256: '0'.repeat(64) }],
-            }, null, 2));
+            const payload = firmwarePayload();
+            payload.files['bootloader.bin'] = Buffer.from([0xe9, 0, 0, 0]);
+            writeFirmwarePayload(root, payload);
+        },
+    },
+    {
+        name: 'firmware manifest moves a part into the NVS area',
+        apply: (root) => {
+            const payload = firmwarePayload((manifest) => {
+                manifest.parts[1].offset = 0x9000;
+            });
+            writeFirmwarePayload(root, payload);
+        },
+    },
+    {
+        name: 'firmware manifest appends an extra image',
+        apply: (root) => {
+            const payload = firmwarePayload((manifest) => {
+                manifest.parts.push({
+                    path: 'extra.bin', offset: 0x9000, size: 4, sha256: '0'.repeat(64),
+                });
+            });
+            writeFirmwarePayload(root, payload);
         },
     },
 ];

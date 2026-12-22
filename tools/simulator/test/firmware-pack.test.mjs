@@ -4,10 +4,10 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { packFirmware, readBuildImages } from '../../flasher/pack-firmware.mjs';
-import { parseFirmwareManifest, verifyFirmwareParts } from '../js/firmware.js';
+import { EXPECTED_OFFSETS, packFirmware, readBuildImages } from '../../flasher/pack-firmware.mjs';
+import { FIRMWARE_LAYOUT, parseFirmwareManifest, verifyFirmwareParts } from '../js/firmware.js';
 
-function makeBuild(root, { omit } = {}) {
+function makeBuild(root, { omit, flashLine = '--flash-mode dio --flash-freq 80m --flash-size 4MB' } = {}) {
     const files = {
         'bootloader/bootloader.bin': Uint8Array.from([0xe9, 0, 2, 0]),
         'partition_table/partition-table.bin': Uint8Array.from([0xaa, 0x50, 0, 0]),
@@ -21,7 +21,7 @@ function makeBuild(root, { omit } = {}) {
         writeFileSync(full, bytes);
     }
     writeFileSync(join(root, 'flash_args'), [
-        '--flash_mode dio --flash_freq 80m --flash_size 4MB',
+        flashLine,
         '0x0 bootloader/bootloader.bin',
         '0x20000 elrshelper.bin',
         '0x8000 partition_table/partition-table.bin',
@@ -69,6 +69,66 @@ test('packFirmware copies the IDF outputs and writes a verifiable manifest', asy
     }
 });
 
+test('readBuildImages parses both IDF 6 hyphen and IDF 5 underscore flash flags', () => {
+    const work = mkdtempSync(join(tmpdir(), 'elrs-pack-flags-'));
+    try {
+        const hyphen = join(work, 'hyphen');
+        mkdirSync(hyphen);
+        makeBuild(hyphen, {
+            flashLine: '--flash-mode qio --flash-size 8MB --flash-freq 40m',
+        });
+        assert.deepEqual(readBuildImages(hyphen).flash, { mode: 'qio', freq: '40m', size: '8MB' });
+
+        const underscore = join(work, 'underscore');
+        mkdirSync(underscore);
+        makeBuild(underscore, {
+            flashLine: '--flash_mode qio --flash_freq 40m --flash_size 8MB',
+        });
+        assert.deepEqual(readBuildImages(underscore).flash, { mode: 'qio', freq: '40m', size: '8MB' });
+
+        const equals = join(work, 'equals');
+        mkdirSync(equals);
+        makeBuild(equals, {
+            flashLine: '--flash-mode=dout --flash-freq=20m --flash-size=2MB',
+        });
+        assert.deepEqual(readBuildImages(equals).flash, { mode: 'dout', freq: '20m', size: '2MB' });
+    } finally {
+        rmSync(work, { recursive: true, force: true });
+    }
+});
+
+test('readBuildImages rejects unknown or malformed flash flags', () => {
+    const work = mkdtempSync(join(tmpdir(), 'elrs-pack-bad-flags-'));
+    try {
+        const unknown = join(work, 'unknown');
+        mkdirSync(unknown);
+        makeBuild(unknown, { flashLine: '--flash-mode dio --flash-speed 40m' });
+        assert.throws(() => readBuildImages(unknown), /unknown flash_args option: --flash-speed/);
+
+        const missing = join(work, 'missing');
+        mkdirSync(missing);
+        makeBuild(missing, { flashLine: '--flash-mode' });
+        assert.throws(() => readBuildImages(missing), /missing value for --flash-mode/);
+
+        const dangling = join(work, 'dangling');
+        mkdirSync(dangling);
+        makeBuild(dangling, { flashLine: '--flash-mode --flash-freq 80m' });
+        assert.throws(() => readBuildImages(dangling), /missing value for --flash-mode/);
+
+        const malformed = join(work, 'malformed');
+        mkdirSync(malformed);
+        makeBuild(malformed, { flashLine: '--flash-mode dio stray' });
+        assert.throws(() => readBuildImages(malformed), /invalid flash_args option line/);
+
+        const noFlags = join(work, 'no-flags');
+        mkdirSync(noFlags);
+        writeFileSync(join(noFlags, 'flash_args'), '0x0 bootloader/bootloader.bin\n');
+        assert.throws(() => readBuildImages(noFlags), /missing flash mode/);
+    } finally {
+        rmSync(work, { recursive: true, force: true });
+    }
+});
+
 test('readBuildImages refuses an incomplete build or unexpected layout', () => {
     const work = mkdtempSync(join(tmpdir(), 'elrs-pack-bad-'));
     try {
@@ -80,13 +140,45 @@ test('readBuildImages refuses an incomplete build or unexpected layout', () => {
         const layout = join(work, 'layout');
         mkdirSync(layout);
         makeBuild(layout);
-        writeFileSync(join(layout, 'flash_args'), '0x0 bootloader/bootloader.bin\n0x20000 elrshelper.bin\n');
+        writeFileSync(join(layout, 'flash_args'), [
+            '--flash-mode dio --flash-freq 80m --flash-size 4MB',
+            '0x0 bootloader/bootloader.bin',
+            '0x20000 elrshelper.bin',
+            '',
+        ].join('\n'));
         assert.throws(() => readBuildImages(layout), /unexpected flash layout/);
+
+        // Correct offsets with swapped filenames are not the expected layout.
+        const swapped = join(work, 'swapped');
+        mkdirSync(swapped);
+        makeBuild(swapped);
+        const swappedArgs = readFileSync(join(swapped, 'flash_args'), 'utf8')
+            .replace('0x0 bootloader/bootloader.bin', '0x0 elrshelper.bin')
+            .replace('0x20000 elrshelper.bin', '0x20000 bootloader/bootloader.bin');
+        writeFileSync(join(swapped, 'flash_args'), swappedArgs);
+        assert.throws(() => readBuildImages(swapped), /unexpected flash layout/);
 
         const empty = join(work, 'empty');
         mkdirSync(empty);
         assert.throws(() => readBuildImages(empty), /missing .*flash_args/);
+
+        // A sibling directory that merely shares a path prefix with buildDir
+        // used to pass a raw startsWith() check.
+        const escape = join(work, 'build');
+        const sibling = join(work, 'build-other');
+        mkdirSync(escape);
+        mkdirSync(sibling);
+        makeBuild(escape);
+        writeFileSync(join(sibling, 'bootloader.bin'), Uint8Array.from([1, 2, 3, 4]));
+        const args = readFileSync(join(escape, 'flash_args'), 'utf8');
+        writeFileSync(join(escape, 'flash_args'),
+            args.replace('0x0 bootloader/bootloader.bin', '0x0 ../build-other/bootloader.bin'));
+        assert.throws(() => readBuildImages(escape), /escapes build dir/);
     } finally {
         rmSync(work, { recursive: true, force: true });
     }
+});
+
+test('pack script and browser validator agree on the fixed flash layout', () => {
+    assert.deepEqual([...EXPECTED_OFFSETS], FIRMWARE_LAYOUT.map((part) => part.offset));
 });

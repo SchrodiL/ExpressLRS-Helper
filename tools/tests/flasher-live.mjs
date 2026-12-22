@@ -11,10 +11,15 @@
  *     without leaving the button stuck;
  *   - switching language must retranslate the page and restore the button;
  *   - the service worker must precache flash.html and the firmware payload;
+ *   - deploying a new firmware build without changing sw.js must reach the
+ *     installed worker immediately (firmware is network-first, past max-age),
+ *     and the new images must still verify;
  *   - after the server is stopped, reloading flash.html and clicking Install
  *     again must still get past fetch+verify to the stub serial stage;
  *   - a staging folder without firmware/manifest.json must show the unavailable
- *     state and keep the button disabled.
+ *     state and keep the button disabled;
+ *   - a broken firmware payload (missing image) must not block installing the
+ *     offline shell.
  *
  * Usage: node flasher-live.mjs <chrome> <simulator dir> [port]
  */
@@ -35,6 +40,7 @@ if (!chromePath || !simDir) {
 
 const port = Number(portArg || 8895);
 const port2 = port + 1;
+const port3 = port + 2;
 const simRoot = resolve(simDir);
 const here = dirname(fileURLToPath(import.meta.url));
 const serverScript = join(here, 'cache-server.mjs');
@@ -162,12 +168,9 @@ function sha256(bytes) {
     return createHash('sha256').update(bytes).digest('hex');
 }
 
-function makeStage(folder, withFirmware) {
-    cpSync(simRoot, folder, { recursive: true });
-    rmSync(join(folder, 'firmware'), { recursive: true, force: true });
-    rmSync(join(folder, 'test'), { recursive: true, force: true });
-    if (!withFirmware) return;
+function writeFirmwarePayload(folder, { version, seed }) {
     const fwDir = join(folder, 'firmware');
+    rmSync(fwDir, { recursive: true, force: true });
     mkdirSync(fwDir, { recursive: true });
     const defs = [
         ['bootloader.bin', 0x0, 512],
@@ -178,18 +181,26 @@ function makeStage(folder, withFirmware) {
     const parts = [];
     defs.forEach(([path, offset, size], idx) => {
         const bytes = Buffer.alloc(size);
-        for (let i = 0; i < size; i++) bytes[i] = (i * 31 + idx * 7 + 3) & 0xff;
+        for (let i = 0; i < size; i++) bytes[i] = (i * 31 + idx * 7 + seed) & 0xff;
         writeFileSync(join(fwDir, path), bytes);
         parts.push({ path, offset, size, sha256: sha256(bytes) });
     });
     writeFileSync(join(fwDir, 'manifest.json'), JSON.stringify({
         name: 'ELRS Helper',
-        version: 'test-1234',
+        version,
         built: '2026-12-22',
         chip: 'ESP32-C3',
         flash: { mode: 'dio', freq: '80m', size: '4MB' },
         parts,
     }, null, 2) + '\n');
+}
+
+function makeStage(folder, withFirmware) {
+    cpSync(simRoot, folder, { recursive: true });
+    rmSync(join(folder, 'firmware'), { recursive: true, force: true });
+    rmSync(join(folder, 'test'), { recursive: true, force: true });
+    if (!withFirmware) return;
+    writeFirmwarePayload(folder, { version: 'test-1234', seed: 3 });
 }
 
 async function openTab(url) {
@@ -207,6 +218,9 @@ try {
     makeStage(stage, true);
     const stageNoFw = join(work, 'app-nofw');
     makeStage(stageNoFw, false);
+    const stageBrokenFw = join(work, 'app-broken-fw');
+    makeStage(stageBrokenFw, true);
+    rmSync(join(stageBrokenFw, 'firmware', 'elrshelper.bin'), { force: true });
 
     if (!readFileSync(join(stage, 'index.html'), 'utf8').includes('href="flash.html"')) {
         fail('index.html does not link to flash.html');
@@ -223,6 +237,12 @@ try {
     });
     servers.push(server2);
     if (!(await waitForPort(port2, true))) fail(`second test server never opened port ${port2}`);
+
+    const server3 = spawn(process.execPath, [serverScript, stageBrokenFw, String(port3), '600'], {
+        stdio: 'ignore', windowsHide: true,
+    });
+    servers.push(server3);
+    if (!(await waitForPort(port3, true))) fail(`third test server never opened port ${port3}`);
 
     chrome = spawn(chromePath, [
         '--headless=new',
@@ -349,14 +369,43 @@ try {
     check('the worker precaches flash.html and every firmware part',
         !!cached && cached.count >= 38, JSON.stringify(cached));
 
+    // Deploy a new firmware build without changing sw.js while the tab stays
+    // open. Clicking Install must refresh the manifest before fetching images,
+    // so a stale in-memory manifest cannot be paired with new bytes.
+    writeFirmwarePayload(stage, { version: 'test-5678', seed: 91 });
+    await clickWithStubSerial('stale tab stub cancel');
+    await waitFor('the stale tab to refresh the manifest', () => evaluate(`
+        document.getElementById('fwStatus').textContent.includes('stale tab stub cancel')
+    `));
+    const staleTabLog = await evaluate(`document.getElementById('flashLog').textContent`);
+    check('an open tab refreshes the manifest before flashing a new deployment',
+        staleTabLog.includes('firmware test-5678:') && staleTabLog.includes('parts verified (SHA-256)'),
+        staleTabLog.slice(0, 160));
+
+    // Deploy another build and reload, but do NOT click Install while online.
+    // The installed worker must serve the fresh manifest on the very next load
+    // (firmware requests are network-first and must bypass the max-age=600
+    // HTTP cache). It must also refresh every image named by that manifest, or
+    // the offline attempt below would pair the new manifest with stale images.
+    writeFirmwarePayload(stage, { version: 'test-9012', seed: 155 });
+    await evaluate(`(() => { window.__flasherReady = false; location.href = ${JSON.stringify(appUrl)}; return true; })()`);
+    await waitFor('the deployed firmware manifest after reload', () => evaluate(
+        `window.__flasherReady === true && document.body.dataset.firmware === 'ready'`
+        + ` && document.getElementById('fwVersion').textContent.includes('test-9012')`,
+    ));
+    const reloadedVersion = await evaluate(`document.getElementById('fwVersion').textContent`);
+    check('a new firmware deploy reaches an installed worker immediately',
+        reloadedVersion.includes('test-9012'), reloadedVersion);
+
     // Cut the network and reload: the cached flasher must still load, and a
-    // click with the stub serial port must get past fetch + SHA verify again.
+    // click with the stub serial port must get past fetch + SHA verify again
+    // using the images the worker refreshed when it saw the new manifest.
     server.kill();
     if (!(await waitForPort(port, false))) fail('test server did not stop');
     await evaluate(`(() => { window.__flasherReady = false; location.href = ${JSON.stringify(appUrl)}; return true; })()`);
     await waitFor('the flasher offline', () => evaluate(
         `window.__flasherReady === true && document.body.dataset.firmware === 'ready'`
-        + ` && document.getElementById('fwVersion').textContent.includes('test-1234')`,
+        + ` && document.getElementById('fwVersion').textContent.includes('test-9012')`,
     ));
     await clickWithStubSerial('offline stub cancel');
     await waitFor('the offline serial-stage error', () => evaluate(`
@@ -364,7 +413,8 @@ try {
     `));
     const offlineLog = await evaluate(`document.getElementById('flashLog').textContent`);
     check('the offline flasher loads the cached images and verifies them before WebSerial',
-        offlineLog.includes('parts verified (SHA-256)') && offlineLog.includes('offline stub cancel'),
+        offlineLog.includes('firmware test-9012:') && offlineLog.includes('parts verified (SHA-256)')
+        && offlineLog.includes('offline stub cancel'),
         offlineLog.slice(0, 160));
 
     // A staging folder without firmware/manifest.json must show the missing
@@ -399,6 +449,43 @@ try {
         !!noFw && noFw.state === 'missing' && noFw.btnDisabled === true && noFw.factsHidden === true
         && (noFw.status.includes('No firmware image') || noFw.status.includes('固件')),
         JSON.stringify(noFw));
+
+    // A manifest that references a missing image must not abort the editor's
+    // service worker install; firmware precaching is best-effort.
+    const brokenTarget = await openTab(`http://127.0.0.1:${port3}/flash.html`);
+    const cdp3 = new Cdp(brokenTarget.webSocketDebuggerUrl);
+    await cdp3.open();
+    await cdp3.send('Runtime.enable');
+    const eval3 = async (expression) => {
+        const result = await cdp3.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+        if (result.exceptionDetails) throw new Error('eval3 failed');
+        return result.result.value;
+    };
+    const brokenDeadline = Date.now() + 20000;
+    let broken = null;
+    while (Date.now() < brokenDeadline) {
+        const value = await eval3(`(async () => {
+            if (!('serviceWorker' in navigator)) return null;
+            const reg = await navigator.serviceWorker.ready;
+            if (!reg.active) return null;
+            const names = await caches.keys();
+            const name = names.find((n) => n.startsWith('elrs-theme-'));
+            if (!name) return null;
+            const cache = await caches.open(name);
+            const paths = (await cache.keys()).map((r) => new URL(r.url).pathname);
+            return {
+                active: reg.active.state,
+                shell: paths.some((p) => p.endsWith('/flash.html')),
+                firmware: paths.some((p) => p.includes('/firmware/')),
+            };
+        })()`);
+        if (value && value.active === 'activated' && value.shell) { broken = value; break; }
+        await sleep(150);
+    }
+    cdp3.close();
+    check('a broken firmware payload does not block the offline shell install',
+        !!broken && broken.shell === true && broken.firmware === false,
+        JSON.stringify(broken));
 
     await sleep(300);
     const errors = cdp.events

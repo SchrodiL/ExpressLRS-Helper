@@ -57,7 +57,7 @@ jobs:
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/project" \
             -w /project \
-            espressif/idf:v5.4.2 \
+            espressif/idf:v6.0 \
             idf.py build
           sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
 

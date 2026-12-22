@@ -24,28 +24,60 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { FIRMWARE_LAYOUT } from '../simulator/js/firmware.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
 
 /** Offsets every staged image must cover, from partitions.csv / flash_args. */
-export const EXPECTED_OFFSETS = Object.freeze([0x0, 0x8000, 0xf000, 0x20000]);
+export const EXPECTED_OFFSETS = Object.freeze(FIRMWARE_LAYOUT.map((part) => part.offset));
+
+// ESP-IDF 5.x writes --flash_mode; IDF 6.0 writes --flash-mode. Accept both
+// and reject missing/unknown flags instead of silently falling back to defaults.
+const FLASH_ARG_KEYS = new Map([
+    ['--flash_mode', 'mode'],
+    ['--flash-mode', 'mode'],
+    ['--flash_freq', 'freq'],
+    ['--flash-freq', 'freq'],
+    ['--flash_size', 'size'],
+    ['--flash-size', 'size'],
+]);
 
 function parseFlashArgs(text) {
-    const flash = { mode: 'dio', freq: '80m', size: '4MB' };
+    const flash = {};
+    const seen = new Set();
     const entries = [];
     for (const rawLine of text.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith('#')) continue;
         if (line.startsWith('--')) {
             const tokens = line.split(/\s+/);
-            for (let i = 0; i + 1 < tokens.length; i += 2) {
-                if (tokens[i] === '--flash_mode') flash.mode = tokens[i + 1];
-                if (tokens[i] === '--flash_freq') flash.freq = tokens[i + 1];
-                if (tokens[i] === '--flash_size') flash.size = tokens[i + 1];
+            for (let i = 0; i < tokens.length;) {
+                const token = tokens[i];
+                if (!token.startsWith('--')) {
+                    throw new Error(`invalid flash_args option line: ${line}`);
+                }
+                const eq = token.indexOf('=');
+                let flag = token;
+                let value;
+                if (eq >= 0) {
+                    flag = token.slice(0, eq);
+                    value = token.slice(eq + 1);
+                    i += 1;
+                } else {
+                    value = tokens[i + 1];
+                    i += 2;
+                }
+                if (!value || value.startsWith('--')) {
+                    throw new Error(`missing value for ${flag} in flash_args`);
+                }
+                const key = FLASH_ARG_KEYS.get(flag);
+                if (!key) throw new Error(`unknown flash_args option: ${flag}`);
+                flash[key] = value;
+                seen.add(key);
             }
             continue;
         }
@@ -53,7 +85,10 @@ function parseFlashArgs(text) {
         if (!match) continue;
         entries.push({ offset: Number(match[1]), source: match[2].trim() });
     }
-    return { flash, entries };
+    if (!seen.has('mode')) throw new Error('flash_args is missing flash mode');
+    if (!seen.has('freq')) throw new Error('flash_args is missing flash frequency');
+    if (!seen.has('size')) throw new Error('flash_args is missing flash size');
+    return { flash: { mode: flash.mode, freq: flash.freq, size: flash.size }, entries };
 }
 
 /**
@@ -67,18 +102,26 @@ export function readBuildImages(buildDir = join(root, 'build')) {
         throw new Error(`missing ${flashArgsPath}; run "idf.py build" first`);
     }
     const { flash, entries } = parseFlashArgs(readFileSync(flashArgsPath, 'utf8'));
-    const offsets = entries.map((entry) => entry.offset).sort((a, b) => a - b);
-    const expected = [...EXPECTED_OFFSETS].sort((a, b) => a - b);
-    if (offsets.length !== expected.length || offsets.some((value, i) => value !== expected[i])) {
-        throw new Error(
-            `unexpected flash layout (${offsets.map((o) => '0x' + o.toString(16)).join(', ')}); ` +
-            `expected ${expected.map((o) => '0x' + o.toString(16)).join(', ')}`,
-        );
+    const layout = [...FIRMWARE_LAYOUT].sort((a, b) => a.offset - b.offset);
+    const sortedEntries = [...entries].sort((a, b) => a.offset - b.offset);
+    const sameLayout = sortedEntries.length === layout.length
+        && sortedEntries.every((entry, i) => (
+            entry.offset === layout[i].offset && basename(entry.source) === layout[i].path
+        ));
+    if (!sameLayout) {
+        const got = sortedEntries
+            .map((entry) => `${basename(entry.source)} @ 0x${entry.offset.toString(16)}`)
+            .join(', ');
+        const want = layout
+            .map((part) => `${part.path} @ 0x${part.offset.toString(16)}`)
+            .join(', ');
+        throw new Error(`unexpected flash layout (${got}); expected ${want}`);
     }
     const resolvedBuild = resolve(buildDir);
-    const parts = entries.map((entry) => {
+    const parts = sortedEntries.map((entry) => {
         const full = resolve(resolvedBuild, entry.source);
-        if (!full.startsWith(resolvedBuild)) {
+        const rel = relative(resolvedBuild, full);
+        if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
             throw new Error(`flash_args path escapes build dir: ${entry.source}`);
         }
         if (!existsSync(full)) {
@@ -148,11 +191,16 @@ function parseCli(argv) {
     const options = {};
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
-        if (arg === '--build') options.buildDir = resolve(argv[++i]);
-        else if (arg === '--out') options.outDir = resolve(argv[++i]);
-        else if (arg === '--version') options.version = argv[++i];
-        else if (arg === '--built') options.built = argv[++i];
-        else throw new Error(`unknown argument: ${arg}`);
+        if (arg === '--build' || arg === '--out' || arg === '--version' || arg === '--built') {
+            const value = argv[++i];
+            if (value === undefined) throw new Error(`missing value for ${arg}`);
+            if (arg === '--build') options.buildDir = resolve(value);
+            else if (arg === '--out') options.outDir = resolve(value);
+            else if (arg === '--version') options.version = value;
+            else options.built = value;
+        } else {
+            throw new Error(`unknown argument: ${arg}`);
+        }
     }
     return options;
 }

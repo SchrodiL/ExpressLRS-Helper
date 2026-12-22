@@ -112,7 +112,8 @@ if ($chrome) {
     if ($LASTEXITCODE -ne 0) { throw "the live preview does not respond like the device" }
 
     # Firmware web flasher: staged manifest/parts, SHA verification, error
-    # handling, service worker precache and offline reload with a stub serial.
+    # handling, deploy freshness, service worker precache and offline reload
+    # with a stub serial.
     Write-Host "`n=== firmware web flasher (staged image, stubbed WebSerial) ==="
     node (Join-Path $root "tools\tests\flasher-live.mjs") $chrome (Join-Path $root "tools\simulator") 8895
     if ($LASTEXITCODE -ne 0) { throw "the firmware web flasher page misbehaves" }

@@ -15,6 +15,7 @@ import {
     assertSupportedChip,
     buildFirmwareFlashRequest,
     overallProgress,
+    parseFirmwareManifest,
     verifyFirmwareParts,
 } from './firmware.js';
 
@@ -125,8 +126,11 @@ export async function flashFirmware(manifest, files, {
     requestPort,
     loadEsptool,
 } = {}) {
-    await verifyFirmwareParts(manifest, files);
-    const fileArray = buildFirmwareFlashRequest(manifest, files);
+    // Re-validate even when the caller already parsed the manifest: this is the
+    // boundary that guarantees only the fixed partition layout can be written.
+    const checked = parseFirmwareManifest(manifest);
+    await verifyFirmwareParts(checked, files);
+    const fileArray = buildFirmwareFlashRequest(checked, files);
 
     const openPort = requestPort ?? (() => {
         if (typeof navigator === 'undefined' || !('serial' in navigator)) {
@@ -162,14 +166,14 @@ export async function flashFirmware(manifest, files, {
         stage('writing');
         await loader.writeFlash({
             fileArray,
-            flashMode: manifest.flash.mode,
-            flashFreq: manifest.flash.freq,
-            flashSize: manifest.flash.size,
+            flashMode: checked.flash.mode,
+            flashFreq: checked.flash.freq,
+            flashSize: checked.flash.size,
             eraseAll: false,
             compress: true,
             reportProgress: (index, written, total) => {
                 if (onProgress) {
-                    onProgress(overallProgress(manifest.parts, index, written, total));
+                    onProgress(overallProgress(checked.parts, index, written, total));
                 }
             },
         });

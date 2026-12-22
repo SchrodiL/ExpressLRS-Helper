@@ -14,6 +14,19 @@ const FLASH_FREQS = new Set(['80m', '40m', '26m', '20m']);
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const PART_PATH_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9._-]+)*$/;
 
+/*
+ * The only flash layout the browser flasher may write, matching partitions.csv
+ * and tools/flasher/pack-firmware.mjs. The fixed allowlist is a safety boundary:
+ * a manifest cannot move a part onto NVS (0x9000), phy_init (0x11000), ota_1
+ * (0x1c0000) or the theme assets partition (0x360000). `end` is exclusive.
+ */
+export const FIRMWARE_LAYOUT = Object.freeze([
+    Object.freeze({ path: 'bootloader.bin', offset: 0x0, end: 0x8000 }),
+    Object.freeze({ path: 'partition-table.bin', offset: 0x8000, end: 0x9000 }),
+    Object.freeze({ path: 'ota_data_initial.bin', offset: 0xf000, end: 0x11000 }),
+    Object.freeze({ path: 'elrshelper.bin', offset: 0x20000, end: 0x1c0000 }),
+]);
+
 /** Bytes described by an ESP-IDF flash size string such as "4MB". */
 export function parseFlashSize(size) {
     const match = /^(\d+)\s*(KB|MB)$/i.exec(String(size ?? '').trim());
@@ -117,6 +130,29 @@ export function parseFirmwareManifest(input) {
         }
     }
 
+    if (parts.length !== FIRMWARE_LAYOUT.length) {
+        throw new Error(
+            `unexpected firmware layout: expected ${FIRMWARE_LAYOUT.length} parts, got ${parts.length}`,
+        );
+    }
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const expected = FIRMWARE_LAYOUT[i];
+        if (part.path !== expected.path || part.offset !== expected.offset) {
+            throw new Error(
+                `unexpected firmware layout at position ${i}: ` +
+                `got ${part.path} @ 0x${part.offset.toString(16)}, ` +
+                `expected ${expected.path} @ 0x${expected.offset.toString(16)}`,
+            );
+        }
+        const end = part.offset + part.size;
+        if (end > expected.end) {
+            throw new Error(
+                `${part.path} ends at 0x${end.toString(16)}, past its partition end 0x${expected.end.toString(16)}`,
+            );
+        }
+    }
+
     return {
         name: String(raw.name ?? 'ELRS Helper'),
         version,
@@ -193,8 +229,13 @@ export function buildFirmwareFlashRequest(manifest, files) {
 /** Accept the chip description reported by esptool and reject other targets. */
 export function assertSupportedChip(chip) {
     const text = String(chip ?? '').toUpperCase();
-    if (!/(^|[^A-Z0-9])ESP32-C3([^A-Z0-9]|$)/.test(text)) {
-        throw new Error(`unsupported chip "${chip ?? 'unknown'}": this firmware needs ${SUPPORTED_CHIP}`);
+    // esptool-js reports ESP8685/ESP8686 for other ESP32-C3 package variants;
+    // they share the same chip family and download path.
+    if (!/(^|[^A-Z0-9])(?:ESP32-C3|ESP8685|ESP8686)([^A-Z0-9]|$)/.test(text)) {
+        throw new Error(
+            `unsupported chip "${chip ?? 'unknown'}": this firmware needs ` +
+            `${SUPPORTED_CHIP} (or ESP8685/ESP8686)`,
+        );
     }
     return chip;
 }
