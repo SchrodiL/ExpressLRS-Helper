@@ -6,7 +6,13 @@ iOS app can implement the same specification without sharing app code.
 
 ## Advertising and GATT layout
 
-Device name: `ELRS-Helper` (advertised name and GAP device name).
+Device name: `ELRS-Helper-XXXX` by default, where `XXXX` is a random 4-digit
+suffix generated on first boot and persisted in NVS (namespace `ble_cfg`, key
+`name`), e.g. `ELRS-Helper-1234`. This distinguishes several modules during a
+scan. The name can be changed from the Android connection-management dialog
+(see `SET_BLE_NAME`); it is 1..24 printable bytes and becomes visible in
+advertising after the current connection disconnects and advertising restarts.
+Scanners should match the `ELRS-Helper` name prefix or the service UUID below.
 Only one BLE connection is supported at a time.
 
 Service UUID (128-bit, lowercase canonical form):
@@ -89,12 +95,55 @@ version, length mismatch or CRC mismatch is discarded (no response).
 Multi-byte integers in this protocol are **little-endian unless explicitly
 marked BE**. CRSF parameter wire values are the exception (see WRITE_PARAM).
 
-## Authentication and modes
+## Authentication, pairing and modes
 
-The connection starts unauthenticated. `AUTH` unlocks configuration/parameter
-requests; up to 5 failed attempts are allowed per connection, then every AUTH
-attempt returns `LOCKED` until disconnect. Default PIN: `123456` (decimal,
-encoded as u32 LE in the AUTH payload; firmware constant `BLE_APP_PIN`).
+The connection starts unauthenticated (the Android app calls this read-only
+mode): telemetry notifications, `PING`, `GET_STATUS`, `GET_THEME`, the pairing
+opcodes, and `GET_PAIRS` work, while `ENTER_CONFIG`, every
+configuration/parameter request, `DELETE_PAIR`, and `SET_BLE_NAME` return
+`AUTH_REQUIRED`. `PAIR_CLEAR` remains available in read-only mode with its
+module physical confirmation prompt.
+
+Firmware reports capability bit 9 (`BLE_CAP_PAIRING`). Pairing uses an
+app-layer random code confirmation and persistent per-phone tokens (no NimBLE
+SMP bonding is used, so the BLE link itself is not encrypted):
+
+1. The phone sends `PAIR_REQUEST` (`0x05`) with its device label
+   (`[len u8][UTF-8 bytes]`, 1..24 printable bytes). The firmware generates a
+   random 6-digit code (`0..999999`) and a session id, remembers the label for
+   this session, and opens a modal prompt on the module screen showing the same
+   code; `CONFIRM` is preselected.
+2. The phone shows the code in a static themed dialog and waits; the phone
+   does not need a separate confirm click. The user confirms on the module
+   (UP/DOWN to select `CONFIRM`/`CANCEL`, CENTER to confirm, LEFT to cancel).
+   A 30 s timeout, either side cancelling, or disconnect cancels the session.
+   `PAIR_CONFIRM` (`0x06`) remains available for clients that explicitly
+   acknowledge from the phone side, but module confirmation alone is sufficient.
+3. When the module confirms (or both `APP_CONFIRMED` and `MODULE_CONFIRMED` are
+   set for clients that send `PAIR_CONFIRM`), the firmware generates a random
+   128-bit token, stores it in NVS (namespace `ble_auth`, key `peers`; up to 8
+   phones) together with the phone label from `PAIR_REQUEST`, marks the current
+   connection authorised and returns the token with state `PAIRED` and flag
+   `TOKEN_VALID`.
+4. The phone stores one token per module BLE address. On later connections it
+   sends `PAIR_TOKEN_AUTH` (`0x08`) with the saved token and becomes authorised
+   without showing a code. This lets one module authorise several phones and
+   one phone pair with several modules. Clearing or reflashing the module makes
+   the old token fail with `BAD_TOKEN`.
+
+The module's pairing and clear-authorisation prompts use the active theme
+editor theme (colours, classic/ELRS style and animation speed/easing) with the
+same centre-ripple transition and sliding CONFIRM/CANCEL preselection frame as
+the Android dialog. `GET_THEME` (`0x0B`) lets the app match its dialogs to that
+theme.
+
+Unpairing (`PAIR_UNPAIR`, `0x09`) removes the stored token used by the current
+connection and returns it to read-only; it exits CONFIG if owned. A read-only
+(unauthenticated) connection has no token to remove, so `PAIR_UNPAIR` is a
+no-op (the Android `取消配对` button is also disabled in read-only mode).
+Clearing all module authorisations (`PAIR_CLEAR`, `0x0A`) requires a separate
+physical confirmation on the module screen; if no phones are authorised it
+completes immediately with `CLEAR_DONE`.
 
 Modes reported by the firmware:
 
@@ -136,8 +185,10 @@ Capabilities: bit0 telemetry notify, bit1 parameter read, bit2 parameter write,
 bit3 config mode request, bit4 reload parameters, bit5 FC mode fetch
 (`0x30..0x32`), bit6 large chunk transport (`0x40`), bit7 model ID write
 (`0x80`, `SET_MODEL_ID`), bit8 parameter profile slots (`0x100`,
-`GET_PROFILES`/`SAVE_PROFILE`/`APPLY_PROFILE`/`PROFILE_STATUS`). `BLE_CAP_ALL`
-is `0x01FF` for this firmware revision.
+`GET_PROFILES`/`SAVE_PROFILE`/`APPLY_PROFILE`/`PROFILE_STATUS`), bit9 pairing
+and persistent tokens (`0x200`, opcodes `0x04..0x0B`), bit10 connection
+management (`0x400`, opcodes `0x0C..0x0E`: authorized-device list, single
+delete, BLE rename). `BLE_CAP_ALL` is `0x07FF` for this firmware revision.
 
 **Large-chunk negotiation:** after a PONG reports capability bit 6, the phone
 may send `PING` with a 1-byte payload holding the desired `chunk_data_max` N
@@ -172,10 +223,112 @@ Request empty. Response payload:
 | 16+L1 | 1 | ELRS status message length `L2` (0..23) |
 | 17+L1 | L2 | ELRS status message UTF-8 |
 
-### 0x03 AUTH -> 0x83 AUTH_RESP
+### 0x04..0x0A Pairing and persistent authorisation
 
-Request payload: u32 LE PIN (default `123456`).
-Response payload: `[status u8]`, where status: 0 OK, 1 BAD_PIN, 2 LOCKED.
+All responses `0x84..0x8A` carry the same 28-byte pair payload
+(`ble_pair_payload_t`):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status (`BLE_PAIR_*`, see below) |
+| 1 | 1 | state (`BLE_PAIR_STATE_*`, see below) |
+| 2 | 1 | flags: bit0 AUTHORIZED, bit1 APP_CONFIRMED, bit2 MODULE_CONFIRMED, bit3 TOKEN_VALID |
+| 3 | 1 | `authorized_count`: phones stored on the module (`0..8`) |
+| 4 | 4 | session id, u32 LE (0 when no session) |
+| 8 | 4 | six-digit pairing code, u32 LE (`0..999999`; 0 for clear / none) |
+| 12 | 16 | token bytes, valid only when TOKEN_VALID is set |
+
+Status codes: 0 `OK`, 1 `BAD_TOKEN`, 2 `BUSY`, 3 `FULL`, 4 `BAD_ARGS`,
+5 `NO_SESSION`. States: 0 `IDLE`, 1 `WAIT`, 2 `PAIRED`, 3 `CANCELLED`,
+4 `TIMEOUT`, 5 `CLEAR_WAIT`, 6 `CLEAR_DONE`, 7 `FULL`. Decoders reject a
+payload whose status/state/count/code is out of range, or whose length is not
+28 bytes.
+
+| Opcode | Request payload | Response opcode | Behaviour |
+|---|---|---|---|
+| `0x04 PAIR_STATE` | empty | `0x84 PAIR_STATE_RESP` | Returns the current pair payload. Non-empty request -> `BAD_ARGS`. Used to poll pairing/clear state. |
+| `0x05 PAIR_REQUEST` | `[name_len u8][UTF-8 client label]` | `0x85 PAIR_REQUEST_RESP` | Starts a pairing session: generates session/code, stores the client label (1..24 printable bytes, no `0x00..0x1F`/`0x7F`), shows the module prompt, returns `OK` with state `WAIT` and the code. `FULL` + state `FULL` when 8 phones are already authorised. `BUSY` when already authorised, another pairing/clear session is active, or the module prompt cannot be shown. Empty or malformed label -> `BAD_ARGS`. |
+| `0x06 PAIR_CONFIRM` | u32 LE session (4 bytes) | `0x86 PAIR_CONFIRM_RESP` | Optional phone-side confirmation: marks `APP_CONFIRMED` for the matching active pairing session. Module confirmation alone already finalises pairing; this opcode is not required by the Android app. Reply is `OK` with current payload (`WAIT` while waiting for the module, or `PAIRED`/`TOKEN_VALID` once module confirm has completed); repeated confirm for an already `PAIRED` session is idempotent; wrong session -> `NO_SESSION`; wrong length -> `BAD_ARGS`. |
+| `0x07 PAIR_CANCEL` | u32 LE session (4 bytes) | `0x87 PAIR_CANCEL_RESP` | Cancels the matching active pairing/clear session, closes the module prompt and sets state `CANCELLED` (code cleared). Idempotent for an already `CANCELLED`/`TIMEOUT`/`CLEAR_DONE` session; unknown session -> `NO_SESSION`; wrong length -> `BAD_ARGS`. |
+| `0x08 PAIR_TOKEN_AUTH` | 16-byte token | `0x88 PAIR_TOKEN_AUTH_RESP` | If the token matches a stored phone token, authorises the connection (`AUTHORIZED`, state `IDLE`, session cleared) and returns `OK`. Already authorised -> `OK`. Unknown token -> `BAD_TOKEN`. Wrong length -> `BAD_ARGS`. |
+| `0x09 PAIR_UNPAIR` | empty | `0x89 PAIR_UNPAIR_RESP` | Removes the stored token associated with the current connection and clears its authorisation, exits CONFIG if owned, resets pair state to `IDLE`, returns `OK` with updated `authorized_count`. No-op (`OK`) when the connection is unauthenticated/read-only (read-only mode cannot unpair). Non-empty -> `BAD_ARGS`. |
+| `0x0A PAIR_CLEAR` | empty | `0x8A PAIR_CLEAR_RESP` | Clears all authorised phones. If `authorized_count == 0`, returns `OK` + state `CLEAR_DONE` immediately without a prompt. Otherwise opens the module physical confirmation prompt and returns `OK` + state `CLEAR_WAIT` with session/code 0; poll `PAIR_STATE`. On module confirm all tokens are deleted (and CONFIG exits if owned), state `CLEAR_DONE`; on module cancel `CANCELLED`; timeout `TIMEOUT`. `BUSY` if another prompt/session is active or the prompt cannot be shown; non-empty -> `BAD_ARGS`. |
+
+The module prompt is modal (`CONFIRM` preselected; UP/DOWN switch, CENTER
+confirms, LEFT/back cancels). Pairing and clear sessions time out after 30 s
+(`TIMEOUT`). The 8-token store is persisted as NVS blob `peers` in namespace
+`ble_auth` (328 bytes: magic `0x41555448`, count, 3 reserved bytes, 8 x 16-byte
+tokens, then 8 x 24-byte client labels).
+
+### 0x0C..0x0E Connection management
+
+Advertised by capability bit 10 (`BLE_CAP_MANAGE`). Status byte
+(`BLE_MANAGE_*`) is shared by `0x8C..0x8E`: 0 `OK`, 1 `AUTH_REQUIRED`,
+2 `BAD_ARGS`, 3 `NOT_FOUND`, 4 `FAILED`.
+
+**0x0C GET_PAIRS -> 0x8C GET_PAIRS_RESP**
+
+Request payload empty (non-empty returns a response with status `BAD_ARGS`).
+Does not require authorisation so read-only connections can display the list.
+Response payload:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status (`OK` or `BAD_ARGS`) |
+| 1 | 1 | `count` of stored devices (`0..8`; still filled on errors) |
+| 2 | 1 | `current_index` of the device matched by this connection's token, or `0xFF` if the connection is not authorised |
+| 3 | 1 | BLE device name length `N` (`0..24`) |
+| 4 | N | current module BLE device name UTF-8 |
+| ... | ... | `count` entries, each: `[flags u8][id u32 LE][name_len u8][name UTF-8]` |
+
+Each device entry has flags bit0 `CURRENT` (set on at most one entry; it must
+match `current_index`) and id = FNV-1a 32-bit fingerprint of the 16-byte token
+(`h = 2166136261; h ^= b; h *= 16777619`). Labels are UTF-8 (0..24 bytes; empty
+when stored by firmware without a name). Decoders reject out-of-range
+status/count/name lengths, trailing/truncated data, and inconsistent
+`current_index`/`CURRENT` flags. The id is only a list handle, not a secret.
+
+**0x0D DELETE_PAIR -> 0x8D DELETE_PAIR_RESP**
+
+Requires AUTH. Request payload: `[id u32 LE]` (4 bytes) as returned by
+`GET_PAIRS`. Deletes that single stored token (and its label). Response payload
+(3 bytes): `[status u8][count u8][flags u8]`; flags bit0 `LOCAL_REMOVED` is set
+when the deleted device is the one paired with the current connection—the
+firmware then clears the connection's authorisation, exits CONFIG if owned, and
+the phone must discard its local token. Unknown id -> `NOT_FOUND` (count still
+reported); wrong length -> `BAD_ARGS`; unauthenticated -> `AUTH_REQUIRED`.
+
+**0x0E SET_BLE_NAME -> 0x8E SET_BLE_NAME_RESP**
+
+Requires AUTH. Request payload: raw UTF-8 name, 1..24 bytes, every byte
+printable (`>= 0x20` and `!= 0x7F`; no trimming or NUL). Wrong/empty/too-long ->
+`BAD_ARGS`. The firmware persists the name to NVS `ble_cfg/name`, updates the
+GAP device name immediately, and returns `[status u8][name_len u8][current name
+UTF-8]` (`OK` or `FAILED` on NVS error, always including the current name).
+Advertising is stopped while connected, so the new name is advertised after the
+connection drops and advertising restarts.
+
+### 0x0B GET_THEME -> 0x8B GET_THEME_RESP
+
+Request payload empty (a non-empty request is ignored, no response). Does not
+require authorisation. Response payload (16 bytes):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | background colour, RGB565 u16 LE |
+| 2 | 2 | panel colour, RGB565 u16 LE |
+| 4 | 2 | accent colour, RGB565 u16 LE |
+| 6 | 2 | alert colour, RGB565 u16 LE |
+| 8 | 2 | text colour, RGB565 u16 LE |
+| 10 | 2 | dim text colour, RGB565 u16 LE |
+| 12 | 1 | UI style: 0 classic, 1 ELRS |
+| 13 | 1 | animation speed percent (`25..250`) |
+| 14 | 1 | animation curve: 0 standard, 1 linear, 2 in, 3 out, 4 in-out |
+| 15 | 1 | reserved (0) |
+
+Values mirror the module's active theme-editor theme (presets and custom
+themes); the app uses them for the static colours/style of its pairing and
+confirmation dialogs (the module prompt itself keeps the themed motion).
 
 ### 0x10 ENTER_CONFIG -> 0x90 CONFIG_ENTER_RESP
 
@@ -566,7 +719,7 @@ Payload (little-endian unless noted):
 | 10 | 1 | uplink_lq (0..100) |
 | 11 | 1 | uplink_snr (i8) |
 | 12 | 1 | active_antenna (0/1) |
-| 13 | 1 | rf_mode (CRSF RF mode index) |
+| 13 | 1 | rf_mode (CRSF RF mode index; ELRS 3.x/4.x enums differ, app maps it with the STATUS module FW major) |
 | 14 | 1 | tx_power (CRSF power index) |
 | 15 | 1 | downlink_rssi (same magnitude normalization) |
 | 16 | 1 | downlink_lq (0..100) |
@@ -626,8 +779,14 @@ transitions so monitor-mode telemetry can report it when ELRS status bit2
   is active to free DRAM for WiFi, so a connected phone is disconnected; BLE
   advertising restarts when the OTA page closes, or after the post-upload reboot.
 - Disconnect and 60 s inactivity auto-exit CONFIG; RC forwarding is never paused.
-- PIN/auth is required for CONFIG and all parameter operations. BLE link
-  encryption/bonding can be layered on later without changing this framing.
+- Pairing/token authorisation is required for CONFIG and all parameter
+  operations; an unauthenticated connection is read-only (telemetry, PING,
+  STATUS, GET_THEME and pairing opcodes only). Pairing and clear-authorisation
+  prompts appear on the physical module screen and require a local button
+  confirmation; only one pairing/clear prompt can be active at a time (other
+  requests get `BUSY`). Up to 8 phone tokens persist in NVS `ble_auth/peers`.
+  BLE link encryption/bonding (e.g. NimBLE SMP) could be layered on later
+  without changing this framing.
 
 ## Fixed voice pack IDs (phone-side, no TTS)
 
@@ -648,6 +807,9 @@ iOS). Alert rules and cooldowns live in the app; the board only sends telemetry.
 | `telemetry_lost` | `raw/telemetry_lost.wav` | no telemetry notify for > 2 s while connected |
 
 Clips are fixed recorded/generated audio; the app never uses Android TTS.
+By default every alert uses single-shot repeat (`SINGLE`, 1 playback per
+trigger); the threshold dialog can switch to continuous repetition with a
+configurable interval (default 10 s).
 
 ### FC mode announcement clips
 

@@ -159,12 +159,6 @@ class MessagesTest {
 
     @Test
     fun singleByteResponseStatusCodes() {
-        assertEquals(AuthStatus.OK, StatusByteCodec.auth(byteArrayOf(0)))
-        assertEquals(AuthStatus.BAD_PIN, StatusByteCodec.auth(byteArrayOf(1)))
-        assertEquals(AuthStatus.LOCKED, StatusByteCodec.auth(byteArrayOf(2)))
-        assertNull(StatusByteCodec.auth(byteArrayOf(3)))
-        assertNull(StatusByteCodec.auth(ByteArray(0)))
-
         assertEquals(EnterConfigStatus.OK, StatusByteCodec.enterConfig(byteArrayOf(0)))
         assertEquals(EnterConfigStatus.AUTH_REQUIRED, StatusByteCodec.enterConfig(byteArrayOf(1)))
         assertEquals(EnterConfigStatus.BUSY, StatusByteCodec.enterConfig(byteArrayOf(2)))
@@ -197,16 +191,6 @@ class MessagesTest {
         assertEquals(ParamStatus.NOT_LOADED, ParamStatus.fromCode(3))
         assertEquals(ParamStatus.NOT_FOUND, ParamStatus.fromCode(4))
         assertEquals(ParamStatus.BAD_ARGS, ParamStatus.fromCode(5))
-    }
-
-    @Test
-    fun authPinPayloadIsU32LittleEndian() {
-        assertArrayEquals(hexToBytes("40e20100"), RequestPayloads.auth(123456L))
-        assertArrayEquals(hexToBytes("00000000"), RequestPayloads.auth(0L))
-        assertArrayEquals(hexToBytes("ffffffff"), RequestPayloads.auth(0xFFFFFFFFL))
-        assertArrayEquals(hexToBytes("78563412"), RequestPayloads.auth(0x12345678L))
-        assertThrows(IllegalArgumentException::class.java) { RequestPayloads.auth(-1L) }
-        assertThrows(IllegalArgumentException::class.java) { RequestPayloads.auth(0x1_0000_0000L) }
     }
 
     @Test
@@ -255,7 +239,6 @@ class MessagesTest {
     fun opcodeResponseMapping() {
         assertEquals(0x81, Opcodes.PONG)
         assertEquals(0x82, Opcodes.STATUS)
-        assertEquals(0x83, Opcodes.AUTH_RESP)
         assertEquals(0x90, Opcodes.CONFIG_ENTER_RESP)
         assertEquals(0x91, Opcodes.CONFIG_EXIT_RESP)
         assertEquals(0xA0, Opcodes.PARAM_RESP)
@@ -267,7 +250,7 @@ class MessagesTest {
         assertEquals(0xA5, Opcodes.SET_MODEL_ID_RESP)
         assertEquals(0xE0, Opcodes.TELEMETRY)
         assertEquals(0x80, Capabilities.MODEL_ID_WRITE)
-        for (op in listOf(Opcodes.PING, Opcodes.GET_STATUS, Opcodes.AUTH, Opcodes.ENTER_CONFIG, Opcodes.EXIT_CONFIG, Opcodes.GET_PARAM, Opcodes.WRITE_PARAM, Opcodes.RELOAD_PARAMS, Opcodes.GET_UID, Opcodes.SET_BIND_PHRASE, Opcodes.SET_MODEL_ID)) {
+        for (op in listOf(Opcodes.PING, Opcodes.GET_STATUS, Opcodes.ENTER_CONFIG, Opcodes.EXIT_CONFIG, Opcodes.GET_PARAM, Opcodes.WRITE_PARAM, Opcodes.RELOAD_PARAMS, Opcodes.GET_UID, Opcodes.SET_BIND_PHRASE, Opcodes.SET_MODEL_ID)) {
             assertEquals(op or 0x80, Opcodes.responseFor(op))
             assertTrue(Opcodes.isResponse(Opcodes.responseFor(op)))
             assertFalse(Opcodes.isResponse(op))

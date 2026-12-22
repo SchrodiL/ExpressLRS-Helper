@@ -93,7 +93,7 @@ class ProtocolController(
     private var nextMsgId = 1
     private var generation = 0
 
-    /** Chunk payload size used for outgoing frames; default 16 (legacy). */
+    /** Chunk payload size used for outgoing frames; default 16. */
     var chunkDataMax: Int = ProtocolConstants.CHUNK_MAX_DATA
         set(value) {
             field = value.coerceIn(1, ProtocolConstants.CHUNK_MAX_DATA_LARGE)

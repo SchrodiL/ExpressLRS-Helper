@@ -7,12 +7,14 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -50,7 +52,7 @@ import com.elrshelper.remote.alert.FcModeRule
 import com.elrshelper.remote.ble.BleClient
 import com.elrshelper.remote.ble.BleState
 import com.elrshelper.remote.ble.ScanEntry
-import com.elrshelper.remote.protocol.AuthStatus
+import com.elrshelper.remote.protocol.AuthorizedPeer
 import com.elrshelper.remote.protocol.BindingCodec
 import com.elrshelper.remote.protocol.BindingStatus
 import com.elrshelper.remote.protocol.Cancellable
@@ -67,6 +69,8 @@ import com.elrshelper.remote.protocol.FcStatus
 import com.elrshelper.remote.protocol.FrameCodec
 import com.elrshelper.remote.protocol.FrameTransport
 import com.elrshelper.remote.protocol.ModelIdCodec
+import com.elrshelper.remote.protocol.ManageCodec
+import com.elrshelper.remote.protocol.ManageStatus
 import com.elrshelper.remote.protocol.ModelIdStatus
 import com.elrshelper.remote.protocol.Opcodes
 import com.elrshelper.remote.protocol.ParamCodec
@@ -75,6 +79,10 @@ import com.elrshelper.remote.protocol.ParamResponse
 import com.elrshelper.remote.protocol.ParamResponseCodec
 import com.elrshelper.remote.protocol.ParamStatus
 import com.elrshelper.remote.protocol.ParamType
+import com.elrshelper.remote.protocol.PairCodec
+import com.elrshelper.remote.protocol.PairPhase
+import com.elrshelper.remote.protocol.PairState
+import com.elrshelper.remote.protocol.PairStatus
 import com.elrshelper.remote.protocol.Pong
 import com.elrshelper.remote.protocol.PongCodec
 import com.elrshelper.remote.protocol.ProfileApplyError
@@ -91,6 +99,7 @@ import com.elrshelper.remote.protocol.ProtocolConstants
 import com.elrshelper.remote.protocol.ProtocolController
 import com.elrshelper.remote.protocol.ProtocolScheduler
 import com.elrshelper.remote.protocol.ReloadStatus
+import com.elrshelper.remote.protocol.RfModeCodec
 import com.elrshelper.remote.protocol.RequestOutcome
 import com.elrshelper.remote.protocol.RequestPayloads
 import com.elrshelper.remote.protocol.StatusByteCodec
@@ -98,12 +107,16 @@ import com.elrshelper.remote.protocol.StatusCodec
 import com.elrshelper.remote.protocol.StatusInfo
 import com.elrshelper.remote.protocol.Telemetry
 import com.elrshelper.remote.protocol.TelemetryCodec
+import com.elrshelper.remote.protocol.ThemeCodec
 import com.elrshelper.remote.protocol.WriteStatus
 import com.elrshelper.remote.settings.AlertPrefs
 import com.elrshelper.remote.settings.FcConfigMeta
 import com.elrshelper.remote.settings.FcModePrefs
 import com.elrshelper.remote.ui.ChannelBarsView
+import com.elrshelper.remote.ui.ConnectionManageDialog
+import com.elrshelper.remote.ui.ModuleTheme
 import com.elrshelper.remote.ui.ModeRangeBarView
+import com.elrshelper.remote.ui.RippleChoiceDialog
 import com.elrshelper.remote.ui.SegmentedBarView
 import com.elrshelper.remote.ui.SettingsDialog
 import com.elrshelper.remote.ui.Ui
@@ -169,8 +182,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private lateinit var spinnerDevices: Spinner
     private lateinit var btnScan: Button
     private lateinit var btnConnect: Button
-    private lateinit var etPin: EditText
-    private lateinit var btnAuth: Button
+    private lateinit var btnConnectionManage: Button
     private lateinit var tvConnMessage: TextView
 
     // ---- views: telemetry ----
@@ -273,8 +285,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var autoConnectArmed = false
     private var autoConnectConsidered = false
     private var pendingPermissionAction: (() -> Unit)? = null
+    private var permissionDialog: RippleChoiceDialog? = null
+    private var permissionFlowActive = false
+    private var permissionRequestInFlight = false
     private var pendingEnableBtAction: (() -> Unit)? = null
-    private var pendingReconnectAuth = false
     private var initialScanDone = false
     private var effectiveMtu = ProtocolConstants.DEFAULT_MTU
     private var chunkNegotiated = false
@@ -283,8 +297,28 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     // ---- protocol / session state ----
     private var authenticated = false
-    private var authInFlight = false
-    private var lastAuthError: String? = null
+    private var paired = false              // this phone holds a token stored by the module
+    private var readOnlyMode = false        // user chose read-only for this connection
+    private var pairingSupported = false
+    private var manageSupported = false
+    private var pairHandshakeStarted = false
+    private var unpairedPromptShown = false
+    private var authorizedCount = 0
+    private var pairSession = 0L
+    private var pairCode = 0
+    private var pairPollFailures = 0
+    private var pairPollToken = 0
+    private var clearPollFailures = 0
+    private var clearPollToken = 0
+    private var clearInFlight = false
+    private var manageInfoToken = 0
+    private var moduleTheme: ModuleTheme = ModuleTheme.DEFAULT
+    private var unpairedDialog: RippleChoiceDialog? = null
+    private var pairDialog: RippleChoiceDialog? = null
+    private var unpairConfirmDialog: RippleChoiceDialog? = null
+    private var clearConfirmDialog: RippleChoiceDialog? = null
+    private var connectionManageDialog: ConnectionManageDialog? = null
+    private var manageDeleteDialog: RippleChoiceDialog? = null
     private var pong: Pong? = null
     private var lastStatus: StatusInfo? = null
     private var currentMode = 0
@@ -358,6 +392,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private var lastRenderWasStale = false
     private var lastRenderedTelemetry: Telemetry? = null
     private var lastRenderedThresholds: AlertThresholds? = null
+    private var lastRenderedRfModeMajor = 0
     private val metricStates = HashMap<TextView, Pair<String, Int>>()
 
     // ---- FC channel mode announcements ----
@@ -480,16 +515,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         handler.postDelayed(uiTick, UI_TICK_MS)
 
         if (!hasBlePermissions()) {
+            permissionFlowActive = true
             setConnMessage("需要蓝牙权限", error = true)
-        } else if (!ble.isBluetoothEnabled()) {
-            setConnMessage("蓝牙未开启", error = true)
-        } else {
-            handler.postDelayed({
-                if (!destroyed && !initialScanDone && bleState == BleState.IDLE) {
-                    initialScanDone = true
-                    beginScanFlow()
+            handler.post {
+                if (!destroyed && !hasBlePermissions() && permissionDialog == null) {
+                    showPermissionDialog(deniedOnce = false)
                 }
-            }, 350L)
+            }
+        } else {
+            startInitialScanAfterPermissions()
         }
     }
 
@@ -526,6 +560,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     override fun onResume() {
         super.onResume()
+        if (!destroyed && permissionFlowActive && !permissionRequestInFlight) {
+            if (hasBlePermissions()) {
+                permissionFlowActive = false
+                dismissPermissionDialog()
+                startInitialScanAfterPermissions()
+            } else if (permissionDialog == null) {
+                showPermissionDialog(deniedOnce = true)
+            }
+        }
         if (!destroyed && bleState == BleState.BLUETOOTH_OFF && ble.isBluetoothEnabled()) {
             bleState = BleState.IDLE
             setConnMessage(null)
@@ -535,6 +578,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     override fun onDestroy() {
         destroyed = true
+        permissionRequestInFlight = false
+        permissionFlowActive = false
+        dismissPermissionDialog()
+        cancelPairingUi()
         handler.removeCallbacksAndMessages(null)
         cancelPoll()
         cancelAutoConnect()
@@ -565,14 +612,30 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQ_BLE_PERMISSIONS) return
+        permissionRequestInFlight = false
         val action = pendingPermissionAction
         pendingPermissionAction = null
         if (hasBlePermissions()) {
-            action?.invoke()
+            permissionFlowActive = false
+            dismissPermissionDialog()
+            if (action != null) {
+                action()
+            } else {
+                startInitialScanAfterPermissions()
+            }
         } else {
             setConnMessage("未授予蓝牙权限", error = true)
             updateConnectionUi()
-            toast("需要蓝牙权限")
+            if (action == null || permissionFlowActive) {
+                permissionFlowActive = true
+                handler.post {
+                    if (!destroyed && !hasBlePermissions()) {
+                        showPermissionDialog(deniedOnce = true)
+                    }
+                }
+            } else {
+                toast("需要蓝牙权限")
+            }
         }
     }
 
@@ -607,8 +670,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         spinnerDevices = findViewById(R.id.spinnerDevices)
         btnScan = findViewById(R.id.btnScan)
         btnConnect = findViewById(R.id.btnConnect)
-        etPin = findViewById(R.id.etPin)
-        btnAuth = findViewById(R.id.btnAuth)
+        btnConnectionManage = findViewById(R.id.btnConnectionManage)
         tvConnMessage = findViewById(R.id.tvConnMessage)
 
         tvTelemetryChip = findViewById(R.id.tvTelemetryChip)
@@ -727,42 +789,36 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
 
         btnScan.setOnClickListener {
-            if (bleState == BleState.SCANNING) {
-                ble.stopScan()
-            } else {
-                beginScanFlow()
+            when {
+                bleState == BleState.READY -> {
+                    cancelAutoConnect()
+                    ble.disconnect()
+                }
+                bleState == BleState.SCANNING -> ble.stopScan()
+                else -> beginScanFlow()
             }
         }
         btnConnect.setOnClickListener {
-            when (bleState) {
-                BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING, BleState.READY, BleState.RETRY_WAIT -> {
+            when {
+                bleState == BleState.READY -> {
+                    // Connected: paired connections offer "取消配对"; read-only
+                    // (and other unpaired) connections offer "配对".
+                    if (authenticated && paired && pairingSupported) {
+                        confirmUnpair()
+                    } else if (pairingSupported && !paired) {
+                        startPairingRequest()
+                    }
+                }
+                bleState == BleState.CONNECTING || bleState == BleState.DISCOVERING ||
+                    bleState == BleState.CONFIGURING || bleState == BleState.RETRY_WAIT -> {
                     cancelAutoConnect()
-                    pendingReconnectAuth = false
                     ble.disconnect()
                 }
                 else -> connectSelected()
             }
         }
-        btnAuth.setOnClickListener {
-            when (bleState) {
-                BleState.READY -> authenticate()
-                BleState.SCANNING, BleState.CONNECTING, BleState.DISCOVERING, BleState.CONFIGURING -> toast("正在连接")
-                else -> {
-                    withBlePermissions {
-                        withBluetoothEnabled {
-                            pendingReconnectAuth = true
-                            if (!ble.reconnectLast()) {
-                                pendingReconnectAuth = false
-                                toast("请先连接设备")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        etPin.setOnEditorActionListener { _, _, _ ->
-            if (bleState == BleState.READY) authenticate()
-            true
+        btnConnectionManage.setOnClickListener {
+            openConnectionManage()
         }
     }
 
@@ -819,13 +875,110 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun hasBlePermissions(): Boolean =
         requiredBlePermissions().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
+    private fun requestBlePermissions(action: (() -> Unit)? = null) {
+        pendingPermissionAction = action
+        permissionRequestInFlight = true
+        requestPermissions(requiredBlePermissions(), REQ_BLE_PERMISSIONS)
+    }
+
     private fun withBlePermissions(action: () -> Unit) {
         if (hasBlePermissions()) {
             action()
         } else {
-            pendingPermissionAction = action
-            requestPermissions(requiredBlePermissions(), REQ_BLE_PERMISSIONS)
+            requestBlePermissions(action)
         }
+    }
+
+    private fun dismissPermissionDialog() {
+        val dlg = permissionDialog
+        permissionDialog = null
+        dlg?.let { runCatching { it.dismiss() } }
+    }
+
+    private fun permissionRequirementText(): String =
+        if (Build.VERSION.SDK_INT >= 31) {
+            "• 附近设备（蓝牙扫描、蓝牙连接）"
+        } else {
+            "• 位置信息（用于 BLE 扫描）"
+        }
+
+    private fun showPermissionDialog(deniedOnce: Boolean) {
+        if (destroyed || hasBlePermissions()) return
+        dismissPermissionDialog()
+        val message = if (deniedOnce) {
+            "未获得蓝牙所需权限，无法扫描和连接模块。\n\n请点击「重新授权」，或前往系统设置为 ELRS Helper 开启权限后返回。"
+        } else {
+            "ELRS Helper 需要以下权限才能扫描并连接模块：\n\n${permissionRequirementText()}\n\n请点击「授权」并在系统弹窗中允许。"
+        }
+        val spec = if (deniedOnce) {
+            RippleChoiceDialog.Spec(
+                title = "需要权限",
+                message = message,
+                choices = listOf("重新授权", "去系统设置"),
+                defaultChoice = 0,
+                filledChoice = 0,
+                backChoice = 1
+            )
+        } else {
+            RippleChoiceDialog.Spec(
+                title = "需要权限",
+                message = message,
+                choices = listOf("授权", "退出"),
+                defaultChoice = 0,
+                filledChoice = 0,
+                backChoice = 1
+            )
+        }
+        val dlg = RippleChoiceDialog(
+            context = this,
+            theme = moduleTheme,
+            spec = spec,
+            onChoice = { index ->
+                dismissPermissionDialog()
+                if (deniedOnce) {
+                    if (index == 0) {
+                        requestBlePermissions(null)
+                    } else {
+                        openAppPermissionSettings()
+                    }
+                } else {
+                    if (index == 0) {
+                        requestBlePermissions(null)
+                    } else {
+                        finish()
+                    }
+                }
+            }
+        )
+        permissionDialog = dlg
+        dlg.show()
+    }
+
+    private fun openAppPermissionSettings() {
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", packageName, null)
+                )
+            )
+        } catch (_: Exception) {
+            toast("无法打开系统设置")
+        }
+    }
+
+    private fun startInitialScanAfterPermissions() {
+        if (destroyed || !hasBlePermissions()) return
+        if (!ble.isBluetoothEnabled()) {
+            setConnMessage("蓝牙未开启", error = true)
+            return
+        }
+        handler.postDelayed({
+            if (!destroyed && !initialScanDone && bleState == BleState.IDLE) {
+                initialScanDone = true
+                beginScanFlow()
+            }
+        }, 350L)
     }
 
     @SuppressLint("MissingPermission")
@@ -852,7 +1005,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun beginScanFlow() {
-        pendingReconnectAuth = false
         withBlePermissions {
             withBluetoothEnabled {
                 cancelAutoConnect()
@@ -876,7 +1028,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
         selectedAddress = entry.address
         cancelAutoConnect()
-        pendingReconnectAuth = false
         withBlePermissions {
             withBluetoothEnabled {
                 ble.connect(entry.device)
@@ -944,19 +1095,15 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     }
 
     private fun handleServiceReady(mtu: Int) {
-        val autoAuth = pendingReconnectAuth
-        pendingReconnectAuth = false
         resetProtocolSession()
         effectiveMtu = mtu
         engine.setBleConnected(now(), true)
-        setConnMessage(if (autoAuth) "正在认证…" else null)
+        setConnMessage(null)
         updateConnectionUi()
-        sendPing(autoAuth)
+        sendPing()
     }
 
     private fun handleLinkDown(reason: String, willRetry: Boolean) {
-        val wasConfig = currentMode == 1
-        if (!willRetry) pendingReconnectAuth = false
         // Drop in-flight/queued requests from the dead link immediately so their
         // late timeouts/send failures cannot surface on the next connection.
         controller.onDisconnected()
@@ -1026,6 +1173,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     // =============================================================================================
 
     private fun resetProtocolSession() {
+        cancelPairingUi()
         cancelPoll()
         cancelPendingRefetch()
         invalidateFetch()
@@ -1033,8 +1181,20 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         resetProfileSession()
         modelIdOverride = null
         authenticated = false
-        authInFlight = false
-        lastAuthError = null
+        paired = false
+        readOnlyMode = false
+        pairingSupported = false
+        pairHandshakeStarted = false
+        unpairedPromptShown = false
+        authorizedCount = 0
+        pairSession = 0L
+        pairCode = 0
+        pairPollFailures = 0
+        clearPollFailures = 0
+        clearInFlight = false
+        manageInfoToken++
+        manageSupported = false
+        moduleTheme = ModuleTheme.DEFAULT
         pong = null
         lastStatus = null
         currentMode = 0
@@ -1105,7 +1265,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
     }
 
-    private fun sendPing(startAuth: Boolean) {
+    private fun sendPing() {
         controller.request(Opcodes.PING, RequestPayloads.EMPTY) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             if (outcome is RequestOutcome.Success) {
@@ -1119,19 +1279,28 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     updateConnectionInfoUi()
                     updateConfigUi()
                     maybeNegotiateLargeChunks(decoded)
+                    if (!pairHandshakeStarted) {
+                        pairHandshakeStarted = true
+                        beginPairHandshake(decoded)
+                    }
                 }
+            } else {
+                handler.postDelayed({
+                    if (!destroyed && bleState == BleState.READY && !pairHandshakeStarted) {
+                        sendPing()
+                    }
+                }, 500L)
             }
             schedulePoll(300L)
-            if (startAuth) authenticate()
         }
     }
 
     /**
-     * Ask a capable firmware to use larger BLE chunks (up to min(128, MTU - 7)
-     * data bytes) for responses and telemetry. The optional one-byte PING
-     * payload is ignored by older firmware, and only sent after the PONG
-     * capability bit proves support. The session falls back to 16-byte chunks
-     * on any failure or when the negotiated MTU is too small.
+     * Ask the firmware to use larger BLE chunks (up to min(128, MTU - 7)
+     * data bytes) for responses and telemetry. The one-byte PING payload is
+     * only sent after the PONG capability bit proves support. The session
+     * falls back to 16-byte chunks on any failure or when the negotiated MTU
+     * is too small.
      */
     private fun maybeNegotiateLargeChunks(decoded: Pong) {
         if (chunkNegotiated || !decoded.supportsLargeChunks) return
@@ -1168,6 +1337,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun handleStatus(status: StatusInfo) {
         val prevMode = currentMode
+        val prevModuleFwMajor = lastStatus?.moduleFwMajor ?: 0
         lastStatus = status
         currentMode = status.mode
         engine.setConfigMode(now(), status.isConfigMode)
@@ -1237,72 +1407,917 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         updateConnectionInfoUi()
         updateConfigUi()
         updateParamsStatusUi()
+        if (prevModuleFwMajor != status.moduleFwMajor && lastTelemetry != null) {
+            val ts = now()
+            renderTelemetryFull(ts - lastTelemetryAtMs > TELEMETRY_STALE_MS, ts)
+        }
     }
 
     // =============================================================================================
     // AUTH / config mode
     // =============================================================================================
 
-    private fun authenticate(retried: Boolean = false) {
+    private fun tokenPrefs() = getSharedPreferences(PAIR_PREFS_NAME, MODE_PRIVATE)
+
+    private fun currentDeviceAddress(): String? {
+        selectedAddress?.let { if (it.isNotEmpty()) return it }
+        return try {
+            ble.lastDevice?.address
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadPairToken(address: String?): ByteArray? {
+        if (address.isNullOrEmpty()) return null
+        val hex = tokenPrefs().getString("token_$address", null) ?: return null
+        if (hex.length != ProtocolConstants.PAIR_TOKEN_LEN * 2) return null
+        return try {
+            ByteArray(ProtocolConstants.PAIR_TOKEN_LEN) { i ->
+                hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun savePairToken(address: String?, token: ByteArray) {
+        if (address.isNullOrEmpty() || token.size != ProtocolConstants.PAIR_TOKEN_LEN) return
+        val hex = token.joinToString("") { String.format(Locale.US, "%02x", it.toInt() and 0xFF) }
+        tokenPrefs().edit().putString("token_$address", hex).apply()
+    }
+
+    private fun clearPairToken(address: String?) {
+        if (address.isNullOrEmpty()) return
+        tokenPrefs().edit().remove("token_$address").apply()
+    }
+
+    private fun beginPairHandshake(decoded: Pong) {
         if (destroyed || bleState != BleState.READY) return
-        if (authInFlight) return
-        val pin = etPin.text.toString().trim().toLongOrNull()
-        if (pin == null || pin < 0 || pin > 0xFFFFFFFFL) {
-            etPin.error = "PIN 无效"
-            toast("PIN 无效")
+        pairingSupported = decoded.supportsPairing
+        manageSupported = decoded.supportsPairing && decoded.supportsManagement
+        updateConnectionUi()
+        if (!decoded.supportsPairing) {
+            authenticated = false
+            paired = false
+            setConnMessage("固件不支持配对，请更新固件", error = true)
+            updateConnectionInfoUi()
+            updateConfigUi()
+            updateConnectionUi()
             return
         }
-        etPin.error = null
-        authInFlight = true
-        controller.request(Opcodes.AUTH, RequestPayloads.auth(pin)) { outcome ->
-            authInFlight = false
+        requestModuleTheme()
+        val token = loadPairToken(currentDeviceAddress())
+        if (token != null) {
+            sendPairTokenAuth(token, retried = false)
+        } else {
+            requestPairStateAndPrompt(retried = false)
+        }
+    }
+
+    private fun requestModuleTheme() {
+        controller.request(Opcodes.GET_THEME, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            if (outcome is RequestOutcome.Success) {
+                val info = ThemeCodec.decode(outcome.payload) ?: return@request
+                moduleTheme = ModuleTheme.fromInfo(info)
+                unpairedDialog?.updateTheme(moduleTheme)
+                pairDialog?.updateTheme(moduleTheme)
+                unpairConfirmDialog?.updateTheme(moduleTheme)
+                clearConfirmDialog?.updateTheme(moduleTheme)
+            }
+        }
+    }
+
+    private fun requestPairStateAndPrompt(retried: Boolean) {
+        controller.request(Opcodes.PAIR_STATE, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            if (outcome is RequestOutcome.Success) {
+                val st = PairCodec.decode(outcome.payload)
+                if (st == null) {
+                    showUnpairedPrompt(null)
+                    return@request
+                }
+                authorizedCount = st.authorizedCount
+                if (st.status == PairStatus.OK && (st.authorized || st.phase == PairPhase.PAIRED)) {
+                    onPairedAuthorized(st, loadPairToken(currentDeviceAddress()))
+                } else {
+                    showUnpairedPrompt(st)
+                }
+            } else if (outcome is RequestOutcome.Failure &&
+                !retried && outcome.reason != RequestOutcome.FailureReason.DISCONNECTED) {
+                requestPairStateAndPrompt(retried = true)
+            } else {
+                showUnpairedPrompt(null)
+            }
+        }
+    }
+
+    private fun sendPairTokenAuth(token: ByteArray, retried: Boolean) {
+        controller.request(Opcodes.PAIR_TOKEN_AUTH, RequestPayloads.pairToken(token)) { outcome ->
             if (destroyed || bleState != BleState.READY) return@request
             when (outcome) {
-                is RequestOutcome.Success -> when (val status = StatusByteCodec.auth(outcome.payload)) {
-                    AuthStatus.OK -> {
-                        authenticated = true
-                        lastAuthError = null
-                        setConnMessage(null)
-                        updateConnectionInfoUi()
-                        updateConfigUi()
-                        schedulePoll(50L)
-                    }
-                    AuthStatus.BAD_PIN -> {
-                        authenticated = false
-                        lastAuthError = "PIN 错误"
-                        setConnMessage("PIN 错误", error = true)
-                        updateConnectionInfoUi()
-                        updateConfigUi()
-                        toast("PIN 错误")
-                    }
-                    AuthStatus.LOCKED -> {
-                        authenticated = false
-                        lastAuthError = "已锁定"
-                        setConnMessage("已锁定，请断开重连", error = true)
-                        updateConnectionInfoUi()
-                        updateConfigUi()
-                        toast("认证已锁定，请断开重连")
-                    }
-                    null -> {
-                        lastAuthError = "响应异常"
-                        setConnMessage("认证失败：响应异常", error = true)
-                        updateConnectionInfoUi()
-                        updateConfigUi()
+                is RequestOutcome.Success -> {
+                    val st = PairCodec.decode(outcome.payload)
+                    when {
+                        st == null -> showUnpairedPrompt(null)
+                        st.status == PairStatus.OK && (st.authorized || st.phase == PairPhase.PAIRED) ->
+                            onPairedAuthorized(st, token)
+                        st.status == PairStatus.BAD_TOKEN -> {
+                            // The module no longer knows this phone (cleared or
+                            // reflashed): forget the stale token and prompt.
+                            clearPairToken(currentDeviceAddress())
+                            authorizedCount = st.authorizedCount
+                            showUnpairedPrompt(st)
+                        }
+                        !retried -> sendPairTokenAuth(token, retried = true)
+                        else -> {
+                            authorizedCount = st.authorizedCount
+                            showUnpairedPrompt(st)
+                        }
                     }
                 }
                 is RequestOutcome.Failure -> {
                     if (!retried && outcome.reason != RequestOutcome.FailureReason.DISCONNECTED) {
-                        // AUTH is idempotent for the firmware; retry once when the
-                        // reply was lost/delayed so a transient BLE hiccup does not
-                        // look like a failed PIN.
-                        authenticate(retried = true)
+                        sendPairTokenAuth(token, retried = true)
                     } else {
-                        setConnMessage("认证失败：${failureText(outcome.reason)}", error = true)
-                        toast("认证失败：${failureText(outcome.reason)}")
+                        showUnpairedPrompt(null)
                     }
                 }
             }
         }
+    }
+
+    private fun onPairedAuthorized(st: PairState, token: ByteArray?) {
+        authenticated = true
+        paired = true
+        readOnlyMode = false
+        authorizedCount = st.authorizedCount
+        unpairedPromptShown = true
+        dismissUnpairedDialog()
+        dismissPairDialog()
+        setConnMessage(null)
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateConnectionUi()
+    }
+
+    private fun showUnpairedPrompt(st: PairState?) {
+        if (destroyed || bleState != BleState.READY) return
+        if (paired || unpairedPromptShown || readOnlyMode) return
+        if (st != null) authorizedCount = st.authorizedCount
+        unpairedPromptShown = true
+        val msg = buildString {
+            append("模块尚未授权此手机。\n只读连接仅能查看遥测；\n配对后可配置模块。")
+            if (authorizedCount > 0) {
+                append("\n模块已授权 $authorizedCount 台设备。")
+            }
+        }
+        val spec = RippleChoiceDialog.Spec(
+            title = "未配对",
+            message = msg,
+            choices = listOf("配对", "只读连接"),
+            defaultChoice = 0,
+            filledChoice = 0,
+            backChoice = null
+        )
+        dismissUnpairedDialog()
+        val dlg = RippleChoiceDialog(
+            context = this,
+            theme = moduleTheme,
+            spec = spec,
+            onChoice = { index ->
+                dismissUnpairedDialog()
+                if (!destroyed && bleState == BleState.READY) {
+                    if (index == 0) startPairingRequest() else enterReadOnlyMode()
+                }
+            }
+        )
+        unpairedDialog = dlg
+        dlg.show()
+    }
+
+    private fun enterReadOnlyMode() {
+        readOnlyMode = true
+        paired = false
+        authenticated = false
+        unpairedPromptShown = true
+        setConnMessage("只读模式：未配对")
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateConnectionUi()
+    }
+
+    private fun startPairingRequest() {
+        if (destroyed || bleState != BleState.READY || paired) return
+        if (!pairingSupported) {
+            toast("当前固件不支持配对")
+            return
+        }
+        dismissUnpairedDialog()
+        unpairedPromptShown = true
+        setConnMessage("正在请求配对…")
+        val requestPayload = RequestPayloads.pairRequest(clientDeviceName())
+        controller.request(Opcodes.PAIR_REQUEST, requestPayload) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            when (outcome) {
+                is RequestOutcome.Success -> {
+                    val st = PairCodec.decode(outcome.payload)
+                    if (st == null) {
+                        handlePairRequestFailure("配对响应异常")
+                    } else {
+                        authorizedCount = st.authorizedCount
+                        when (st.status) {
+                            PairStatus.OK -> {
+                                if (st.phase == PairPhase.WAIT && st.code > 0) {
+                                    pairSession = st.session
+                                    pairCode = st.code
+                                    pairPollFailures = 0
+                                    setConnMessage("等待模块确认配对…")
+                                    showPairCodeDialog(st.code)
+                                    startPairPolling()
+                                } else if (st.phase == PairPhase.PAIRED) {
+                                    onPairFinalized(st)
+                                } else {
+                                    handlePairRequestFailure("无法开始配对")
+                                }
+                            }
+                            PairStatus.FULL -> {
+                                // Re-open the unpaired prompt even when pairing
+                                // was started from the read-only "配对" button;
+                                // clearing is always available on the main card.
+                                readOnlyMode = false
+                                unpairedPromptShown = false
+                                showUnpairedPrompt(st)
+                                toast("模块授权已满，请在连接管理中删除设备")
+                            }
+                            PairStatus.BUSY -> handlePairRequestFailure("模块正忙，请稍后重试")
+                            else -> handlePairRequestFailure("配对请求失败")
+                        }
+                    }
+                }
+                is RequestOutcome.Failure ->
+                    handlePairRequestFailure("配对请求失败：${failureText(outcome.reason)}")
+            }
+        }
+    }
+
+    private fun handlePairRequestFailure(message: String) {
+        setConnMessage(message, error = true)
+        toast(message)
+        if (!destroyed && bleState == BleState.READY && !paired && !readOnlyMode) {
+            unpairedPromptShown = false
+            showUnpairedPrompt(null)
+        }
+    }
+
+    private fun showPairCodeDialog(code: Int) {
+        if (destroyed || bleState != BleState.READY) return
+        val spec = RippleChoiceDialog.Spec(
+            title = "配对确认",
+            message = "请核对模块屏幕上的配对码，并在模块上确认。",
+            code = PairCodec.formatCode(code),
+            choices = listOf("取消配对"),
+            defaultChoice = 0,
+            filledChoice = -1,
+            destructiveChoice = 0,
+            backChoice = null
+        )
+        dismissPairDialog()
+        val dlg = RippleChoiceDialog(
+            context = this,
+            theme = moduleTheme,
+            spec = spec,
+            onChoice = {
+                dismissPairDialog()
+                cancelPairingFromApp()
+            }
+        )
+        pairDialog = dlg
+        dlg.show()
+    }
+
+    private val pairPollTask = object : Runnable {
+        override fun run() {
+            val token = pairPollToken
+            if (destroyed || bleState != BleState.READY) return
+            controller.request(Opcodes.PAIR_STATE, RequestPayloads.EMPTY) { outcome ->
+                if (destroyed || bleState != BleState.READY || token != pairPollToken) return@request
+                if (outcome is RequestOutcome.Success) {
+                    val st = PairCodec.decode(outcome.payload)
+                    if (st != null) {
+                        pairPollFailures = 0
+                        when (st.phase) {
+                            PairPhase.PAIRED -> {
+                                onPairFinalized(st)
+                                return@request
+                            }
+                            PairPhase.CANCELLED -> {
+                                handlePairTerminal("模块已取消配对")
+                                return@request
+                            }
+                            PairPhase.TIMEOUT -> {
+                                handlePairTerminal("配对超时")
+                                return@request
+                            }
+                            PairPhase.WAIT -> {
+                                if (st.authorized && st.moduleConfirmed) {
+                                    setConnMessage("等待模块确认配对…")
+                                }
+                            }
+                            else -> {}
+                        }
+                    } else {
+                        pairPollFailures++
+                    }
+                } else {
+                    pairPollFailures++
+                }
+                if (pairPollFailures >= 6) {
+                    handlePairTerminal("配对状态查询失败")
+                } else {
+                    schedulePairPoll()
+                }
+            }
+        }
+    }
+
+    private fun startPairPolling() {
+        pairPollToken++
+        pairPollFailures = 0
+        schedulePairPoll()
+    }
+
+    private fun schedulePairPoll() {
+        handler.removeCallbacks(pairPollTask)
+        handler.postDelayed(pairPollTask, 300L)
+    }
+
+    private fun cancelPairPolling() {
+        pairPollToken++
+        pairPollFailures = 0
+        handler.removeCallbacks(pairPollTask)
+    }
+
+    private fun onPairFinalized(st: PairState) {
+        cancelPairPolling()
+        val token = st.token
+        val address = currentDeviceAddress()
+        if (token != null && token.size == ProtocolConstants.PAIR_TOKEN_LEN) {
+            savePairToken(address, token)
+        }
+        authenticated = true
+        paired = true
+        readOnlyMode = false
+        authorizedCount = st.authorizedCount
+        unpairedPromptShown = true
+        pairSession = 0L
+        pairCode = 0
+        dismissPairDialog()
+        dismissUnpairedDialog()
+        setConnMessage(null)
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateConnectionUi()
+        toast("配对成功")
+        schedulePoll(50L)
+    }
+
+    private fun handlePairTerminal(message: String) {
+        cancelPairPolling()
+        dismissPairDialog()
+        pairSession = 0L
+        pairCode = 0
+        if (destroyed || bleState != BleState.READY || paired) return
+        readOnlyMode = true
+        authenticated = false
+        unpairedPromptShown = true
+        setConnMessage("$message（只读模式）", error = true)
+        toast(message)
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateConnectionUi()
+    }
+
+    private fun cancelPairingFromApp() {
+        if (destroyed || bleState != BleState.READY) return
+        val session = pairSession
+        cancelPairPolling()
+        dismissPairDialog()
+        pairSession = 0L
+        pairCode = 0
+        if (session != 0L) {
+            controller.request(Opcodes.PAIR_CANCEL, RequestPayloads.pairSession(session)) { _ -> }
+        }
+        readOnlyMode = true
+        authenticated = false
+        unpairedPromptShown = true
+        setConnMessage("已取消配对（只读模式）")
+        toast("已取消配对（只读模式）")
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateConnectionUi()
+    }
+
+    private fun clientDeviceName(): String {
+        val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        val raw = when {
+            manufacturer.isEmpty() -> model
+            model.isEmpty() -> manufacturer
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            else -> "$manufacturer $model"
+        }.filter { it.code >= 0x20 && it.code != 0x7F }.trim().ifEmpty { "Android" }
+        val sb = StringBuilder()
+        var bytes = 0
+        var i = 0
+        while (i < raw.length) {
+            val cp = raw.codePointAt(i)
+            val ch = String(Character.toChars(cp))
+            val n = ch.toByteArray(Charsets.UTF_8).size
+            if (bytes + n > ProtocolConstants.MANAGE_NAME_MAX_BYTES) break
+            sb.append(ch)
+            bytes += n
+            i += Character.charCount(cp)
+        }
+        return sb.toString().ifEmpty { "Android" }
+    }
+
+    private fun openConnectionManage() {
+        if (destroyed || bleState != BleState.READY) {
+            toast("请先连接设备")
+            return
+        }
+        if (!manageSupported) {
+            toast("当前固件不支持连接管理")
+            return
+        }
+        val existing = connectionManageDialog
+        if (existing != null) {
+            existing.show()
+            existing.setLoading("正在读取模块信息…")
+            requestManageInfo()
+            return
+        }
+        var created: ConnectionManageDialog? = null
+        val dlg = ConnectionManageDialog(
+            activity = this,
+            onRename = { name -> saveModuleBleName(name) },
+            onDelete = { peer -> confirmDeletePeer(peer) },
+            onClearAll = { confirmClearModuleAuth() },
+            onDismissed = {
+                if (connectionManageDialog === created) {
+                    connectionManageDialog = null
+                    manageInfoToken++
+                    if (!destroyed && bleState == BleState.READY && !clearInFlight &&
+                        !paired && !authenticated && !readOnlyMode) {
+                        unpairedPromptShown = false
+                        showUnpairedPrompt(null)
+                    }
+                }
+            }
+        )
+        created = dlg
+        connectionManageDialog = dlg
+        dlg.setLoading("正在读取模块信息…")
+        dlg.show()
+        requestManageInfo()
+    }
+
+    private fun dismissConnectionManageDialog() {
+        val dlg = connectionManageDialog
+        connectionManageDialog = null
+        dlg?.let { runCatching { it.dismiss() } }
+    }
+
+    private fun dismissManageDeleteDialog() {
+        manageDeleteDialog?.let { runCatching { it.dismiss() } }
+        manageDeleteDialog = null
+    }
+
+    private fun manageStatusText(status: ManageStatus): String = when (status) {
+        ManageStatus.OK -> ""
+        ManageStatus.AUTH_REQUIRED -> "只读模式下不可执行此操作，请先配对"
+        ManageStatus.BAD_ARGS -> "参数无效"
+        ManageStatus.NOT_FOUND -> "设备不存在或已被删除"
+        ManageStatus.FAILED -> "模块操作失败"
+    }
+
+    private fun requestManageInfo(retried: Boolean = false) {
+        if (destroyed || bleState != BleState.READY || !manageSupported) return
+        val token = ++manageInfoToken
+        controller.request(Opcodes.GET_PAIRS, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || bleState != BleState.READY || token != manageInfoToken) return@request
+            val dlg = connectionManageDialog
+            when (outcome) {
+                is RequestOutcome.Success -> {
+                    val info = ManageCodec.decodePairs(outcome.payload)
+                    if (info == null) {
+                        dlg?.setError("连接管理响应异常")
+                    } else if (info.status != ManageStatus.OK) {
+                        dlg?.setError(manageStatusText(info.status))
+                    } else {
+                        authorizedCount = info.count
+                        dlg?.setContent(info, authenticated && paired)
+                    }
+                }
+                is RequestOutcome.Failure -> {
+                    if (!retried && outcome.reason != RequestOutcome.FailureReason.DISCONNECTED) {
+                        requestManageInfo(retried = true)
+                    } else {
+                        dlg?.setError("读取失败：${failureText(outcome.reason)}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveModuleBleName(name: String) {
+        if (destroyed || bleState != BleState.READY || !manageSupported) return
+        if (!authenticated) {
+            connectionManageDialog?.setError("只读模式下不可修改蓝牙名称，请先配对")
+            return
+        }
+        val payload = try {
+            RequestPayloads.bleName(name)
+        } catch (_: IllegalArgumentException) {
+            connectionManageDialog?.setError("名称格式无效")
+            return
+        }
+        connectionManageDialog?.setBusy(true, "正在保存蓝牙名称…")
+        controller.request(Opcodes.SET_BLE_NAME, payload) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            val dlg = connectionManageDialog
+            when (outcome) {
+                is RequestOutcome.Success -> {
+                    val res = ManageCodec.decodeBleNameResponse(outcome.payload)
+                    if (res == null) {
+                        dlg?.setError("保存蓝牙名称响应异常")
+                    } else if (res.status == ManageStatus.OK) {
+                        toast("蓝牙名称已保存，断开连接后生效")
+                        dlg?.setBusy(true, "蓝牙名称已保存，正在刷新…")
+                        requestManageInfo()
+                    } else {
+                        dlg?.setError(manageStatusText(res.status))
+                    }
+                }
+                is RequestOutcome.Failure ->
+                    dlg?.setError("保存蓝牙名称失败：${failureText(outcome.reason)}")
+            }
+        }
+    }
+
+    private fun confirmDeletePeer(peer: AuthorizedPeer) {
+        if (destroyed || bleState != BleState.READY || !manageSupported) return
+        if (!authenticated) {
+            connectionManageDialog?.setError("只读模式下不可删除单个设备，请先配对或使用全部删除")
+            return
+        }
+        val label = peer.name.ifEmpty { "该设备" }
+        val msg = if (peer.current) {
+            "确定删除本机（$label）在模块上的配对授权吗？\n删除后当前连接将转为只读模式。"
+        } else {
+            "确定删除「$label」在模块上的配对授权吗？"
+        }
+        val spec = RippleChoiceDialog.Spec(
+            title = "删除已配对设备",
+            message = msg,
+            choices = listOf("取消", "确认删除"),
+            defaultChoice = 0,
+            filledChoice = 0,
+            destructiveChoice = 1,
+            backChoice = 0
+        )
+        dismissManageDeleteDialog()
+        val dlg = RippleChoiceDialog(
+            context = this,
+            theme = moduleTheme,
+            spec = spec,
+            onChoice = { index ->
+                dismissManageDeleteDialog()
+                if (index == 1) sendDeletePeer(peer)
+            }
+        )
+        manageDeleteDialog = dlg
+        dlg.show()
+    }
+
+    private fun sendDeletePeer(peer: AuthorizedPeer) {
+        if (destroyed || bleState != BleState.READY || !manageSupported || !authenticated) return
+        val payload = try {
+            RequestPayloads.deletePair(peer.id)
+        } catch (_: IllegalArgumentException) {
+            return
+        }
+        connectionManageDialog?.setBusy(true, "正在删除设备…")
+        controller.request(Opcodes.DELETE_PAIR, payload) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            val dlg = connectionManageDialog
+            when (outcome) {
+                is RequestOutcome.Success -> {
+                    val res = ManageCodec.decodeDeleteResponse(outcome.payload)
+                    if (res == null) {
+                        dlg?.setError("删除设备响应异常")
+                    } else if (res.status == ManageStatus.OK) {
+                        authorizedCount = res.count
+                        val removedLocal = res.localRemoved || peer.current
+                        if (removedLocal) {
+                            clearPairToken(currentDeviceAddress())
+                            handleAuthorizationLost("已删除本机配对")
+                        }
+                        toast(if (removedLocal) "已删除本机配对" else "已删除设备")
+                        dlg?.setBusy(true, "正在刷新…")
+                        requestManageInfo()
+                    } else {
+                        dlg?.setError(manageStatusText(res.status))
+                    }
+                }
+                is RequestOutcome.Failure ->
+                    dlg?.setError("删除设备失败：${failureText(outcome.reason)}")
+            }
+        }
+    }
+
+    private fun confirmClearModuleAuth() {
+        if (destroyed || bleState != BleState.READY || !pairingSupported) return
+        if (clearInFlight) {
+            toast("正在等待模块确认清除配对")
+            return
+        }
+        if (authorizedCount <= 0) {
+            toast("模块暂无已配对手机")
+            return
+        }
+        dismissUnpairedDialog()
+        val spec = RippleChoiceDialog.Spec(
+            title = "全部删除已配对设备",
+            message = "将删除模块上保存的全部 $authorizedCount 台已配对手机。\n清除后其他手机需要重新配对。",
+            choices = listOf("确认清除", "取消"),
+            defaultChoice = 1,
+            filledChoice = 1,
+            destructiveChoice = 0,
+            backChoice = 1
+        )
+        dismissClearConfirmDialog()
+        val dlg = RippleChoiceDialog(
+            context = this,
+            theme = moduleTheme,
+            spec = spec,
+            onChoice = { index ->
+                dismissClearConfirmDialog()
+                if (index == 0) sendClearModuleAuth()
+            }
+        )
+        clearConfirmDialog = dlg
+        dlg.show()
+    }
+
+    private fun sendClearModuleAuth() {
+        if (destroyed || bleState != BleState.READY) return
+        if (!pairingSupported) return
+        unpairedPromptShown = true
+        clearInFlight = true
+        updateConnectionUi()
+        connectionManageDialog?.setBusy(true, "等待模块确认清除配对…")
+        setConnMessage("等待模块确认清除配对…")
+        controller.request(Opcodes.PAIR_CLEAR, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            if (outcome is RequestOutcome.Success) {
+                val st = PairCodec.decode(outcome.payload)
+                when {
+                    st == null -> handleClearFailure("清除配对响应异常")
+                    st.status == PairStatus.OK && st.phase == PairPhase.CLEAR_WAIT -> startClearPolling()
+                    st.status == PairStatus.OK && st.phase == PairPhase.CLEAR_DONE -> onClearDone(st)
+                    st.status == PairStatus.BUSY -> handleClearFailure("模块正忙，请稍后重试")
+                    else -> handleClearFailure("清除配对失败")
+                }
+            } else {
+                handleClearFailure("清除配对失败")
+            }
+        }
+    }
+
+    private val clearPollTask = object : Runnable {
+        override fun run() {
+            val token = clearPollToken
+            if (destroyed || bleState != BleState.READY) return
+            controller.request(Opcodes.PAIR_STATE, RequestPayloads.EMPTY) { outcome ->
+                if (destroyed || bleState != BleState.READY || token != clearPollToken) return@request
+                if (outcome is RequestOutcome.Success) {
+                    val st = PairCodec.decode(outcome.payload)
+                    if (st != null) {
+                        clearPollFailures = 0
+                        when (st.phase) {
+                            PairPhase.CLEAR_DONE -> {
+                                onClearDone(st)
+                                return@request
+                            }
+                            PairPhase.CANCELLED -> {
+                                handleClearFailure("模块已取消清除配对")
+                                return@request
+                            }
+                            PairPhase.TIMEOUT -> {
+                                handleClearFailure("清除配对超时")
+                                return@request
+                            }
+                            PairPhase.CLEAR_WAIT -> {}
+                            else -> {}
+                        }
+                    } else {
+                        clearPollFailures++
+                    }
+                } else {
+                    clearPollFailures++
+                }
+                if (clearPollFailures >= 6) {
+                    handleClearFailure("清除配对状态查询失败")
+                } else {
+                    scheduleClearPoll()
+                }
+            }
+        }
+    }
+
+    private fun startClearPolling() {
+        clearPollToken++
+        clearPollFailures = 0
+        scheduleClearPoll()
+    }
+
+    private fun scheduleClearPoll() {
+        handler.removeCallbacks(clearPollTask)
+        handler.postDelayed(clearPollTask, 300L)
+    }
+
+    private fun cancelClearPolling() {
+        clearPollToken++
+        clearPollFailures = 0
+        handler.removeCallbacks(clearPollTask)
+    }
+
+    private fun handleClearFailure(message: String) {
+        cancelClearPolling()
+        clearInFlight = false
+        setConnMessage(message, error = true)
+        toast(message)
+        connectionManageDialog?.setError(message)
+        if (!destroyed && bleState == BleState.READY && !paired && !readOnlyMode &&
+            connectionManageDialog == null) {
+            unpairedPromptShown = false
+            showUnpairedPrompt(null)
+        }
+        updateConnectionUi()
+    }
+
+    private fun onClearDone(st: PairState) {
+        cancelClearPolling()
+        clearInFlight = false
+        authorizedCount = 0
+        clearPairToken(currentDeviceAddress())
+        if (paired || authenticated) {
+            handleAuthorizationLost("已清除模块配对")
+        } else {
+            readOnlyMode = false
+            authenticated = false
+            paired = false
+            setConnMessage("已清除模块配对")
+        }
+        toast("已清除模块配对")
+        if (!destroyed && bleState == BleState.READY) {
+            unpairedPromptShown = false
+            if (connectionManageDialog != null) {
+                connectionManageDialog?.setBusy(true, "已清除模块配对，正在刷新…")
+                requestManageInfo()
+            } else if (!readOnlyMode) {
+                showUnpairedPrompt(st)
+            }
+        }
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateConnectionUi()
+    }
+
+    private fun confirmUnpair() {
+        if (destroyed || bleState != BleState.READY || !authenticated || !paired) return
+        if (!pairingSupported) return
+        val spec = RippleChoiceDialog.Spec(
+            title = "取消配对",
+            message = "确定取消与当前模块的配对吗？\n模块将移除本机授权，当前连接转为只读模式。",
+            choices = listOf("保留配对", "确认取消配对"),
+            defaultChoice = 0,
+            filledChoice = 0,
+            destructiveChoice = 1,
+            backChoice = 0
+        )
+        dismissUnpairConfirmDialog()
+        val dlg = RippleChoiceDialog(
+            context = this,
+            theme = moduleTheme,
+            spec = spec,
+            onChoice = { index ->
+                dismissUnpairConfirmDialog()
+                if (index == 1) sendUnpairRequest()
+            }
+        )
+        unpairConfirmDialog = dlg
+        dlg.show()
+    }
+
+    private fun sendUnpairRequest() {
+        if (destroyed || bleState != BleState.READY || !authenticated || !paired) return
+        setConnMessage("正在取消配对…")
+        controller.request(Opcodes.PAIR_UNPAIR, RequestPayloads.EMPTY) { outcome ->
+            if (destroyed || bleState != BleState.READY) return@request
+            when (outcome) {
+                is RequestOutcome.Success -> {
+                    val st = PairCodec.decode(outcome.payload)
+                    if (st != null && st.status == PairStatus.OK) {
+                        authorizedCount = st.authorizedCount
+                        clearPairToken(currentDeviceAddress())
+                        handleAuthorizationLost("已取消配对")
+                        unpairedPromptShown = true
+                        toast("已取消配对")
+                    } else {
+                        handleUnpairFailure("取消配对失败")
+                    }
+                }
+                is RequestOutcome.Failure -> handleUnpairFailure("取消配对失败：${failureText(outcome.reason)}")
+            }
+        }
+    }
+
+    private fun handleUnpairFailure(message: String) {
+        setConnMessage(message, error = true)
+        toast(message)
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateConnectionUi()
+    }
+
+    private fun handleAuthorizationLost(message: String) {
+        authenticated = false
+        paired = false
+        readOnlyMode = true
+        if (currentMode == 1) {
+            invalidateFetch()
+            cancelPendingRefetch()
+            clearParamRows()
+            resetUidState()
+            cancelProfileOps(clearStatus = true, resetSlots = true)
+            modelIdOverride = null
+            currentMode = 0
+            engine.setConfigMode(now(), false)
+            paramsLoadedFlag = false
+            awaitingParamsLoaded = false
+            fastPollUntil = 0L
+            reloadRequested = false
+            paramsState = ParamsState.NOT_LOADED
+            loadedRevision = -1L
+            paramsError = null
+            lastLoadFailureAt = 0L
+            paramOverrideText = null
+            paramOverrideIsError = false
+            configOverride = message
+            configOverrideIsError = false
+        }
+        setConnMessage("$message（只读模式）")
+        updateConnectionInfoUi()
+        updateConfigUi()
+        updateParamsStatusUi()
+        updateConnectionUi()
+    }
+
+    private fun dismissUnpairedDialog() {
+        unpairedDialog?.let { runCatching { it.dismiss() } }
+        unpairedDialog = null
+    }
+
+    private fun dismissPairDialog() {
+        pairDialog?.let { runCatching { it.dismiss() } }
+        pairDialog = null
+    }
+
+    private fun dismissUnpairConfirmDialog() {
+        unpairConfirmDialog?.let { runCatching { it.dismiss() } }
+        unpairConfirmDialog = null
+    }
+
+    private fun dismissClearConfirmDialog() {
+        clearConfirmDialog?.let { runCatching { it.dismiss() } }
+        clearConfirmDialog = null
+    }
+
+    private fun cancelPairingUi() {
+        cancelPairPolling()
+        cancelClearPolling()
+        clearInFlight = false
+        manageInfoToken++
+        dismissUnpairedDialog()
+        dismissPairDialog()
+        dismissUnpairConfirmDialog()
+        dismissClearConfirmDialog()
+        dismissManageDeleteDialog()
+        dismissConnectionManageDialog()
     }
 
     private fun setConfigOverride(text: String?, isError: Boolean = false) {
@@ -1317,7 +2332,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             return false
         }
         if (!authenticated) {
-            toast("请先认证")
+            toast(if (readOnlyMode) "只读模式下不可配置，请先断开并配对" else "请先完成配对")
             updateConfigUi()
             return false
         }
@@ -3264,14 +4279,17 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val t = lastTelemetry
         val show = t != null && !stale
         val thresholds = engine.thresholds
+        val rfModeMajor = lastStatus?.moduleFwMajor ?: 0
         if (stale == lastRenderWasStale && t == lastRenderedTelemetry &&
-            thresholds == lastRenderedThresholds) {
+            thresholds == lastRenderedThresholds &&
+            rfModeMajor == lastRenderedRfModeMajor) {
             return
         }
         lastRenderWasStale = stale
         lastRenderedStale = stale
         lastRenderedTelemetry = t
         lastRenderedThresholds = thresholds
+        lastRenderedRfModeMajor = rfModeMajor
 
         // Link
         val linkOk = show && t != null && t.linkValid
@@ -3284,7 +4302,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             downLqBar.setProgress(t.downlinkLq, lqBarColor(t.downlinkLq))
             setMetric(tvSnr, t.uplinkSnr.toString(), true)
             setMetric(tvAntenna, if (t.activeAntenna == 0) "A1" else "A2", true)
-            setMetric(tvRfMode, t.rfMode.toString(), true)
+            setMetric(tvRfMode, RfModeCodec.display(t.rfMode, rfModeMajor), true)
             setMetric(tvTxPower, t.txPower.toString(), true)
             setMetric(tvDownlinkRssi, fmtRssiDbmValue(t.downlinkRssi), true)
             setMetric(tvDownlinkSnr, t.downlinkSnr.toString(), true)
@@ -4249,13 +5267,34 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
         Ui.applyChip(tvBleState, stateText, tone)
 
-        btnScan.text = if (bleState == BleState.SCANNING) "停止" else "扫描"
         val connectedLike = bleState == BleState.CONNECTING || bleState == BleState.DISCOVERING ||
             bleState == BleState.CONFIGURING || bleState == BleState.READY || bleState == BleState.RETRY_WAIT
-        btnConnect.text = if (connectedLike) "断开" else "连接"
-        btnConnect.isEnabled = connectedLike || scanEntries.isNotEmpty()
-        btnAuth.isEnabled = bleState != BleState.UNAVAILABLE
+        if (bleState == BleState.READY) {
+            btnScan.text = "断开"
+            btnScan.isEnabled = true
+            when {
+                authenticated && paired && pairingSupported -> {
+                    btnConnect.text = "取消配对"
+                    btnConnect.isEnabled = true
+                }
+                pairingSupported && !paired -> {
+                    // Read-only / unpaired connection can start pairing directly.
+                    btnConnect.text = "配对"
+                    btnConnect.isEnabled = true
+                }
+                else -> {
+                    btnConnect.text = "取消配对"
+                    btnConnect.isEnabled = false
+                }
+            }
+        } else {
+            btnScan.text = if (bleState == BleState.SCANNING) "停止" else "扫描"
+            btnScan.isEnabled = true
+            btnConnect.text = if (connectedLike) "断开" else "连接"
+            btnConnect.isEnabled = connectedLike || scanEntries.isNotEmpty()
+        }
 
+        btnConnectionManage.isEnabled = bleState == BleState.READY && manageSupported && !clearInFlight
         updateConnectionInfoUi()
         updateConfigUi()
     }
@@ -4277,10 +5316,10 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             else -> Ui.applyChip(tvModeChip, "监控模式", Ui.Tone.OK)
         }
         when {
-            bleState != BleState.READY -> Ui.applyChip(tvAuthChip, "未认证", Ui.Tone.NEUTRAL)
-            authenticated -> Ui.applyChip(tvAuthChip, "已认证", Ui.Tone.OK)
-            lastAuthError != null -> Ui.applyChip(tvAuthChip, lastAuthError!!, Ui.Tone.DANGER)
-            else -> Ui.applyChip(tvAuthChip, "未认证", Ui.Tone.WARN)
+            bleState != BleState.READY -> Ui.applyChip(tvAuthChip, "未配对", Ui.Tone.NEUTRAL)
+            paired && authenticated -> Ui.applyChip(tvAuthChip, "已配对", Ui.Tone.OK)
+            readOnlyMode -> Ui.applyChip(tvAuthChip, "只读", Ui.Tone.INFO)
+            else -> Ui.applyChip(tvAuthChip, "未配对", Ui.Tone.WARN)
         }
         updateFcUi()
     }
@@ -4410,6 +5449,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         private const val FC_RETRY_DELAY_MS = 700L
         private const val PROFILE_APPLY_TIMEOUT_MS = 30_000L
         private const val PROFILE_POLL_MS = 250L
+        private const val PAIR_PREFS_NAME = "elrs_helper_pair_tokens"
     }
 }
 

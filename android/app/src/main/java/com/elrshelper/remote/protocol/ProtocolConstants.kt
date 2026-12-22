@@ -14,8 +14,10 @@ object ProtocolConstants {
     const val CHAR_RESPONSE_UUID = "e1a50004-6c2f-4b7a-9d3e-1a2b3c4d5e6f"
     const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
-    const val DEFAULT_PIN = 123456L
     const val DEFAULT_DEVICE_ID = 0xEE
+    const val PAIR_TOKEN_LEN = 16
+    const val PAIR_MAX_PEERS = 8
+    const val MANAGE_NAME_MAX_BYTES = 24
 
     const val FRAME_VERSION = 1
     const val FRAME_HEADER_SIZE = 5
@@ -25,7 +27,7 @@ object ProtocolConstants {
 
     const val CHUNK_MARKER = 0xA5
     const val CHUNK_HEADER_SIZE = 4
-    const val CHUNK_MAX_DATA = 16 // default / legacy chunk payload
+    const val CHUNK_MAX_DATA = 16 // default chunk payload
     const val CHUNK_MAX_DATA_LARGE = 128 // negotiated large-chunk upper bound
     const val CHUNK_MIN_TOTAL = 4
     const val CHUNK_MAX_TOTAL = CHUNK_HEADER_SIZE + CHUNK_MAX_DATA_LARGE // 132
@@ -46,7 +48,18 @@ object ProtocolConstants {
 object Opcodes {
     const val PING = 0x01
     const val GET_STATUS = 0x02
-    const val AUTH = 0x03
+
+    const val PAIR_STATE = 0x04
+    const val PAIR_REQUEST = 0x05
+    const val PAIR_CONFIRM = 0x06
+    const val PAIR_CANCEL = 0x07
+    const val PAIR_TOKEN_AUTH = 0x08
+    const val PAIR_UNPAIR = 0x09
+    const val PAIR_CLEAR = 0x0A
+    const val GET_THEME = 0x0B
+    const val GET_PAIRS = 0x0C
+    const val DELETE_PAIR = 0x0D
+    const val SET_BLE_NAME = 0x0E
 
     const val ENTER_CONFIG = 0x10
     const val EXIT_CONFIG = 0x11
@@ -70,7 +83,17 @@ object Opcodes {
 
     const val PONG = PING or 0x80
     const val STATUS = GET_STATUS or 0x80
-    const val AUTH_RESP = AUTH or 0x80
+    const val PAIR_STATE_RESP = PAIR_STATE or 0x80
+    const val PAIR_REQUEST_RESP = PAIR_REQUEST or 0x80
+    const val PAIR_CONFIRM_RESP = PAIR_CONFIRM or 0x80
+    const val PAIR_CANCEL_RESP = PAIR_CANCEL or 0x80
+    const val PAIR_TOKEN_AUTH_RESP = PAIR_TOKEN_AUTH or 0x80
+    const val PAIR_UNPAIR_RESP = PAIR_UNPAIR or 0x80
+    const val PAIR_CLEAR_RESP = PAIR_CLEAR or 0x80
+    const val GET_THEME_RESP = GET_THEME or 0x80
+    const val GET_PAIRS_RESP = GET_PAIRS or 0x80
+    const val DELETE_PAIR_RESP = DELETE_PAIR or 0x80
+    const val SET_BLE_NAME_RESP = SET_BLE_NAME or 0x80
     const val CONFIG_ENTER_RESP = ENTER_CONFIG or 0x80
     const val CONFIG_EXIT_RESP = EXIT_CONFIG or 0x80
     const val PARAM_RESP = GET_PARAM or 0x80
@@ -102,4 +125,6 @@ object Capabilities {
     const val LARGE_CHUNKS = 0x40
     const val MODEL_ID_WRITE = 0x80
     const val PROFILES = 0x100
+    const val PAIRING = 0x200
+    const val MANAGE = 0x400
 }

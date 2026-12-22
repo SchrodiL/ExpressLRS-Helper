@@ -51,6 +51,20 @@ void v2_ui_release_background(void);
  */
 void v2_ui_ble_config_notify(bool active);
 
+/* ---- BLE pairing / clear-authorisation prompts (shared with BLE task) ----
+ * The BLE task posts a modal confirm screen and polls for the five-way key
+ * decision. Both functions are thread-safe and never touch UI state directly.
+ * kind: V2_UI_BLE_PROMPT_PAIR (shows code) or V2_UI_BLE_PROMPT_CLEAR (count).
+ */
+#define V2_UI_BLE_PROMPT_PAIR    1
+#define V2_UI_BLE_PROMPT_CLEAR   2
+#define V2_UI_BLE_PROMPT_CONFIRM 1
+#define V2_UI_BLE_PROMPT_CANCEL  2
+bool v2_ui_ble_prompt_show(uint8_t kind, uint32_t session, uint32_t code,
+                           uint8_t count);
+void v2_ui_ble_prompt_close(uint32_t session);
+bool v2_ui_ble_prompt_poll(uint32_t session, uint8_t *decision);
+
 /*
  * Re-resolve the dashboard's name-matched parameters (Rate, Power, Telem, Temp,
  * Dynamic). The device reaches this through the parameter-loaded event; a host

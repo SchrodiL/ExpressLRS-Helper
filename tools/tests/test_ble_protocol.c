@@ -447,7 +447,7 @@ static void test_pong_status(void)
     size_t n = ble_build_pong(&p, buf, sizeof(buf));
     TEST_ASSERT(n == 7);
     TEST_ASSERT(buf[0] == 1 && buf[1] == 1 && buf[2] == 2 && buf[3] == 3);
-    TEST_ASSERT(buf[4] == 0xFF && buf[5] == 0x01 && buf[6] == 1);
+    TEST_ASSERT(buf[4] == 0xFF && buf[5] == 0x07 && buf[6] == 1);
     TEST_ASSERT(ble_build_pong(&p, buf, 6) == 0);
     TEST_ASSERT(ble_build_pong(NULL, buf, sizeof(buf)) == 0);
     ble_pong_payload_t po;
@@ -539,28 +539,8 @@ static void test_pong_status(void)
 static void test_small_payloads(void)
 {
     uint8_t buf[16];
-    uint32_t pin = 0;
     uint8_t st = 0xFF;
-    size_t n = ble_build_auth_request(123456u, buf, sizeof(buf));
-    TEST_ASSERT(n == 4);
-    TEST_ASSERT(buf[0] == 0x40 && buf[1] == 0xE2 && buf[2] == 0x01 && buf[3] == 0x00);
-    TEST_ASSERT(ble_parse_auth_request(buf, 4, &pin));
-    TEST_ASSERT(pin == 123456u);
-    TEST_ASSERT(!ble_parse_auth_request(buf, 3, &pin));
-    TEST_ASSERT(!ble_parse_auth_request(buf, 5, &pin));
-    TEST_ASSERT(!ble_parse_auth_request(NULL, 4, &pin));
-    TEST_ASSERT(!ble_parse_auth_request(buf, 4, NULL));
-    TEST_ASSERT(ble_build_auth_request(1, buf, 3) == 0);
-
-    for (uint8_t s = 0; s <= 2; s++) {
-        TEST_ASSERT(ble_build_auth_response(s, buf, sizeof(buf)) == 1);
-        TEST_ASSERT(buf[0] == s);
-        TEST_ASSERT(ble_parse_auth_response(buf, 1, &st));
-        TEST_ASSERT(st == s);
-    }
-    TEST_ASSERT(ble_build_auth_response(0, buf, 0) == 0);
-    TEST_ASSERT(!ble_parse_auth_response(buf, 0, &st));
-    TEST_ASSERT(!ble_parse_auth_response(buf, 2, &st));
+    size_t n = 0;
 
     for (uint8_t s = 0; s <= 4; s++) {
         TEST_ASSERT(ble_build_config_enter_response(s, buf, sizeof(buf)) == 1);
@@ -1277,7 +1257,229 @@ static void test_profiles(void)
     TEST_ASSERT(BLE_OP_APPLY_PROFILE_RESP == (BLE_OP_APPLY_PROFILE | BLE_OP_RESPONSE_BIT));
     TEST_ASSERT(BLE_OP_PROFILE_STATUS_RESP == (BLE_OP_PROFILE_STATUS | BLE_OP_RESPONSE_BIT));
     TEST_ASSERT((BLE_CAP_ALL & BLE_CAP_PROFILES) != 0);
-    TEST_ASSERT(BLE_CAP_ALL == 0x01FFu);
+    TEST_ASSERT((BLE_CAP_ALL & BLE_CAP_PAIRING) != 0);
+    TEST_ASSERT((BLE_CAP_ALL & BLE_CAP_MANAGE) != 0);
+    TEST_ASSERT(BLE_CAP_ALL == 0x07FFu);
+}
+
+static void test_pairing_theme(void)
+{
+    uint8_t buf[128];
+    ble_pair_payload_t p;
+    memset(&p, 0, sizeof(p));
+    p.status = BLE_PAIR_OK;
+    p.state = BLE_PAIR_STATE_WAIT;
+    p.flags = BLE_PAIR_FLAG_APP_CONFIRMED;
+    p.authorized_count = 3;
+    p.session = 0x12345678u;
+    p.code = 42u;
+    size_t n = ble_build_pair_state(&p, buf, sizeof(buf));
+    TEST_ASSERT(n == BLE_PAIR_PAYLOAD_LEN && n == 28);
+    TEST_ASSERT(buf[0] == BLE_PAIR_OK && buf[1] == BLE_PAIR_STATE_WAIT &&
+                buf[2] == BLE_PAIR_FLAG_APP_CONFIRMED && buf[3] == 3);
+    TEST_ASSERT(buf[4] == 0x78 && buf[5] == 0x56 && buf[6] == 0x34 && buf[7] == 0x12);
+    TEST_ASSERT(buf[8] == 42 && buf[9] == 0 && buf[10] == 0 && buf[11] == 0);
+    ble_pair_payload_t out;
+    TEST_ASSERT(ble_parse_pair_state(buf, n, &out));
+    TEST_ASSERT(out.status == BLE_PAIR_OK && out.state == BLE_PAIR_STATE_WAIT &&
+                out.flags == BLE_PAIR_FLAG_APP_CONFIRMED && out.authorized_count == 3 &&
+                out.session == 0x12345678u && out.code == 42u);
+
+    /* Token round-trip and validation limits. */
+    for (size_t i = 0; i < BLE_PAIR_TOKEN_LEN; i++) {
+        p.token[i] = (uint8_t)(0xA0 + i);
+    }
+    p.flags = BLE_PAIR_FLAG_TOKEN_VALID;
+    p.state = BLE_PAIR_STATE_PAIRED;
+    p.code = 999999u;
+    p.authorized_count = BLE_AUTH_MAX_PEERS;
+    n = ble_build_pair_state(&p, buf, sizeof(buf));
+    TEST_ASSERT(n == BLE_PAIR_PAYLOAD_LEN);
+    TEST_ASSERT(ble_parse_pair_state(buf, n, &out));
+    TEST_ASSERT(out.state == BLE_PAIR_STATE_PAIRED && out.code == 999999u &&
+                out.authorized_count == BLE_AUTH_MAX_PEERS &&
+                memcmp(out.token, p.token, BLE_PAIR_TOKEN_LEN) == 0);
+    TEST_ASSERT(ble_build_pair_state(&p, buf, n - 1) == 0);
+    p.code = BLE_PAIR_CODE_MAX + 1;
+    TEST_ASSERT(ble_build_pair_state(&p, buf, sizeof(buf)) == 0);
+    p.code = 0;
+    p.authorized_count = BLE_AUTH_MAX_PEERS + 1;
+    TEST_ASSERT(ble_build_pair_state(&p, buf, sizeof(buf)) == 0);
+    p.authorized_count = 0;
+    p.state = BLE_PAIR_STATE_FULL + 1;
+    TEST_ASSERT(ble_build_pair_state(&p, buf, sizeof(buf)) == 0);
+    p.state = BLE_PAIR_STATE_IDLE;
+    p.status = BLE_PAIR_NO_SESSION + 1;
+    TEST_ASSERT(ble_build_pair_state(&p, buf, sizeof(buf)) == 0);
+    TEST_ASSERT(!ble_parse_pair_state(NULL, BLE_PAIR_PAYLOAD_LEN, &out));
+    TEST_ASSERT(!ble_parse_pair_state(buf, 27, &out));
+
+    /* Session / token requests. */
+    n = ble_build_pair_session_request(0xDEADBEEFu, buf, sizeof(buf));
+    TEST_ASSERT(n == 4 && buf[0] == 0xEF && buf[3] == 0xDE);
+    uint32_t session = 0;
+    TEST_ASSERT(ble_parse_pair_session_request(buf, 4, &session) && session == 0xDEADBEEFu);
+    TEST_ASSERT(!ble_parse_pair_session_request(buf, 3, &session));
+    TEST_ASSERT(ble_build_pair_session_request(1, buf, 3) == 0);
+    uint8_t token[BLE_PAIR_TOKEN_LEN];
+    for (size_t i = 0; i < BLE_PAIR_TOKEN_LEN; i++) token[i] = (uint8_t)(i * 7u + 1u);
+    n = ble_build_pair_token_request(token, buf, sizeof(buf));
+    TEST_ASSERT(n == BLE_PAIR_TOKEN_LEN && memcmp(buf, token, BLE_PAIR_TOKEN_LEN) == 0);
+    uint8_t parsed[BLE_PAIR_TOKEN_LEN];
+    TEST_ASSERT(ble_parse_pair_token_request(buf, BLE_PAIR_TOKEN_LEN, parsed) &&
+                memcmp(parsed, token, BLE_PAIR_TOKEN_LEN) == 0);
+    TEST_ASSERT(!ble_parse_pair_token_request(buf, 15, parsed));
+
+    /* Theme payload: six RGB565 colours + style/motion. */
+    ble_theme_payload_t t;
+    memset(&t, 0, sizeof(t));
+    t.bg = 0x0000; t.panel = 0x18C5; t.accent = 0xFC03;
+    t.alert = 0xF800; t.text = 0xEF7D; t.text_dim = 0x8410;
+    t.ui_style = 1; t.anim_speed = 125; t.anim_curve = 3;
+    n = ble_build_theme(&t, buf, sizeof(buf));
+    TEST_ASSERT(n == BLE_THEME_PAYLOAD_LEN && n == 16);
+    ble_theme_payload_t tout;
+    TEST_ASSERT(ble_parse_theme(buf, n, &tout));
+    TEST_ASSERT(tout.bg == 0 && tout.panel == 0x18C5 && tout.accent == 0xFC03 &&
+                tout.alert == 0xF800 && tout.text == 0xEF7D && tout.text_dim == 0x8410 &&
+                tout.ui_style == 1 && tout.anim_speed == 125 && tout.anim_curve == 3);
+    TEST_ASSERT(!ble_parse_theme(buf, 15, &tout));
+    buf[12] = 2;
+    TEST_ASSERT(!ble_parse_theme(buf, 16, &tout));
+    buf[12] = 1;
+    buf[13] = 24;
+    TEST_ASSERT(!ble_parse_theme(buf, 16, &tout));
+    buf[13] = 251;
+    TEST_ASSERT(!ble_parse_theme(buf, 16, &tout));
+    buf[13] = 100;
+    buf[14] = 5;
+    TEST_ASSERT(!ble_parse_theme(buf, 16, &tout));
+
+    TEST_ASSERT(BLE_OP_PAIR_STATE_RESP == (BLE_OP_PAIR_STATE | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_PAIR_REQUEST_RESP == (BLE_OP_PAIR_REQUEST | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_PAIR_CONFIRM_RESP == (BLE_OP_PAIR_CONFIRM | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_PAIR_CANCEL_RESP == (BLE_OP_PAIR_CANCEL | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_PAIR_TOKEN_AUTH_RESP == (BLE_OP_PAIR_TOKEN_AUTH | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_PAIR_UNPAIR_RESP == (BLE_OP_PAIR_UNPAIR | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_PAIR_CLEAR_RESP == (BLE_OP_PAIR_CLEAR | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_GET_THEME_RESP == (BLE_OP_GET_THEME | BLE_OP_RESPONSE_BIT));
+}
+
+static void test_management_codecs(void)
+{
+    uint8_t buf[300];
+    uint8_t token[BLE_PAIR_TOKEN_LEN];
+    for (size_t i = 0; i < BLE_PAIR_TOKEN_LEN; i++) token[i] = (uint8_t)i;
+    TEST_ASSERT(ble_token_id(token) == 0xC8FFF215u);
+
+    /* Pair request with optional client label. */
+    const uint8_t cname[] = "Pixel 9";
+    size_t n = ble_build_pair_request_name(cname, 7, buf, sizeof(buf));
+    TEST_ASSERT(n == 8 && buf[0] == 7 && memcmp(&buf[1], cname, 7) == 0);
+    uint8_t parsed_name[BLE_CLIENT_NAME_MAX];
+    uint8_t parsed_len = 0xFF;
+    TEST_ASSERT(ble_parse_pair_request_name(buf, n, parsed_name, &parsed_len));
+    TEST_ASSERT(parsed_len == 7 && memcmp(parsed_name, cname, 7) == 0);
+    TEST_ASSERT(!ble_parse_pair_request_name(NULL, 0, parsed_name, &parsed_len));
+    TEST_ASSERT(!ble_parse_pair_request_name(buf, 0, parsed_name, &parsed_len));
+    buf[0] = 0;
+    TEST_ASSERT(!ble_parse_pair_request_name(buf, 1, parsed_name, &parsed_len));
+    TEST_ASSERT(!ble_parse_pair_request_name(buf, 7, parsed_name, &parsed_len));
+    uint8_t long_name[BLE_CLIENT_NAME_MAX + 1];
+    memset(long_name, 'A', sizeof(long_name));
+    TEST_ASSERT(ble_build_pair_request_name(long_name, BLE_CLIENT_NAME_MAX + 1,
+                                            buf, sizeof(buf)) == 0);
+    TEST_ASSERT(ble_build_pair_request_name(long_name, BLE_CLIENT_NAME_MAX + 1,
+                                            buf, BLE_CLIENT_NAME_MAX + 1) == 0);
+
+    /* Pairs response: ble name, entries, current marker and IDs. */
+    ble_pairs_payload_t pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.status = BLE_MANAGE_OK;
+    pp.count = 2;
+    pp.current_index = 1;
+    const char ble_name[] = "ELRS-Helper-1234";
+    pp.name_len = (uint8_t)strlen(ble_name);
+    memcpy(pp.name, ble_name, pp.name_len);
+    pp.peers[0].flags = 0;
+    pp.peers[0].id = 0x11223344u;
+    pp.peers[0].name_len = 7;
+    memcpy(pp.peers[0].name, "Pixel 9", 7);
+    pp.peers[1].flags = BLE_PEER_FLAG_CURRENT;
+    pp.peers[1].id = 0xC8FFF215u;
+    pp.peers[1].name_len = 0;
+    n = ble_build_pairs_response(&pp, buf, sizeof(buf));
+    TEST_ASSERT(n == 4 + 16 + (6 + 7) + 6);
+    TEST_ASSERT(buf[0] == BLE_MANAGE_OK && buf[1] == 2 && buf[2] == 1 && buf[3] == 16);
+    ble_pairs_payload_t po;
+    TEST_ASSERT(ble_parse_pairs_response(buf, n, &po));
+    TEST_ASSERT(po.status == BLE_MANAGE_OK && po.count == 2 && po.current_index == 1 &&
+                po.name_len == 16 && memcmp(po.name, ble_name, 16) == 0);
+    TEST_ASSERT(po.peers[0].id == 0x11223344u && po.peers[0].name_len == 7 &&
+                memcmp(po.peers[0].name, "Pixel 9", 7) == 0);
+    TEST_ASSERT(po.peers[1].id == 0xC8FFF215u &&
+                po.peers[1].flags == BLE_PEER_FLAG_CURRENT && po.peers[1].name_len == 0);
+    TEST_ASSERT(!ble_parse_pairs_response(buf, n - 1, &po));
+    TEST_ASSERT(!ble_parse_pairs_response(NULL, n, &po));
+    buf[n] = 0;
+    TEST_ASSERT(!ble_parse_pairs_response(buf, n + 1, &po));
+    buf[n] = 0;
+    ble_pairs_payload_t bad = pp;
+    bad.current_index = 0;
+    TEST_ASSERT(ble_build_pairs_response(&bad, buf, sizeof(buf)) == 0);
+    bad = pp;
+    bad.count = BLE_AUTH_MAX_PEERS + 1;
+    bad.current_index = 0xFF;
+    bad.peers[0].flags = 0;
+    bad.peers[1].flags = 0;
+    TEST_ASSERT(ble_build_pairs_response(&bad, buf, sizeof(buf)) == 0);
+    bad = pp;
+    bad.count = 0;
+    bad.current_index = 0xFF;
+    bad.peers[0].flags = 0;
+    TEST_ASSERT(ble_build_pairs_response(&bad, buf, sizeof(buf)) > 0);
+    bad.current_index = 0;
+    TEST_ASSERT(ble_build_pairs_response(&bad, buf, sizeof(buf)) == 0);
+
+    /* Single delete request + response. */
+    n = ble_build_delete_pair_request(0xA1B2C3D4u, buf, sizeof(buf));
+    TEST_ASSERT(n == 4 && buf[0] == 0xD4 && buf[3] == 0xA1);
+    uint32_t id = 0;
+    TEST_ASSERT(ble_parse_delete_pair_request(buf, 4, &id) && id == 0xA1B2C3D4u);
+    TEST_ASSERT(!ble_parse_delete_pair_request(buf, 3, &id));
+    n = ble_build_delete_pair_response(BLE_MANAGE_OK, 1, BLE_DELETE_FLAG_LOCAL_REMOVED,
+                                       buf, sizeof(buf));
+    TEST_ASSERT(n == BLE_DELETE_RSP_LEN && buf[0] == BLE_MANAGE_OK && buf[1] == 1 &&
+                buf[2] == BLE_DELETE_FLAG_LOCAL_REMOVED);
+    uint8_t status = 0xFF, count = 0xFF, flags = 0xFF;
+    TEST_ASSERT(ble_parse_delete_pair_response(buf, n, &status, &count, &flags) &&
+                status == BLE_MANAGE_OK && count == 1 &&
+                flags == BLE_DELETE_FLAG_LOCAL_REMOVED);
+    TEST_ASSERT(!ble_parse_delete_pair_response(buf, 2, &status, &count, &flags));
+    buf[2] = 0x02;
+    TEST_ASSERT(!ble_parse_delete_pair_response(buf, 3, &status, &count, &flags));
+
+    /* BLE name request/response. */
+    n = ble_build_ble_name_response(BLE_MANAGE_OK, (const uint8_t *)ble_name, 16,
+                                    buf, sizeof(buf));
+    TEST_ASSERT(n == 18 && buf[0] == BLE_MANAGE_OK && buf[1] == 16);
+    uint8_t out_name[BLE_BLE_NAME_MAX];
+    uint8_t out_len = 0;
+    TEST_ASSERT(ble_parse_ble_name_response(buf, n, &status, out_name, &out_len) &&
+                status == BLE_MANAGE_OK && out_len == 16 &&
+                memcmp(out_name, ble_name, 16) == 0);
+    TEST_ASSERT(!ble_parse_ble_name_response(buf, n - 1, &status, out_name, &out_len));
+    TEST_ASSERT(ble_build_ble_name_response(BLE_MANAGE_FAILED, NULL, 0,
+                                            buf, sizeof(buf)) == 2);
+    TEST_ASSERT(ble_parse_ble_name_response(buf, 2, &status, out_name, &out_len) &&
+                status == BLE_MANAGE_FAILED && out_len == 0);
+    TEST_ASSERT(ble_build_ble_name_response(BLE_MANAGE_BAD_ARGS,
+                                            (const uint8_t *)ble_name, 25,
+                                            buf, sizeof(buf)) == 0);
+
+    TEST_ASSERT(BLE_OP_GET_PAIRS_RESP == (BLE_OP_GET_PAIRS | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_DELETE_PAIR_RESP == (BLE_OP_DELETE_PAIR | BLE_OP_RESPONSE_BIT));
+    TEST_ASSERT(BLE_OP_SET_BLE_NAME_RESP == (BLE_OP_SET_BLE_NAME | BLE_OP_RESPONSE_BIT));
 }
 
 void test_ble_protocol(void)
@@ -1292,4 +1494,6 @@ void test_ble_protocol(void)
     test_telemetry();
     test_fc_codecs();
     test_profiles();
+    test_pairing_theme();
+    test_management_codecs();
 }

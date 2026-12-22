@@ -468,32 +468,375 @@ bool ble_parse_status(const uint8_t *payload, size_t len, ble_status_payload_t *
     return true;
 }
 
-size_t ble_build_auth_request(uint32_t pin, uint8_t *out, size_t cap)
+/* ------------------------------------------------------------------------- */
+/* Pairing / authorisation (0x04..0x0A) and theme (0x0B)                     */
+/* ------------------------------------------------------------------------- */
+
+size_t ble_build_pair_state(const ble_pair_payload_t *p, uint8_t *out, size_t cap)
+{
+    if (!p || !out || cap < BLE_PAIR_PAYLOAD_LEN) {
+        return 0;
+    }
+    if (p->status > BLE_PAIR_NO_SESSION ||
+        p->state > BLE_PAIR_STATE_FULL ||
+        p->authorized_count > BLE_AUTH_MAX_PEERS ||
+        p->code > BLE_PAIR_CODE_MAX) {
+        return 0;
+    }
+    out[0] = p->status;
+    out[1] = p->state;
+    out[2] = p->flags;
+    out[3] = p->authorized_count;
+    wr_u32(&out[4], p->session);
+    wr_u32(&out[8], p->code);
+    memcpy(&out[12], p->token, BLE_PAIR_TOKEN_LEN);
+    return BLE_PAIR_PAYLOAD_LEN;
+}
+
+bool ble_parse_pair_state(const uint8_t *payload, size_t len, ble_pair_payload_t *out)
+{
+    if (!payload || !out || len != BLE_PAIR_PAYLOAD_LEN) {
+        return false;
+    }
+    if (payload[0] > BLE_PAIR_NO_SESSION ||
+        payload[1] > BLE_PAIR_STATE_FULL ||
+        payload[3] > BLE_AUTH_MAX_PEERS) {
+        return false;
+    }
+    const uint32_t code = rd_u32(&payload[8]);
+    if (code > BLE_PAIR_CODE_MAX) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->status = payload[0];
+    out->state = payload[1];
+    out->flags = payload[2];
+    out->authorized_count = payload[3];
+    out->session = rd_u32(&payload[4]);
+    out->code = code;
+    memcpy(out->token, &payload[12], BLE_PAIR_TOKEN_LEN);
+    return true;
+}
+
+size_t ble_build_pair_token_request(const uint8_t token[BLE_PAIR_TOKEN_LEN],
+                                    uint8_t *out, size_t cap)
+{
+    if (!token || !out || cap < BLE_PAIR_TOKEN_LEN) {
+        return 0;
+    }
+    memcpy(out, token, BLE_PAIR_TOKEN_LEN);
+    return BLE_PAIR_TOKEN_LEN;
+}
+
+bool ble_parse_pair_token_request(const uint8_t *payload, size_t len,
+                                  uint8_t token_out[BLE_PAIR_TOKEN_LEN])
+{
+    if (!payload || !token_out || len != BLE_PAIR_TOKEN_LEN) {
+        return false;
+    }
+    memcpy(token_out, payload, BLE_PAIR_TOKEN_LEN);
+    return true;
+}
+
+size_t ble_build_pair_session_request(uint32_t session, uint8_t *out, size_t cap)
 {
     if (!out || cap < 4) {
         return 0;
     }
-    wr_u32(out, pin);
+    wr_u32(out, session);
     return 4;
 }
 
-bool ble_parse_auth_request(const uint8_t *payload, size_t len, uint32_t *pin_out)
+bool ble_parse_pair_session_request(const uint8_t *payload, size_t len,
+                                    uint32_t *session_out)
 {
-    if (!payload || !pin_out || len != 4) {
+    if (!payload || !session_out || len != 4) {
         return false;
     }
-    *pin_out = rd_u32(payload);
+    *session_out = rd_u32(payload);
     return true;
 }
 
-size_t ble_build_auth_response(uint8_t status, uint8_t *out, size_t cap)
+uint32_t ble_token_id(const uint8_t token[BLE_PAIR_TOKEN_LEN])
 {
-    return build_u8(status, out, cap);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < BLE_PAIR_TOKEN_LEN; i++) {
+        h ^= token[i];
+        h *= 16777619u;
+    }
+    return h;
 }
 
-bool ble_parse_auth_response(const uint8_t *payload, size_t len, uint8_t *status_out)
+size_t ble_build_pair_request_name(const uint8_t *name, uint8_t name_len,
+                                   uint8_t *out, size_t cap)
 {
-    return parse_u8(payload, len, status_out);
+    if (!name || !out || name_len == 0 || name_len > BLE_CLIENT_NAME_MAX ||
+        cap < (size_t)name_len + 1u) {
+        return 0;
+    }
+    out[0] = name_len;
+    memcpy(&out[1], name, name_len);
+    return (size_t)name_len + 1u;
+}
+
+bool ble_parse_pair_request_name(const uint8_t *payload, size_t len,
+                                 uint8_t *name_out, uint8_t *name_len_out)
+{
+    if (!name_out || !name_len_out) {
+        return false;
+    }
+    if (!payload || len == 0 || len > (size_t)BLE_CLIENT_NAME_MAX + 1u) {
+        return false;
+    }
+    const uint8_t name_len = payload[0];
+    if (name_len == 0 || name_len > BLE_CLIENT_NAME_MAX ||
+        len != (size_t)name_len + 1u) {
+        return false;
+    }
+    memcpy(name_out, &payload[1], name_len);
+    *name_len_out = name_len;
+    return true;
+}
+
+static bool pairs_payload_valid(const ble_pairs_payload_t *p)
+{
+    if (!p || p->status > BLE_MANAGE_FAILED ||
+        p->count > BLE_AUTH_MAX_PEERS ||
+        p->name_len > BLE_BLE_NAME_MAX) {
+        return false;
+    }
+    if (p->count == 0) {
+        if (p->current_index != 0xFF) {
+            return false;
+        }
+    } else if (p->current_index != 0xFF && p->current_index >= p->count) {
+        return false;
+    }
+    int marked = -1;
+    for (uint8_t i = 0; i < p->count; i++) {
+        const ble_peer_entry_t *e = &p->peers[i];
+        if (e->name_len > BLE_PEER_NAME_MAX ||
+            (e->flags & (uint8_t)~BLE_PEER_FLAG_CURRENT) != 0) {
+            return false;
+        }
+        if ((e->flags & BLE_PEER_FLAG_CURRENT) != 0) {
+            if (marked >= 0) {
+                return false;
+            }
+            marked = (int)i;
+        }
+    }
+    if (p->current_index == 0xFF) {
+        return marked < 0;
+    }
+    return marked == (int)p->current_index;
+}
+
+size_t ble_build_delete_pair_request(uint32_t id, uint8_t *out, size_t cap)
+{
+    if (!out || cap < 4u) {
+        return 0;
+    }
+    wr_u32(out, id);
+    return 4u;
+}
+
+bool ble_parse_delete_pair_request(const uint8_t *payload, size_t len,
+                                   uint32_t *id_out)
+{
+    if (!payload || !id_out || len != 4u) {
+        return false;
+    }
+    *id_out = rd_u32(payload);
+    return true;
+}
+
+size_t ble_build_pairs_response(const ble_pairs_payload_t *p, uint8_t *out, size_t cap)
+{
+    if (!out || !pairs_payload_valid(p)) {
+        return 0;
+    }
+    size_t need = 4u + p->name_len;
+    for (uint8_t i = 0; i < p->count; i++) {
+        need += 6u + p->peers[i].name_len;
+    }
+    if (cap < need) {
+        return 0;
+    }
+    size_t off = 0;
+    out[off++] = p->status;
+    out[off++] = p->count;
+    out[off++] = p->current_index;
+    out[off++] = p->name_len;
+    if (p->name_len > 0) {
+        memcpy(&out[off], p->name, p->name_len);
+        off += p->name_len;
+    }
+    for (uint8_t i = 0; i < p->count; i++) {
+        const ble_peer_entry_t *e = &p->peers[i];
+        out[off++] = e->flags;
+        wr_u32(&out[off], e->id);
+        off += 4;
+        out[off++] = e->name_len;
+        if (e->name_len > 0) {
+            memcpy(&out[off], e->name, e->name_len);
+            off += e->name_len;
+        }
+    }
+    return off;
+}
+
+bool ble_parse_pairs_response(const uint8_t *payload, size_t len,
+                              ble_pairs_payload_t *out)
+{
+    if (!payload || !out || len < 4u) {
+        return false;
+    }
+    ble_pairs_payload_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.status = payload[0];
+    tmp.count = payload[1];
+    tmp.current_index = payload[2];
+    tmp.name_len = payload[3];
+    if (tmp.count > BLE_AUTH_MAX_PEERS || tmp.name_len > BLE_BLE_NAME_MAX) {
+        return false;
+    }
+    size_t off = 4u;
+    if (len < off + tmp.name_len) {
+        return false;
+    }
+    memcpy(tmp.name, &payload[off], tmp.name_len);
+    off += tmp.name_len;
+    for (uint8_t i = 0; i < tmp.count; i++) {
+        if (len < off + 6u) {
+            return false;
+        }
+        ble_peer_entry_t *e = &tmp.peers[i];
+        e->flags = payload[off];
+        e->id = rd_u32(&payload[off + 1]);
+        e->name_len = payload[off + 5];
+        off += 6u;
+        if (e->name_len > BLE_PEER_NAME_MAX || len < off + e->name_len) {
+            return false;
+        }
+        memcpy(e->name, &payload[off], e->name_len);
+        off += e->name_len;
+    }
+    if (off != len || !pairs_payload_valid(&tmp)) {
+        return false;
+    }
+    *out = tmp;
+    return true;
+}
+
+size_t ble_build_delete_pair_response(uint8_t status, uint8_t count, uint8_t flags,
+                                      uint8_t *out, size_t cap)
+{
+    if (!out || cap < BLE_DELETE_RSP_LEN || status > BLE_MANAGE_FAILED ||
+        count > BLE_AUTH_MAX_PEERS ||
+        (flags & (uint8_t)~BLE_DELETE_FLAG_LOCAL_REMOVED) != 0) {
+        return 0;
+    }
+    out[0] = status;
+    out[1] = count;
+    out[2] = flags;
+    return BLE_DELETE_RSP_LEN;
+}
+
+bool ble_parse_delete_pair_response(const uint8_t *payload, size_t len,
+                                    uint8_t *status_out, uint8_t *count_out,
+                                    uint8_t *flags_out)
+{
+    if (!payload || !status_out || !count_out || !flags_out ||
+        len != BLE_DELETE_RSP_LEN) {
+        return false;
+    }
+    if (payload[0] > BLE_MANAGE_FAILED || payload[1] > BLE_AUTH_MAX_PEERS ||
+        (payload[2] & (uint8_t)~BLE_DELETE_FLAG_LOCAL_REMOVED) != 0) {
+        return false;
+    }
+    *status_out = payload[0];
+    *count_out = payload[1];
+    *flags_out = payload[2];
+    return true;
+}
+
+size_t ble_build_ble_name_response(uint8_t status, const uint8_t *name,
+                                   uint8_t name_len, uint8_t *out, size_t cap)
+{
+    if (!out || status > BLE_MANAGE_FAILED || name_len > BLE_BLE_NAME_MAX ||
+        cap < (size_t)BLE_NAME_RSP_HEADER_LEN + name_len ||
+        (name_len > 0 && !name)) {
+        return 0;
+    }
+    out[0] = status;
+    out[1] = name_len;
+    if (name_len > 0) {
+        memcpy(&out[2], name, name_len);
+    }
+    return (size_t)BLE_NAME_RSP_HEADER_LEN + name_len;
+}
+
+bool ble_parse_ble_name_response(const uint8_t *payload, size_t len,
+                                 uint8_t *status_out, uint8_t *name_out,
+                                 uint8_t *name_len_out)
+{
+    if (!payload || !status_out || !name_out || !name_len_out ||
+        len < BLE_NAME_RSP_HEADER_LEN) {
+        return false;
+    }
+    const uint8_t status = payload[0];
+    const uint8_t name_len = payload[1];
+    if (status > BLE_MANAGE_FAILED || name_len > BLE_BLE_NAME_MAX ||
+        len != (size_t)BLE_NAME_RSP_HEADER_LEN + name_len) {
+        return false;
+    }
+    *status_out = status;
+    *name_len_out = name_len;
+    if (name_len > 0) {
+        memcpy(name_out, &payload[2], name_len);
+    }
+    return true;
+}
+
+size_t ble_build_theme(const ble_theme_payload_t *t, uint8_t *out, size_t cap)
+{
+    if (!t || !out || cap < BLE_THEME_PAYLOAD_LEN) {
+        return 0;
+    }
+    wr_u16(&out[0], t->bg);
+    wr_u16(&out[2], t->panel);
+    wr_u16(&out[4], t->accent);
+    wr_u16(&out[6], t->alert);
+    wr_u16(&out[8], t->text);
+    wr_u16(&out[10], t->text_dim);
+    out[12] = t->ui_style;
+    out[13] = t->anim_speed;
+    out[14] = t->anim_curve;
+    out[15] = 0;
+    return BLE_THEME_PAYLOAD_LEN;
+}
+
+bool ble_parse_theme(const uint8_t *payload, size_t len, ble_theme_payload_t *out)
+{
+    if (!payload || !out || len != BLE_THEME_PAYLOAD_LEN) {
+        return false;
+    }
+    if (payload[12] > 1u || payload[13] < 25u || payload[13] > 250u ||
+        payload[14] > 4u) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->bg = rd_u16(&payload[0]);
+    out->panel = rd_u16(&payload[2]);
+    out->accent = rd_u16(&payload[4]);
+    out->alert = rd_u16(&payload[6]);
+    out->text = rd_u16(&payload[8]);
+    out->text_dim = rd_u16(&payload[10]);
+    out->ui_style = payload[12];
+    out->anim_speed = payload[13];
+    out->anim_curve = payload[14];
+    return true;
 }
 
 size_t ble_build_config_enter_response(uint8_t status, uint8_t *out, size_t cap)

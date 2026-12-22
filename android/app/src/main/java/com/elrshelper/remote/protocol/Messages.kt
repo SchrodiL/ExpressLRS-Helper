@@ -20,6 +20,8 @@ data class Pong(
     val supportsLargeChunks: Boolean get() = (capabilities and Capabilities.LARGE_CHUNKS) != 0
     val supportsModelIdWrite: Boolean get() = (capabilities and Capabilities.MODEL_ID_WRITE) != 0
     val supportsProfiles: Boolean get() = (capabilities and Capabilities.PROFILES) != 0
+    val supportsPairing: Boolean get() = (capabilities and Capabilities.PAIRING) != 0
+    val supportsManagement: Boolean get() = (capabilities and Capabilities.MANAGE) != 0
 }
 
 object PongCodec {
@@ -88,14 +90,6 @@ object StatusCodec {
             moduleName = String(payload, 16, nameLen, Charsets.UTF_8),
             statusMessage = String(payload, 17 + nameLen, msgLen, Charsets.UTF_8)
         )
-    }
-}
-
-enum class AuthStatus(val code: Int) {
-    OK(0), BAD_PIN(1), LOCKED(2);
-
-    companion object {
-        fun fromCode(code: Int): AuthStatus? = entries.firstOrNull { it.code == code }
     }
 }
 
@@ -195,11 +189,10 @@ object ModelIdCodec {
         StatusByteCodec.firstByte(payload)?.let { ModelIdStatus.fromCode(it) }
 }
 
-/** Single-status-byte response decoders shared by AUTH/CONFIG/WRITE/RELOAD responses. */
+/** Single-status-byte response decoders shared by CONFIG/WRITE/RELOAD responses. */
 object StatusByteCodec {
     fun firstByte(payload: ByteArray): Int? = if (payload.isEmpty()) null else Le.u8(payload, 0)
 
-    fun auth(payload: ByteArray): AuthStatus? = firstByte(payload)?.let { AuthStatus.fromCode(it) }
     fun enterConfig(payload: ByteArray): EnterConfigStatus? =
         firstByte(payload)?.let { EnterConfigStatus.fromCode(it) }
     fun exitConfig(payload: ByteArray): ExitConfigStatus? =
@@ -210,12 +203,47 @@ object StatusByteCodec {
 
 /** Request payload builders. */
 object RequestPayloads {
-    /** AUTH payload: u32 little-endian PIN. */
-    fun auth(pin: Long): ByteArray {
-        require(pin in 0L..0xFFFFFFFFL) { "PIN out of range: $pin" }
+    /** Pairing confirmation/cancel payload: session id u32 LE. */
+    fun pairSession(session: Long): ByteArray {
+        require(session in 0L..0xFFFFFFFFL) { "session out of range: $session" }
         val out = ByteArray(4)
-        Le.putU32(out, 0, pin)
+        Le.putU32(out, 0, session)
         return out
+    }
+
+    /** Saved-phone token payload: exactly 16 bytes. */
+    fun pairToken(token: ByteArray): ByteArray {
+        require(token.size == ProtocolConstants.PAIR_TOKEN_LEN) { "token must be 16 bytes" }
+        return token.copyOf()
+    }
+
+    /** PAIR_REQUEST payload: [len u8][UTF-8 client label], 1..24 bytes. */
+    fun pairRequest(clientName: String): ByteArray {
+        val bytes = clientName.trim().toByteArray(Charsets.UTF_8)
+        require(bytes.size in 1..ProtocolConstants.MANAGE_NAME_MAX_BYTES) {
+            "client name must be 1..${ProtocolConstants.MANAGE_NAME_MAX_BYTES} bytes"
+        }
+        return ByteArray(1 + bytes.size).also {
+            it[0] = bytes.size.toByte()
+            bytes.copyInto(it, 1)
+        }
+    }
+
+    /** DELETE_PAIR payload: u32 LE token fingerprint. */
+    fun deletePair(id: Long): ByteArray {
+        require(id in 0L..0xFFFFFFFFL) { "id out of range: $id" }
+        val out = ByteArray(4)
+        Le.putU32(out, 0, id)
+        return out
+    }
+
+    /** SET_BLE_NAME payload: UTF-8 name bytes (1..24). */
+    fun bleName(name: String): ByteArray {
+        val bytes = name.toByteArray(Charsets.UTF_8)
+        require(bytes.size in 1..ProtocolConstants.MANAGE_NAME_MAX_BYTES) {
+            "name must be 1..${ProtocolConstants.MANAGE_NAME_MAX_BYTES} bytes"
+        }
+        return bytes
     }
 
     fun getParam(deviceId: Int, fieldId: Int): ByteArray = ParamCodec.getParamPayload(deviceId, fieldId)

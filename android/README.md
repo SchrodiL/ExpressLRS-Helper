@@ -11,17 +11,18 @@
 ## 1. 已实现功能
 
 1. **连接与状态**
-   - 扫描名称 `ELRS-Helper` 或广播完整 128-bit 服务 UUID 的设备；首次启动在有权限且蓝牙开启时自动扫描，扫描 12 秒后自动停止。
+   - 扫描名称以 `ELRS-Helper` 开头（默认是 `ELRS-Helper-XXXX`，模块首次启动生成随机 4 位后缀并保存，也支持自定义名称）或广播完整 128-bit 服务 UUID 的设备，列表中显示设备广播的实际名称；首次启动在有权限且蓝牙开启时自动扫描，扫描 12 秒后自动停止。
    - 发现设备后 1.1 秒自动连接信号最强者；也可在设备下拉列表中选择后手动“连接”。
-   - 连接流程：`connectGatt(TRANSPORT_LE)` → 发现服务（完整 UUID）→ 依次启用 Response / Telemetry 通知（CCCD `0x2902` = `01 00`）→ 请求 MTU 247（失败则退回默认 23）→ READY。默认按 16 字节数据分片；若 PONG 能力位 bit6 表明固件支持大分片，连接后自动用 1 字节 `PING` 协商 `min(128, MTU-7)` 字节数据分片（按当前连接重置，失败保持 16 字节兼容模式）。
+   - 连接流程：`connectGatt(TRANSPORT_LE)` → 发现服务（完整 UUID）→ 依次启用 Response / Telemetry 通知（CCCD `0x2902` = `01 00`）→ 请求 MTU 247（失败则退回默认 23）→ READY。默认按 16 字节数据分片；若 PONG 能力位 bit6 表明固件支持大分片，连接后自动用 1 字节 `PING` 协商 `min(128, MTU-7)` 字节数据分片（按当前连接重置，失败保持 16 字节分片）。
    - 所有 GATT 操作经单一串行队列执行（一次一个未完成操作，每个操作 2.5 秒超时）。
-   - 非用户主动断开时自动重连，最多 3 次、间隔 1.5 秒；`认证 / 重连` 按钮在未连接时会重连上次设备并在就绪后自动用当前 PIN 认证。
-   - 状态区显示：BLE 状态、设备地址、模块名称/固件、Helper 固件/协议版本/MTU、当前模式（监控/配置）、认证状态、BLE 是否占用配置、能力位、队列/状态消息。
+   - 非用户主动断开时自动重连，最多 3 次、间隔 1.5 秒；未就绪时按钮显示 `扫描`/`连接`（连接中显示 `断开`），READY 时两个按钮改为 `断开` / `取消配对`。
+   - 状态区显示：BLE 状态、设备地址、模块名称/固件、Helper 固件/协议版本/MTU、当前模式（监控/配置）、认证状态（`未配对`/`只读`/`已配对`）、BLE 是否占用配置、能力位、队列/状态消息。
    - 连接就绪后先发 `PING`，随后每 2 秒轮询 `GET_STATUS`（等待 `params_loaded` 或参数加载期间加速到 150 ms，进入配置后首次 100 ms）以刷新状态并在配置模式下保活；`PING` 结果更新能力位、Helper 固件版本并触发大分片协商。
-   - PIN 输入框默认 `123456`，`AUTH` 以 u32 LE 发送；错误映射 `BAD_PIN` / `LOCKED`（5 次失败锁定到断开）。
+   - **配对与只读模式**（PONG 能力位 bit9）：连接后若本机未保存该模块地址的 token，先发 `GET_THEME` 取得模块当前主题，再发 `PAIR_STATE`；未授权时弹出主题化静态提示框，按钮顺序为「配对」（实心填充）、「只读连接」（描边不填充）。连接卡片下方始终显示独立的「连接管理」常驻按钮（未连接或固件不支持能力位 bit10 时禁用），不放在弹窗内；弹窗内可查看/修改模块蓝牙名称、查看全部已获授权设备并删除，详见下一条。只读模式仅查看遥测，配置/参数操作会提示需要配对；已连接时第二个按钮在只读/未配对状态下显示「配对」，点击直接发起配对（不再禁用），已配对状态下显示「取消配对」。选择「配对」会发 `PAIR_REQUEST`，模块屏幕与 APP 弹出同一随机 6 位配对码：APP 弹窗是静态显示（无涟漪和预选框动画），仅采用模块 `GET_THEME` 返回的颜色和经典/ELRS 风格，并带「取消配对」按钮；手机端无需点击确认，只需在模块屏幕上确认（UP/DOWN 选择、CENTER 确认、LEFT 取消），模块确认后立即生成并返回随机 token。APP 按模块 BLE 地址持久化 token 到 SharedPreferences `elrs_helper_pair_tokens`（键 `token_<address>`），下次连接自动 `PAIR_TOKEN_AUTH`，无需再次输入配对码。一个模块可保存最多 8 台手机 token，一台手机也可保存多个模块的 token。
+   - **取消配对与连接管理**：已配对连接点击 `取消配对` 先弹静态主题化二次确认（按钮顺序「保留配对」（填充）/「确认取消配对」（描边警示色），默认选中「保留配对」），确认后发 `PAIR_UNPAIR`，模块删除当前 token 并退出配置（如占用），APP 删除本地 token 并转为只读，此时第二个按钮变为「配对」。连接卡片上的常驻「连接管理」按钮打开弹窗：顶部 `GET_PAIRS` 读取并显示模块当前蓝牙名称（可修改为 1..24 字节可显示字符并保存，保存后断开连接重新广播时生效；只读连接不可改名），下方列出模块保存的全部已授权设备及 `ID`，其中与当前连接 token 匹配的一项标记 `（本机）`；配对手机发起 `PAIR_REQUEST` 时始终附带本机名称标签；标签为空的设备显示为「已配对设备 N」。已配对连接可点每行「删除」单独删除（静态二次确认后发 `DELETE_PAIR`；删除本机时 APP 同时清除本地 token 并转只读），也可点「全部删除」走 APP 二次确认（默认选中「取消」，按钮顺序「确认清除」/「取消」）→ 发 `PAIR_CLEAR` 并在模块屏幕弹物理确认框，模块确认后删除全部 token 并将当前连接转为只读/未配对；全部删除在只读/未配对连接下也可用，无已配对手机时提示「模块暂无已配对手机」，模块取消或 30 秒超时提示失败；等待模块确认期间连接管理与清除相关按钮禁用。只读模式下不会再发送 `PAIR_UNPAIR`，也不能单删或改名。
 
 2. **实时遥测**（Telemetry 通知 `0xE0`，128 字节）
-   - 链路：RSSI1、RSSI2、LQ、SNR、有源天线（0/1 → 1/2）、RF 模式索引、TX 功率索引、好/坏包计数、下行 RSSI/LQ/SNR。RSSI 使用正 dBm 幅值：ELRS 线值是有符号负 int8（如 -48 编码为 0xD0=208），固件与 `TelemetryCodec.rssiMagnitude` 都归一化为幅值（raw=0 → 0，raw≥128 → 256−raw，否则 raw），界面显示为 `-N` / `--`（下行 `-N dBm` / `--`）。
+   - 链路：RSSI1、RSSI2、LQ、SNR、有源天线（0/1 → 1/2）、RF 模式、TX 功率索引、好/坏包计数、下行 RSSI/LQ/SNR。RF 模式由 `RfModeCodec` 按 STATUS 上报的模块固件主版本解析 CRSF RF mode 编号（ELRS 3.x / 4.x 编号表不同）：识别为 ELRS 速率文本（如 `500Hz`、`100 Full`、`D250Hz`、`F1000Hz`、`X150Hz`）；版本未知时只解析两版一致的编号，其他编号或未收录编号回退显示原始数字。RSSI 使用正 dBm 幅值：ELRS 线值是有符号负 int8（如 -48 编码为 0xD0=208），固件与 `TelemetryCodec.rssiMagnitude` 都归一化为幅值（raw=0 → 0，raw≥128 → 256−raw，否则 raw），界面显示为 `-N` / `--`（下行 `-N dBm` / `--`）。
    - ELRS：已连接/未连接、已解锁/未解锁、型号匹配/不匹配、状态消息。型号不匹配时在 ELRS 行显示 `型号不匹配（RX Model ID: N/Off/未知）`，其中 RX Model ID 来自遥测字节 126（`0xFF` 表示尚未读到；`0xFE` 显示 Off）；固件在配置/设置模式下通过 CRSF 直连 RX 地址 `0xEC` 读取接收机参数 `Model Id` 并保留最近一次读到的值。
    - 顶部标题横向铺满（`FullWidthTitleView` 按可用行宽缩放 “ELRS HELPER” 字体，使文字左右边缘贴近内容区两端，标题区不再放按钮）；告警开关与阈值按钮位于“实时遥测”卡片右上角。
    - 电池：电压 V、电流 A、剩余 %、电芯数、单芯电压、已用容量 mAh。
@@ -29,6 +30,7 @@
    - 姿态与飞行模式：俯仰/横滚/偏航（rad×10000 → 度）、飞行模式文本。
    - 16 通道：轻量自定义 `ChannelBarsView`（2 列 × 8 行）显示原始值 172..1811 与条形。
    - 有效性处理：每组按对应 valid 位显示“有效 / 过期 / --”，无效或过期时数值显示 `--`；超过 2 秒无遥测时顶部 chip 显示“遥测过期 x.xs”，所有数据变为 `--` 且曾有效的分组标为“过期”。
+   - 布局：LQ（上/下行）与电池电压/剩余区域去掉内层灰框和 10dp 内边距，主数值 `HeroValue` 放大到 36sp、单位 14sp，`SegmentedBarView` 分段条加高到 10dp，内容铺满卡片宽度。
    - 遥测面板顶部实时显示当前语音告警条件摘要。
 
 3. **配置模式 / 参数设置（合并为同一张卡片）**
@@ -69,7 +71,7 @@
    - `VoicePlayer`：`SoundPool`（`maxStreams = 1`）启动时预加载 10 个音频，语言模式音频在后台线程预加载；时长通过流式读取 WAV 头部（`fmt `/`data` chunk，不读完整文件）计算；`AudioAttributes(USAGE_MEDIA, CONTENT_TYPE_SPEECH)`；播放前请求 `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`（API 26+ `AudioFocusRequest`），播放结束或丢失焦点时放弃焦点/停止。
    - 同一时间只播一个音频；更高优先级的新告警会打断正在播放的低优先级告警；否则按优先级排队（同级先进先出、同音频去重）；排队的告警在播放前若条件已恢复则丢弃。
    - 静音开关（实时遥测卡片右上角按钮，持久化到 SharedPreferences）立即停止当前音频并丢弃队列，同时屏蔽新的语音（包括配置进入/退出提示音）。
-   - 阈值设置对话框（`阈值` 按钮）：低 LQ 阈值（默认 70%）、低 RSSI 阈值（输入负数 dBm，默认 -90 dBm）、低电量单芯电压（默认 3.70 V）、严重低电量单芯电压（默认 3.50 V）；已移除低电量/严重低电量百分比阈值。所有告警共用一组重复设置：`持续` 时可设置播报间隔（1–120 s，默认 10 s），条件持续期间按间隔重复播报；`单次` 时可设置播报次数（1–10 次，默认 1），每次触发由 `VoicePlayer` 连续播放指定次数，之后保持静默直到条件恢复再次触发。带输入校验与“恢复默认”，保存到 `elrs_helper_prefs` 并立即应用到正在运行的 `AlertEngine`。
+   - 阈值设置对话框（`阈值` 按钮）：低 LQ 阈值（默认 70%）、低 RSSI 阈值（输入负数 dBm，默认 -90 dBm）、低电量单芯电压（默认 3.70 V）、严重低电量单芯电压（默认 3.50 V）；已移除低电量/严重低电量百分比阈值。所有告警共用一组重复设置，**默认 `单次`（1 次）**：`单次` 时可设置播报次数（1–10 次，默认 1），每次触发由 `VoicePlayer` 连续播放指定次数，之后保持静默直到条件恢复再次触发；`持续` 时可设置播报间隔（1–120 s，默认 10 s），条件持续期间按间隔重复播报。带输入校验与“恢复默认”（恢复为单次 1 次等默认值），保存到 `elrs_helper_prefs` 并立即应用到正在运行的 `AlertEngine`。
 
 6. **FC 通道功能读取与播报（MSP-over-CRSF）**
    - 固件在监控/RC 转发模式下通过 ELRS 的 MSP-over-CRSF 隧道读取 BF/INAV 的 `FC_VARIANT`、`API_VERSION`、`FC_VERSION`、`RX_MAP`、`MODE_RANGES`；BF 额外读取 `BOXIDS`/`BOXNAMES`（含分页与校验），INAV 跳过 `BOXIDS`/`BOXNAMES` 并按内置 INAV 永久模式 ID 表解析名称（INAV 无分页且 MSP 遥测响应缓冲可能放不下完整 BOXNAMES）。结果异步逐条缓存（最多 40 个模式范围）；BLE 新增 `0x30 FC_FETCH_START`、`0x31 FC_FETCH_STATUS`、`0x32 FC_GET_MODE` 与能力位 bit5。
@@ -92,14 +94,14 @@
 
 | 优先级(引擎) | 告警 ID | 触发条件（均为最近一次遥测） | 默认重复策略 |
 |---|---|---|---|
-| 1 | `module_lost` | 模块曾经连接过（遥测 flags bit7 或 STATUS flags bit0 为真），之后最新报告为未连接 | 持续，10 s |
-| 2 | `telemetry_lost` | BLE 已连接且：从未收到遥测时距连接 ≥ 3 s；或距最近遥测通知 > 2 s（严格大于） | 持续，10 s |
-| 3 | `critical_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.5 V | 持续，10 s |
-| 4 | `link_lost` | `linkValid` 且（`uplink_lq == 0` 或（`elrsValid` 且 ELRS connected 位为假）） | 持续，10 s |
-| 5 | `gps_lost` | GPS 曾经有效，之后 `gpsValid` 为假且距最后一次有效 > 2 s（遥测超时期间不单独触发） | 持续，10 s |
-| 6 | `low_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.7 V，且未触发 `critical_battery` | 持续，10 s |
-| 7 | `low_rssi` | `linkValid` 且未判定 `link_lost` 且当前有源天线 RSSI 幅值 `> 90`（越大越弱，即弱于 -90 dBm） | 持续，10 s |
-| 8 | `low_lq` | `linkValid` 且未判定 `link_lost` 且 `0 < uplink_lq < 70` | 持续，10 s |
+| 1 | `module_lost` | 模块曾经连接过（遥测 flags bit7 或 STATUS flags bit0 为真），之后最新报告为未连接 | 单次，1 次（可改为持续，默认间隔 10 s） |
+| 2 | `telemetry_lost` | BLE 已连接且：从未收到遥测时距连接 ≥ 3 s；或距最近遥测通知 > 2 s（严格大于） | 单次，1 次（可改为持续，默认间隔 10 s） |
+| 3 | `critical_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.5 V | 单次，1 次（可改为持续，默认间隔 10 s） |
+| 4 | `link_lost` | `linkValid` 且（`uplink_lq == 0` 或（`elrsValid` 且 ELRS connected 位为假）） | 单次，1 次（可改为持续，默认间隔 10 s） |
+| 5 | `gps_lost` | GPS 曾经有效，之后 `gpsValid` 为假且距最后一次有效 > 2 s（遥测超时期间不单独触发） | 单次，1 次（可改为持续，默认间隔 10 s） |
+| 6 | `low_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.7 V，且未触发 `critical_battery` | 单次，1 次（可改为持续，默认间隔 10 s） |
+| 7 | `low_rssi` | `linkValid` 且未判定 `link_lost` 且当前有源天线 RSSI 幅值 `> 90`（越大越弱，即弱于 -90 dBm） | 单次，1 次（可改为持续，默认间隔 10 s） |
+| 8 | `low_lq` | `linkValid` 且未判定 `link_lost` 且 `0 < uplink_lq < 70` | 单次，1 次（可改为持续，默认间隔 10 s） |
 
 - 电池告警只使用单芯电压阈值，不再使用 `remaining_pct` 百分比；单芯电压用整数精确计算：`voltage_dv * 100 <= 阈值mV * cell_count`（`voltage_dv` 单位 0.1 V = 100 mV），避免浮点误差；`cell_count == 0` 时忽略电压条件。
 - 有源天线：`active_antenna == 0 → uplink_rssi1`，否则 `uplink_rssi2`（字段为 dBm 幅值）。
@@ -139,6 +141,9 @@ android/
         │   │   ├── alert/AlertEngine.kt           (纯 Kotlin 告警规则引擎 + AlertThresholds)
         │   │   ├── alert/FcModeRule.kt            (FC 模式规则/播报样式/快捷预设/范围恢复)
         │   │   ├── ble/BleClient.kt               (扫描/连接/GATT 串行队列/分片写/通知重组/重连)
+        │   │   ├── protocol/Pairing.kt            (配对/连接管理/主题载荷编解码)
+        │   │   ├── ui/RippleChoiceDialog.kt       (主题化静态配对/确认弹窗)
+        │   │   ├── ui/ConnectionManageDialog.kt   (连接管理弹窗：模块改名/已配对设备列表)
         │   │   ├── voice/VoiceClip.kt             (10 个固定音频及优先级)
         │   │   ├── voice/VoicePlayer.kt           (SoundPool 预加载/优先级打断/音频焦点)
         │   │   ├── voice/ModeVoiceCatalog.kt      (FC 模式音频目录/中英片段/PREARM/别名)
@@ -152,6 +157,8 @@ android/
         └── test/java/com/elrshelper/remote/
             ├── protocol/ProtocolGoldenTest.kt     (CRC/帧/分片黄金向量与重组规则)
             ├── protocol/TelemetryTest.kt          (遥测黄金向量/RSSI 归一化/RX Model ID)
+            ├── protocol/RfModeTest.kt             (ELRS 3.x/4.x RF 模式编号解析与回退)
+            ├── protocol/PairingTest.kt            (配对/连接管理/主题载荷编解码与能力位)
             ├── protocol/ParamTest.kt              (描述符黄金向量/写值编码/范围/字符串/错误码)
             ├── protocol/MessagesTest.kt           (PONG/STATUS 黄金向量/状态码/能力位/BindingCodec)
             ├── protocol/ProtocolControllerTest.kt (队列/流水线/乱序匹配/超时/断连/序号回绕/大分片)
@@ -202,7 +209,7 @@ cd android
 | APK 内容 | `classes*.dex` 共 8 个（主 dex 为 Kotlin stdlib，其余为应用类；debug 原生 multidex）；10 个固定告警 WAV + 298 个 FC 模式 WAV 全部 `method=0`（未压缩存储）并随包携带；`assets/theme_editor/` 为构建时从 `tools/simulator` 同步；无 AndroidX/Material 资源 |
 | DEX 兼容性检查 | 未引用 `BluetoothStatusCodes` 类（`SUCCESS` 常量已内联），API 26..30 设备不会因该类（API 31 引入）出现验证问题 |
 
-**黄金向量**：`ProtocolGoldenTest` / `TelemetryTest` / `ParamTest` / `MessagesTest` 中的十六进制向量由一份独立于 Kotlin 实现的参考脚本（按 `docs/ble-protocol.md` 的字段表编写，放在 `%TEMP%\opencode\golden\`，未提交）生成后硬编码到测试中，覆盖 CRC 检查值 `0x29B1`、PING/AUTH/GET_STATUS/ENTER_CONFIG/EXIT_CONFIG/GET_PARAM/WRITE_PARAM/RELOAD_PARAMS 各类帧、50 字节帧拆分为 4 个分片、502 字节最大负载帧（**7 + 502 = 509 字节**，默认 16 字节分片下 32 个分片）、大分片（128 字节数据 / 132 字节分片，最多 4 个分片）拆分与乱序重组、128 字节遥测、9 种参数描述符、PONG（含能力位 bit6）与 STATUS。
+**黄金向量**：`ProtocolGoldenTest` / `TelemetryTest` / `ParamTest` / `MessagesTest` 中的十六进制向量由一份独立于 Kotlin 实现的参考脚本（按 `docs/ble-protocol.md` 的字段表编写，放在 `%TEMP%\opencode\golden\`，未提交）生成后硬编码到测试中，覆盖 CRC 检查值 `0x29B1`、PING/GET_STATUS/ENTER_CONFIG/EXIT_CONFIG/GET_PARAM/WRITE_PARAM/RELOAD_PARAMS 各类帧、50 字节帧拆分为 4 个分片、502 字节最大负载帧（**7 + 502 = 509 字节**，默认 16 字节分片下 32 个分片）、大分片（128 字节数据 / 132 字节分片，最多 4 个分片）拆分与乱序重组、128 字节遥测、9 种参数描述符、PONG（含能力位 bit6）与 STATUS。
 
 > 说明：规范文档中 “Total frame length is 8 + N” 系笔误，已由文档维护者更正为 **7 + N**（5 字节帧头 + N 字节负载 + 2 字节 CRC）。`FrameCodec` 与所有测试向量按字段表使用 7 + N。
 
@@ -218,8 +225,8 @@ cd android
 | `ACCESS_FINE_LOCATION` + `ACCESS_COARSE_LOCATION` | ≤ 30 | Android 10/11 BLE 扫描结果所必需的位置权限 |
 | `VIBRATE` | 全部 | FC 模式播报振动（普通权限，无需运行时授权） |
 
-- API 31+ 首次点击“扫描”时请求 `BLUETOOTH_SCAN` + `BLUETOOTH_CONNECT`；API 26..30 请求精确+粗略位置权限（Android 10/11 需选择“精确位置”才能获得扫描结果）。
-- 权限被拒绝时在连接信息区给出说明；再次点击“扫描”会重新请求。蓝牙关闭时通过 `ACTION_REQUEST_ENABLE` 请求开启，开启成功后继续原操作。
+- APP 每次启动都会检查所需权限：API 31+ 为 `BLUETOOTH_SCAN` + `BLUETOOTH_CONNECT`，API 26..30 为精确+粗略位置权限（Android 10/11 需选择“精确位置”才能获得扫描结果）。未授权时弹出主题化静态「需要权限」弹窗（「授权」/「退出」），点击「授权」后发起系统权限请求；授权成功后自动进入首次扫描。若被拒绝则弹窗改为「重新授权」/「去系统设置」，从系统设置开启权限并返回后自动继续。
+- 授权后若蓝牙关闭，连接信息区会提示“蓝牙未开启”；点击“扫描”时通过 `ACTION_REQUEST_ENABLE` 请求开启，开启成功后继续原操作。运行中再次需要权限时仍会触发系统权限请求。
 - 无 `POST_NOTIFICATIONS`、无 `INTERNET`、无后台定位。
 
 ---
@@ -228,16 +235,17 @@ cd android
 
 - **仅前台运行（MVP 范围）**：不包含前台 Service。Activity 处于后台/锁屏时 Android 可能挂起或回收进程，BLE 连接与语音告警不保证继续工作；`onDestroy` 会停止扫描、关闭 GATT、取消全部回调并释放 SoundPool/AudioFocus。
 - **未做真机/模拟器 UI 与 BLE 联调**：当前构建环境没有 Android 设备或模拟器（`adb devices` 为空）。已验证编译、Lint、JVM 单元测试（含协议与告警黄金向量）、固件 ESP-IDF 构建与主机协议测试；真实 ELRS-Helper 固件上的端到端连接、通知、大分片协商与参数加载时序仍需在真机上确认。
-- 大分片需要手机与固件同时支持（PONG 能力位 bit6）且协商后的 ATT MTU 大于 23（分片数据长度取 `min(128, MTU-7)`）；MTU 为默认 23 或更小时自动回退 16 字节分片，参数读取仍可用但速度较慢。旧固件不支持大分片时新 App 自动保持兼容模式。
+- 大分片需要手机与固件同时支持（PONG 能力位 bit6）且协商后的 ATT MTU 大于 23（分片数据长度取 `min(128, MTU-7)`）；MTU 为默认 23 或更小时自动回退 16 字节分片，参数读取仍可用但速度较慢。
 - 新增 22 个模式的中文音频在 EdgeTX 中文语音包缺少对应短语时复用英文整段音频；CAMSTAB、GCS NAV、USER1..4、相机/云台控制等未收录模式仍播报通用开/关音频，可手动改选或关闭。
 - 锁定竖屏（manifest `screenOrientation="portrait"` + `configChanges`）；不支持横屏布局。
-- 单设备单连接；仅内存保存状态，进程被杀后需重新连接与认证。
-- 自动重连最多 3 次（1.5 秒间隔），失败后需手动“扫描”或“认证 / 重连”；重新连接后需要重新 PIN 认证（使用“认证 / 重连”按钮时会自动认证）。
+- 单设备单连接；连接/遥测/配置状态仅内存保存，进程被杀后需重新连接；配对 token 与设备标签例外：APP 按模块 BLE 地址把 token 保存在 SharedPreferences，模块端保存在 NVS `ble_auth/peers`（共 328 字节，最多 8 台 token + 各 24 字节名称），模块默认蓝牙名称保存在 NVS `ble_cfg/name`；重连自动 token 认证；模块清除授权/删除本机、重刷固件或 APP 清除数据后需重新配对。
+- 自动重连最多 3 次（1.5 秒间隔），失败后需手动“扫描”或“连接”。配对只需在模块屏幕确认（APP 显示配对码并等待，手机端无需确认点击）；全部删除（清除模块配对）需先在 APP 二次确认，再到模块屏幕物理确认；单独删除仅已配对连接可用且无需模块物理确认；设备断开、取消或 30 秒超时会终止当前配对会话。模块改名在连接断开、重新广播后才会对其他扫描设备可见。
+- 配对与授权是应用层随机配对码 + 128-bit token 机制，不是 NimBLE SMP 绑定，BLE 链路本身未加密；配对码/清除授权弹窗需要模块物理按键确认。
 - 参数类型 `UINT64` / `INT64` 与未知类型仅只读展示；`hidden` 字段及其子树隐藏不显示（模块刷新后可见时再出现）；`BACK` 仅作为只读标签显示；`SELECT` 无选项时显示占位项且不会写入。
 - Binding Phrase 设置需要 ELRS 4.1+ 模块固件；短语保存在本机上次输入值，模块无法回读短语；写入后模块重启约 200 ms，BLE/CRSF 会短暂断开并需重新进入配置模式。
 - RX Model ID 只有固件处于配置/设置模式时才会通过 CRSF 从接收机参数读取；从未进入配置模式的全新连接在型号不匹配时显示 `RX Model ID: 未知`，进入过一次配置模式后保留最近一次读取值并持续用于监视模式遥测。
 - 参数范围依赖固件下发的 `min`/`max`/`float_min`/`float_max`：`min == max == 0` 的整数描述符或 `float_min == float_max == 0` 的浮点描述符按“未提供范围”处理（仅按 CRSF 类型范围校验/不限制浮点范围）；`string_max_len == 0` 时回退到 57 字节上限。
-- `RF 模式`、`TX 功率` 直接显示协议原始索引值（未内置 CRSF 表映射为具体速率/功率文本）；高度、速度、航向、姿态仅做规范规定的单位换算。
+- `RF 模式` 已由 `RfModeCodec` 按 ELRS 3.x / 4.x 编号表解析为速率文本（见“实时遥测”）；`TX 功率` 仍直接显示协议原始索引值（未内置 CRSF 功率表映射）；高度、速度、航向、姿态仅做规范规定的单位换算。
 - FC 功能读取依赖：FC 固件启用 `USE_MSP_OVER_TELEMETRY`（BF/INAV 常见目标默认启用）、接收机以 CRSF 协议输出到 FC、ELRS 链路已连接且遥测比例非 Off。读取在低遥测比例下可能需要数秒到数十秒；固件会按请求重试与超时。INAV 使用内置永久 ID 名称表（INAV 8/9 的稳定映射），未收录的新 ID 回退为 `MODE <id>`。`MSP_MODE_RANGES_EXTRA`（AND/联动模式逻辑）未读取，每个已分配区间独立作为一条规则；多区间同一模式会显示为多条规则（INAV 的 AND 逻辑多条件模式下需注意）。
 - `low_rssi` 以有源天线 RSSI 幅值判定：设置界面输入带负号的 dBm（默认 -90 dBm），保存后转为幅值 90；幅值 `> 阈值` 时告警，即信号弱于设定值时触发（-90 表示弱于 -90 dBm；-80 会更早告警，-100 更晚）。旧版本保存的 `threshold_low_rssi` 使用相反语义，升级后不再读取，首次启动使用新默认值 90。
 - 界面文案全部为中文并直接写在布局/Kotlin 中（单语言应用，Lint 有对应 HardcodedText/SetTextI18n 警告）。

@@ -211,13 +211,14 @@ class BleClient(context: Context, private val listener: Listener) : FrameTranspo
             }
         }
         val hasService = record?.serviceUuids?.any { it.uuid == serviceUuid } == true
-        if (name != ProtocolConstants.DEVICE_NAME && !hasService) return
+        val familyName = name != null && name.startsWith(ProtocolConstants.DEVICE_NAME)
+        if (!familyName && !hasService) return
         val address = try {
             device.address
         } catch (_: SecurityException) {
             null
         } ?: return
-        val displayName = if (name == ProtocolConstants.DEVICE_NAME) name else ProtocolConstants.DEVICE_NAME
+        val displayName = name?.takeIf { it.isNotEmpty() } ?: ProtocolConstants.DEVICE_NAME
         scanResults[address] = ScanEntry(displayName, address, result.rssi, device)
         listener.onScanResults(scanResults.values.toList(), true)
     }

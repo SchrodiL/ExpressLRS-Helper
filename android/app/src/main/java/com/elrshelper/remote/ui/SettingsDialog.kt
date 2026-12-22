@@ -164,7 +164,7 @@ object SettingsDialog {
             String.format(Locale.US, "%.2f", current.criticalBatteryCellMv / 1000f), true
         )
         val repeatUi = addRepeatSection(
-            "告警重复（全部告警）",
+            "告警重复",
             current.alertRepeatMode,
             (current.cooldownMs / 1000L).toInt(),
             current.alertRepeatCount

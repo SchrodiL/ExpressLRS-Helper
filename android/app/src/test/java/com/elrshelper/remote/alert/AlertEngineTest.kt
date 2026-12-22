@@ -61,7 +61,12 @@ class AlertEngineTest {
         )
     }
 
-    private fun connectedEngine(t: AlertThresholds = AlertThresholds(), nowMs: Long = 0L): AlertEngine {
+    private fun continuousThresholds() = AlertThresholds(alertRepeatMode = AlertRepeatMode.CONTINUOUS)
+
+    private fun connectedEngine(
+        t: AlertThresholds = continuousThresholds(),
+        nowMs: Long = 0L
+    ): AlertEngine {
         val engine = AlertEngine(t)
         engine.setBleConnected(nowMs, true)
         return engine
@@ -85,7 +90,7 @@ class AlertEngineTest {
         assertEquals(90, d.lowRssi)
         assertEquals(3700, d.lowBatteryCellMv)
         assertEquals(3500, d.criticalBatteryCellMv)
-        assertEquals(AlertRepeatMode.CONTINUOUS, d.alertRepeatMode)
+        assertEquals(AlertRepeatMode.SINGLE, d.alertRepeatMode)
         assertEquals(10_000L, d.cooldownMs)
         assertEquals(1, d.alertRepeatCount)
         assertEquals(2_000L, d.telemetryLostMs)
@@ -95,6 +100,18 @@ class AlertEngineTest {
             listOf("module_lost", "telemetry_lost", "critical_battery", "link_lost", "gps_lost", "low_battery", "low_rssi", "low_lq"),
             AlertIds.PRIORITY_ORDER
         )
+    }
+
+    @Test
+    fun defaultSingleModeFiresOncePerEpisode() {
+        val engine = connectedEngine(AlertThresholds())
+        assertEquals(1, engine.repeatCountFor("low_lq"))
+        assertEquals(1, engine.repeatCountFor("critical_battery"))
+        assertEquals(listOf("low_lq"), engine.feed(100, telemetry(lq = 50)))
+        assertTrue(engine.feed(20_000, telemetry(lq = 50)).isEmpty())
+        assertTrue(engine.feed(120_000, telemetry(lq = 50)).isEmpty())
+        assertTrue(engine.feed(121_000, telemetry(lq = 95)).isEmpty())
+        assertEquals(listOf("low_lq"), engine.feed(122_000, telemetry(lq = 50)))
     }
 
     // --- healthy baseline ---
@@ -615,6 +632,7 @@ class AlertEngineTest {
                 lowRssi = 40,
                 lowBatteryCellMv = 3600,
                 criticalBatteryCellMv = 3400,
+                alertRepeatMode = AlertRepeatMode.CONTINUOUS,
                 cooldownMs = 1_000L
             )
         )
@@ -629,6 +647,7 @@ class AlertEngineTest {
             AlertThresholds(
                 lowLq = 90, lowRssi = 40,
                 lowBatteryCellMv = 3600, criticalBatteryCellMv = 4300,
+                alertRepeatMode = AlertRepeatMode.CONTINUOUS,
                 cooldownMs = 1_000L
             )
         )

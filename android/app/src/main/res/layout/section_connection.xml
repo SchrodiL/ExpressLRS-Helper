@@ -104,34 +104,13 @@
             android:text="连接" />
     </LinearLayout>
 
-    <LinearLayout
+    <Button
+        android:id="@+id/btnConnectionManage"
+        style="@style/BtnGhost"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="44dp"
         android:layout_marginTop="8dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <EditText
-            android:id="@+id/etPin"
-            style="@style/Input"
-            android:layout_width="0dp"
-            android:layout_height="44dp"
-            android:layout_weight="1"
-            android:hint="PIN"
-            android:imeOptions="actionDone"
-            android:importantForAutofill="no"
-            android:inputType="number"
-            android:maxLength="10"
-            android:text="123456" />
-
-        <Button
-            android:id="@+id/btnAuth"
-            style="@style/BtnPrimary"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:layout_marginStart="8dp"
-            android:text="认证 / 重连" />
-    </LinearLayout>
+        android:text="连接管理" />
 
     <TextView
         android:id="@+id/tvConnMessage"

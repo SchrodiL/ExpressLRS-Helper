@@ -153,6 +153,8 @@ typedef enum {
     MODE_CONFIRM_ENTER_SETUP = 0,
     MODE_CONFIRM_EXIT_SETUP,
     MODE_CONFIRM_OTA,
+    MODE_CONFIRM_PAIR,   /* BLE pairing code prompt */
+    MODE_CONFIRM_CLEAR,  /* BLE clear-authorisations prompt */
 } mode_confirm_kind_t;
 
 /* The theme scene table has room for every scene id the firmware can show. */
@@ -166,6 +168,12 @@ typedef struct {
     uint8_t mode_confirm_sel;  // 0 = CONFIRM, 1 = EXIT
     uint8_t mode_confirm_from; // previous preselection, animates the ring
     uint32_t mode_confirm_ms;
+    bool ble_prompt_active;    // BLE modal prompt owns SC_MODE_CONFIRM
+    scene_t ble_prompt_back;   // scene restored when the prompt closes
+    uint32_t ble_prompt_session;
+    uint32_t ble_prompt_code;
+    uint8_t ble_prompt_count;
+    uint32_t ble_prompt_opened_ms;
     scene_t scene;
     scene_t about_back;        // monitor page restored when About closes
     uint32_t scene_ms;
@@ -318,6 +326,23 @@ static ui_state_t s;
 
 /* -1 none, 0 "BLE CONFIG OFF", 1 "BLE CONFIG ON"; written by the BLE task. */
 static volatile int8_t s_ble_notify_pending = -1;
+
+/* BLE task <-> UI task prompt handoff. The UI task polls the request/dismiss
+ * counters in poll_crsf(); decisions go back through the result box. */
+static portMUX_TYPE s_ble_prompt_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_bp_req_id;
+static uint8_t s_bp_req_kind;
+static uint32_t s_bp_req_session;
+static uint32_t s_bp_req_code;
+static uint8_t s_bp_req_count;
+static uint32_t s_bp_dismiss_id;
+static uint32_t s_bp_dismiss_session;
+static uint32_t s_bp_result_session;
+static uint8_t s_bp_result_decision;
+static bool s_bp_result_pending;
+/* UI-task owned copies of the last consumed counters. */
+static uint32_t s_bp_seen_req;
+static uint32_t s_bp_seen_dismiss;
 
 // One decoded 240x135 frame of palette indices, allocated from the heap the
 // first time a scene maps a background. A static array would overflow
@@ -8614,6 +8639,158 @@ static void draw_profile_confirm(void)
 
 // ---------------------------------------------------------------- pages
 
+#define PROMPT_RIPPLE_MS 700
+
+static void prompt_plot(int x, int y, v2_color_t c)
+{
+    if (x >= 0 && x < LCD_H_RES && y >= 0 && y < LCD_V_RES) {
+        v2_display_pixel(x, y, c);
+    }
+}
+
+/* Midpoint circle outline, used for the centre ripple behind the code. */
+static void prompt_ring(int cx, int cy, int r, v2_color_t c)
+{
+    if (r <= 0) {
+        return;
+    }
+    int x = r;
+    int y = 0;
+    int err = 1 - r;
+    while (x >= y) {
+        prompt_plot(cx + x, cy + y, c);
+        prompt_plot(cx + y, cy + x, c);
+        prompt_plot(cx - y, cy + x, c);
+        prompt_plot(cx - x, cy + y, c);
+        prompt_plot(cx - x, cy - y, c);
+        prompt_plot(cx - y, cy - x, c);
+        prompt_plot(cx + y, cy - x, c);
+        prompt_plot(cx + x, cy - y, c);
+        y++;
+        if (err < 0) {
+            err += 2 * y + 1;
+        } else {
+            x--;
+            err += 2 * (y - x) + 1;
+        }
+    }
+}
+
+static void draw_prompt_ripple(int cx, int cy, uint32_t now)
+{
+    if (!s.ble_prompt_active || s.ble_prompt_opened_ms == 0) {
+        return;
+    }
+    const uint32_t dur = motion_dur(PROMPT_RIPPLE_MS);
+    const uint32_t el = now - s.ble_prompt_opened_ms;
+    if ((int32_t)el < 0 || el >= dur) {
+        return;
+    }
+    for (int k = 0; k < 3; k++) {
+        const uint32_t age =
+            (el + (uint32_t)k * (dur / 3u)) % dur;
+        const int r = 8 + (int)((age * 54u) / dur);
+        int weight = 160 - (int)((age * 135u) / dur);
+        if (weight < 25) {
+            weight = 25;
+        }
+        prompt_ring(cx, cy, r, elrs_blend(V2_ORANGE, V2_BG, weight));
+    }
+}
+
+static v2_color_t prompt_label_color(bool elrs, bool selected)
+{
+    if (selected) {
+        return elrs ? V2_ORANGE : V2_WHITE;
+    }
+    return elrs ? V2_WHITE : V2_G3;
+}
+
+/* Two neutral choice boxes plus one accent preselection frame that slides
+ * from the old choice to the new one. Shared by both UI styles so every theme
+ * from the editor gets the same motion. */
+static void draw_prompt_buttons(int bx, int bw, int by0, int by1, int bh,
+                                const char *a, const char *b, bool elrs,
+                                uint32_t now)
+{
+    const uint32_t dur = motion_dur(MODE_CONFIRM_ANIM_MS);
+    const int el = (int)(now - s.mode_confirm_ms);
+    int ring_y = -1;
+    if (s.mode_confirm_ms != 0 && el >= 0 && (uint32_t)el < dur &&
+        s.mode_confirm_from != s.mode_confirm_sel) {
+        const int y_from = s.mode_confirm_from ? by1 : by0;
+        const int y_to = s.mode_confirm_sel ? by1 : by0;
+        ring_y = y_from + (y_to - y_from) *
+                              motion_ease((uint32_t)el, dur) / 256;
+    }
+    if (ring_y >= 0) {
+        profile_button_bg(bx, by0, bw, bh, V2_G1);
+        profile_button_bg(bx, by1, bw, bh, V2_G1);
+        quick_fill_round(bx, ring_y, bw, bh, 7, V2_ORANGE);
+        quick_fill_round(bx + 2, ring_y + 2, bw - 4, bh - 4, 5, V2_BG);
+        profile_button_label(bx, by0, bw, bh, a,
+                             prompt_label_color(elrs, s.mode_confirm_sel == 0));
+        profile_button_label(bx, by1, bw, bh, b,
+                             prompt_label_color(elrs, s.mode_confirm_sel == 1));
+    } else {
+        const bool sel0 = s.mode_confirm_sel == 0;
+        profile_button_bg(bx, by0, bw, bh, sel0 ? V2_ORANGE : V2_G1);
+        profile_button_bg(bx, by1, bw, bh, sel0 ? V2_G1 : V2_ORANGE);
+        profile_button_label(bx, by0, bw, bh, a,
+                             prompt_label_color(elrs, sel0));
+        profile_button_label(bx, by1, bw, bh, b,
+                             prompt_label_color(elrs, !sel0));
+    }
+}
+
+static void draw_ble_prompt(uint32_t now)
+{
+    const bool elrs = v2_theme_ui_style() == V2_THEME_UI_ELRS;
+    const bool pair = s.mode_confirm_kind == MODE_CONFIRM_PAIR;
+    char code[12];
+    if (pair) {
+        snprintf(code, sizeof(code), "%03lu %03lu",
+                 (unsigned long)(s.ble_prompt_code / 1000u),
+                 (unsigned long)(s.ble_prompt_code % 1000u));
+    }
+    clear_page();
+    if (elrs) {
+        // Ripple first so the header and text stay crisp over the rings.
+        draw_prompt_ripple(120, 40, now);
+        elrs_header(pair ? "Pairing" : "Clear auth",
+                    pair ? "CODE" : "AUTH", false);
+        if (pair) {
+            v2_display_text_center(25, code, 4, V2_ORANGE);
+            v2_display_text_center(58, "CONFIRM ON BOTH", 1, V2_G3);
+        } else {
+            char line[24];
+            snprintf(line, sizeof(line), "AUTHORIZED: %u",
+                     (unsigned)s.ble_prompt_count);
+            v2_display_text_center(28, line, 2, V2_ORANGE);
+            v2_display_text_center(58, "REMOVE ALL PHONES?", 1, V2_G3);
+        }
+        draw_prompt_buttons(20, 200, 72, 99, 24, "CONFIRM", "CANCEL", true, now);
+        elrs_hint("< BACK", "UP/DN PICK");
+    } else {
+        draw_prompt_ripple(120, 42, now);
+        if (pair) {
+            v2_display_text_center(8, "PAIRING CODE", 2, V2_WHITE);
+            v2_display_text_center(25, code, 4, V2_ORANGE);
+            v2_display_text_center(58, "CONFIRM ON BOTH", 1, V2_G3);
+        } else {
+            v2_display_text_center(8, "CLEAR AUTH?", 2, V2_WHITE);
+            char line[24];
+            snprintf(line, sizeof(line), "AUTHORIZED: %u",
+                     (unsigned)s.ble_prompt_count);
+            v2_display_text_center(28, line, 2, V2_ORANGE);
+            v2_display_text_center(58, "REMOVE ALL PHONES?", 1, V2_G3);
+        }
+        draw_prompt_buttons(20, 200, 72, 99, 24, "CONFIRM", "CANCEL", false, now);
+        v2_display_text(6, 126, "< BACK", 1, V2_G2);
+    }
+    draw_toast();
+}
+
 /* Confirmation dialog in the ELRS idiom: the action in the header, the question
  * across the top and the two choices as accent tiles. */
 static void draw_mode_confirm_elrs(void)
@@ -8637,6 +8814,11 @@ static void draw_mode_confirm_elrs(void)
 
 static void draw_mode_confirm(void)
 {
+    if (s.mode_confirm_kind == MODE_CONFIRM_PAIR ||
+        s.mode_confirm_kind == MODE_CONFIRM_CLEAR) {
+        draw_ble_prompt(now_ms());
+        return;
+    }
     if (v2_theme_ui_style() == V2_THEME_UI_ELRS) {
         draw_mode_confirm_elrs();
         return;
@@ -9280,6 +9462,101 @@ static void mode_confirm_close_to(scene_t target)
     particle_transition_start();
 }
 
+static void ble_prompt_post_result(uint8_t decision)
+{
+    portENTER_CRITICAL(&s_ble_prompt_lock);
+    s_bp_result_session = s.ble_prompt_session;
+    s_bp_result_decision = decision;
+    s_bp_result_pending = true;
+    portEXIT_CRITICAL(&s_ble_prompt_lock);
+}
+
+static void ble_prompt_close_scene(scene_t back, uint32_t now)
+{
+    if (back == SC_MODE_CONFIRM || back == SC_OTA_WIFI) {
+        back = SC_DEVICE;
+    }
+    s.last_input_ms = now;
+    scene_ripple_at(back, -1, LCD_H_RES / 2, LCD_V_RES / 2);
+}
+
+static void ble_prompt_finish(uint8_t decision, uint32_t now)
+{
+    if (!s.ble_prompt_active) {
+        return;
+    }
+    ble_prompt_post_result(decision);
+    s.ble_prompt_active = false;
+    ble_prompt_close_scene(s.ble_prompt_back, now);
+}
+
+/* Called from poll_crsf() in the UI task. Opens the modal with a centre
+ * ripple and closes it with the reverse ripple; a BLE-side cancel/timeout
+ * dismisses the prompt the same way without posting a decision. */
+static void ble_prompt_ui_poll(uint32_t now)
+{
+    if (s.particle_active) {
+        return;
+    }
+    uint32_t req_id;
+    uint8_t req_kind;
+    uint32_t req_session;
+    uint32_t req_code;
+    uint8_t req_count;
+    uint32_t dismiss_id;
+    uint32_t dismiss_session;
+    portENTER_CRITICAL(&s_ble_prompt_lock);
+    req_id = s_bp_req_id;
+    req_kind = s_bp_req_kind;
+    req_session = s_bp_req_session;
+    req_code = s_bp_req_code;
+    req_count = s_bp_req_count;
+    dismiss_id = s_bp_dismiss_id;
+    dismiss_session = s_bp_dismiss_session;
+    portEXIT_CRITICAL(&s_ble_prompt_lock);
+
+    if (dismiss_id != s_bp_seen_dismiss) {
+        s_bp_seen_dismiss = dismiss_id;
+        if (s.ble_prompt_active && dismiss_session == s.ble_prompt_session) {
+            s.ble_prompt_active = false;
+            ble_prompt_close_scene(s.ble_prompt_back, now);
+            return;
+        }
+    }
+
+    if (req_id == s_bp_seen_req || req_kind == 0) {
+        return;
+    }
+    if (s.slide_active) {
+        return;   /* retry on the next poll; do not consume the request */
+    }
+    s_bp_seen_req = req_id;
+    const bool replacing_prompt =
+        s.ble_prompt_active && s.scene == SC_MODE_CONFIRM &&
+        (s.mode_confirm_kind == MODE_CONFIRM_PAIR ||
+         s.mode_confirm_kind == MODE_CONFIRM_CLEAR);
+    if (!replacing_prompt) {
+        s.ble_prompt_back =
+            (s.scene == SC_MODE_CONFIRM || s.scene == SC_OTA_WIFI)
+                ? SC_DEVICE : s.scene;
+    }
+    s.ble_prompt_active = true;
+    s.ble_prompt_session = req_session;
+    s.ble_prompt_code = req_code;
+    s.ble_prompt_count = req_count;
+    s.ble_prompt_opened_ms = now;
+    s.mode_confirm_kind = (req_kind == V2_UI_BLE_PROMPT_PAIR)
+                              ? MODE_CONFIRM_PAIR : MODE_CONFIRM_CLEAR;
+    s.mode_confirm_back = s.ble_prompt_back;
+    s.mode_confirm_sel = 0;
+    s.mode_confirm_from = 0;
+    s.mode_confirm_ms = 0;
+    s.ota_hold_active = false;
+    s.hnav_dir = 0;
+    scene_ripple_at(SC_MODE_CONFIRM, 1, LCD_H_RES / 2, LCD_V_RES / 2);
+    s.last_input_ms = now;
+}
+
 // Forwarding-mode pages form one horizontal ring: the device home page
 // followed by the six telemetry pages. LEFT/RIGHT step through it cyclically
 // with a horizontal dissolve transition (RIGHT moves forward, LEFT backward).
@@ -9335,6 +9612,28 @@ static void handle_key(const v2_key_event_t *ev)
     }
 
     if (s.scene == SC_MODE_CONFIRM) {
+        if (s.mode_confirm_kind == MODE_CONFIRM_PAIR ||
+            s.mode_confirm_kind == MODE_CONFIRM_CLEAR) {
+            if (!s.ble_prompt_active) {
+                return;
+            }
+            if ((ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) && press) {
+                const uint8_t next = (ev->key == V2_KEY_UP) ? 0 : 1;
+                if (next != s.mode_confirm_sel) {
+                    s.mode_confirm_from = s.mode_confirm_sel;
+                    s.mode_confirm_sel = next;
+                    s.mode_confirm_ms = now_ms();
+                }
+            } else if (ev->key == V2_KEY_CENTER && press) {
+                ble_prompt_finish(s.mode_confirm_sel == 0
+                                      ? V2_UI_BLE_PROMPT_CONFIRM
+                                      : V2_UI_BLE_PROMPT_CANCEL,
+                                  now_ms());
+            } else if (ev->key == V2_KEY_LEFT && press) {
+                ble_prompt_finish(V2_UI_BLE_PROMPT_CANCEL, now_ms());
+            }
+            return;
+        }
         if ((ev->key == V2_KEY_UP || ev->key == V2_KEY_DOWN) && press) {
             const uint8_t next = (ev->key == V2_KEY_UP) ? 0 : 1;
             if (next != s.mode_confirm_sel) {
@@ -9932,6 +10231,7 @@ static void poll_crsf(uint32_t now)
         crsf_driver_request_uid();
     }
 
+    ble_prompt_ui_poll(now);
     profile_ble_poll(now);
 
     if (s.monitor) {
@@ -10142,6 +10442,11 @@ void v2_ui_task(void *arg)
             (s.scene == SC_MODEL && s.model_row_ms != 0 &&
              (int32_t)(now - s.model_row_ms) < (int32_t)val_dur &&
              s.model_row_from != (int8_t)s.model_row);
+        const bool prompt_ripple =
+            s.ble_prompt_active && s.scene == SC_MODE_CONFIRM &&
+            s.ble_prompt_opened_ms != 0 &&
+            (int32_t)(now - s.ble_prompt_opened_ms) <
+                (int32_t)motion_dur(PROMPT_RIPPLE_MS);
         const bool prof_anim =
             (s.scene == SC_PROFILE && s.profile_sel_ms != 0 &&
              (int32_t)(now - s.profile_sel_ms) < (int32_t)val_dur) ||
@@ -10149,7 +10454,8 @@ void v2_ui_task(void *arg)
              (int32_t)(now - s.profile_btn_ms) < (int32_t)btn_dur) ||
             (s.scene == SC_MODE_CONFIRM && s.mode_confirm_ms != 0 &&
              (int32_t)(now - s.mode_confirm_ms) < (int32_t)mode_dur &&
-             s.mode_confirm_from != s.mode_confirm_sel);
+             s.mode_confirm_from != s.mode_confirm_sel) ||
+            prompt_ripple;
         // editing a value animates the hatch stripes, and the device page
         // sweeps the antenna arcs: keep redrawing at the loop's full rate
         // and push only the animated band afterwards
@@ -10456,6 +10762,47 @@ uint8_t v2_ui_ota_active(void)
 void v2_ui_ble_config_notify(bool active)
 {
     s_ble_notify_pending = active ? 1 : 0;
+}
+
+bool v2_ui_ble_prompt_show(uint8_t kind, uint32_t session, uint32_t code,
+                           uint8_t count)
+{
+    if (kind != V2_UI_BLE_PROMPT_PAIR && kind != V2_UI_BLE_PROMPT_CLEAR) {
+        return false;
+    }
+    portENTER_CRITICAL(&s_ble_prompt_lock);
+    s_bp_req_kind = kind;
+    s_bp_req_session = session;
+    s_bp_req_code = code;
+    s_bp_req_count = count;
+    s_bp_req_id++;
+    s_bp_result_pending = false;
+    portEXIT_CRITICAL(&s_ble_prompt_lock);
+    return true;
+}
+
+void v2_ui_ble_prompt_close(uint32_t session)
+{
+    portENTER_CRITICAL(&s_ble_prompt_lock);
+    s_bp_dismiss_session = session;
+    s_bp_dismiss_id++;
+    portEXIT_CRITICAL(&s_ble_prompt_lock);
+}
+
+bool v2_ui_ble_prompt_poll(uint32_t session, uint8_t *decision)
+{
+    if (!decision) {
+        return false;
+    }
+    bool got = false;
+    portENTER_CRITICAL(&s_ble_prompt_lock);
+    if (s_bp_result_pending && s_bp_result_session == session) {
+        *decision = s_bp_result_decision;
+        s_bp_result_pending = false;
+        got = true;
+    }
+    portEXIT_CRITICAL(&s_ble_prompt_lock);
+    return got;
 }
 
 void v2_ui_refresh_dashboard(void)

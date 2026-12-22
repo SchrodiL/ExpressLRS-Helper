@@ -1,12 +1,16 @@
 #include "ble_app.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
+
+#include "nvs.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -22,18 +26,20 @@
 #include "crsf_params.h"
 #include "user_config.h"
 #include "v2_bridge.h"
+#include "v2_theme.h"
 #include "v2_ui.h"
 
 static const char *TAG = "ble_app";
 
-#define BLE_DEVICE_NAME "ELRS-Helper"
+#define BLE_DEVICE_NAME_BASE "ELRS-Helper"
+#define BLE_NVS_NAMESPACE_CFG "ble_cfg"
+#define BLE_NVS_KEY_NAME "name"
 
 /* Helper firmware version reported in PONG. */
 #define BLE_HELPER_FW_MAJOR 1
 #define BLE_HELPER_FW_MINOR 0
 #define BLE_HELPER_FW_PATCH 0
 
-#define BLE_MAX_AUTH_FAILURES 5u
 #define BLE_CONFIG_INACTIVITY_MS 60000u
 #define BLE_TELEMETRY_PERIOD_MS 200u
 #define BLE_PARAM_LOAD_RETRY_MS 250u
@@ -46,7 +52,7 @@ static const char *TAG = "ble_app";
 #define BLE_APP_TASK_STACK 5120
 #define BLE_APP_TASK_PRIO 5
 
-#define BLE_CMD_RING_LEN 32 /* one full 512-byte frame at legacy 16-byte chunks */
+#define BLE_CMD_RING_LEN 32 /* one full 512-byte frame at 16-byte chunks */
 #define BLE_EVT_RING_LEN 16
 #define BLE_NOTIFY_RESPONSE_WAIT_MS 500u
 #define BLE_NOTIFY_TELEMETRY_WAIT_MS 20u
@@ -54,6 +60,11 @@ static const char *TAG = "ble_app";
  * echoes, option lists and hidden/visible flags (ELRS visibility depends on
  * other fields) are refreshed; the revision bump tells the app to refetch. */
 #define BLE_PARAM_REFRESH_DELAY_MS 800u
+
+#define BLE_PAIR_TIMEOUT_MS 30000u
+#define BLE_AUTH_NVS_NAMESPACE "ble_auth"
+#define BLE_AUTH_NVS_KEY "peers"
+#define BLE_AUTH_STORE_MAGIC 0x41555448u
 
 /* The BLE wire enums mirror v2_ui.h's profile state/error numbering. */
 _Static_assert((int)V2_PROFILE_APPLY_IDLE == (int)BLE_PROFILE_STATE_IDLE &&
@@ -150,8 +161,40 @@ static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
  * BLE_CHUNK_DATA_MAX_LARGE when the phone negotiates it via a PING payload. */
 static uint8_t s_chunk_data_max = BLE_CHUNK_DATA_MAX;
 static bool s_authenticated;
-static uint8_t s_auth_failures;
-static bool s_auth_locked;
+static bool s_has_token;
+static uint8_t s_current_token[BLE_PAIR_TOKEN_LEN];
+/* Module BLE name: defaults to "ELRS-Helper-1234" (random persistent suffix)
+ * and can be renamed from the app's connection-management page. */
+static char s_ble_name[BLE_BLE_NAME_MAX + 1];
+/* Persistent authorised-phone tokens and optional client labels, loaded at
+ * boot and saved on change. */
+typedef struct {
+    uint32_t magic;
+    uint8_t count;
+    uint8_t reserved[3];
+    uint8_t tokens[BLE_AUTH_MAX_PEERS][BLE_PAIR_TOKEN_LEN];
+    uint8_t names[BLE_AUTH_MAX_PEERS][BLE_CLIENT_NAME_MAX];
+} ble_auth_store_t;
+_Static_assert(sizeof(ble_auth_store_t) ==
+                   4u + 4u + BLE_AUTH_MAX_PEERS * (BLE_PAIR_TOKEN_LEN + BLE_CLIENT_NAME_MAX),
+               "auth store layout must match NVS blob");
+static uint8_t s_auth_tokens[BLE_AUTH_MAX_PEERS][BLE_PAIR_TOKEN_LEN];
+static uint8_t s_auth_names[BLE_AUTH_MAX_PEERS][BLE_CLIENT_NAME_MAX];
+static uint8_t s_auth_count;
+/* Pairing / clear session state. s_pair_kind is 0 when no module prompt is
+ * waiting for a decision; a completed result stays visible to PAIR_STATE
+ * until the next request or disconnect. */
+static uint8_t s_pair_kind;
+static uint8_t s_pair_state;
+static uint32_t s_pair_session;
+static uint32_t s_pair_code;
+static bool s_pair_app_confirmed;
+static bool s_pair_module_confirmed;
+static bool s_pair_token_valid;
+static uint8_t s_pair_token[BLE_PAIR_TOKEN_LEN];
+static uint8_t s_pair_client_name[BLE_CLIENT_NAME_MAX];
+static uint8_t s_pair_client_name_len;
+static TickType_t s_pair_deadline;
 static bool s_config_owned;
 static bool s_resp_subscribed;
 static bool s_tlm_subscribed;
@@ -392,6 +435,60 @@ static void ble_host_task(void *param)
 /* Outgoing notifications                                                    */
 /* ------------------------------------------------------------------------- */
 
+static bool ble_name_bytes_valid(const uint8_t *name, size_t len, bool allow_empty)
+{
+    if (!name || len > BLE_BLE_NAME_MAX || (!allow_empty && len == 0)) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (name[i] < 0x20u || name[i] == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ble_name_store_save(const char *name)
+{
+    nvs_handle_t h;
+    if (nvs_open(BLE_NVS_NAMESPACE_CFG, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "ble name storage open failed");
+        return false;
+    }
+    esp_err_t err = nvs_set_str(h, BLE_NVS_KEY_NAME, name);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "ble name storage save failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+static void ble_name_store_load_or_init(void)
+{
+    memset(s_ble_name, 0, sizeof(s_ble_name));
+    nvs_handle_t h;
+    if (nvs_open(BLE_NVS_NAMESPACE_CFG, NVS_READONLY, &h) == ESP_OK) {
+        char tmp[BLE_BLE_NAME_MAX + 1] = {0};
+        size_t len = sizeof(tmp);
+        const esp_err_t err = nvs_get_str(h, BLE_NVS_KEY_NAME, tmp, &len);
+        nvs_close(h);
+        const size_t slen = strnlen(tmp, sizeof(tmp));
+        if (err == ESP_OK && slen <= BLE_BLE_NAME_MAX &&
+            ble_name_bytes_valid((const uint8_t *)tmp, slen, false)) {
+            memcpy(s_ble_name, tmp, slen);
+            s_ble_name[slen] = '\0';
+            return;
+        }
+    }
+    const unsigned suffix = (unsigned)(esp_random() % 10000u);
+    snprintf(s_ble_name, sizeof(s_ble_name), BLE_DEVICE_NAME_BASE "-%04u", suffix);
+    (void)ble_name_store_save(s_ble_name);
+}
+
 static void ble_start_advertising(void)
 {
     if (!s_synced || s_connected) {
@@ -400,8 +497,8 @@ static void ble_start_advertising(void)
     struct ble_hs_adv_fields fields;
     memset(&fields, 0, sizeof(fields));
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.name = (const uint8_t *)BLE_DEVICE_NAME;
-    fields.name_len = (uint8_t)strlen(BLE_DEVICE_NAME);
+    fields.name = (const uint8_t *)s_ble_name;
+    fields.name_len = (uint8_t)strlen(s_ble_name);
     fields.name_is_complete = 1;
 
     int rc = ble_gap_adv_set_fields(&fields);
@@ -409,7 +506,7 @@ static void ble_start_advertising(void)
         ESP_LOGE(TAG, "adv fields failed: %d", rc);
         return;
     }
-    /* Main advertisement carries the name (fits legacy 31 bytes); the scan
+    /* Main advertisement carries the name (fits the 31-byte payload); the scan
      * response carries the 128-bit service UUID for UUID-filtered scanners. */
     struct ble_hs_adv_fields rsp;
     memset(&rsp, 0, sizeof(rsp));
@@ -549,17 +646,271 @@ static void ble_exit_config(bool notify_ui)
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Pairing / authorised phone tokens                                         */
+/* ------------------------------------------------------------------------- */
+
+static void ble_auth_store_load(void)
+{
+    memset(s_auth_tokens, 0, sizeof(s_auth_tokens));
+    memset(s_auth_names, 0, sizeof(s_auth_names));
+    s_auth_count = 0;
+    nvs_handle_t h;
+    if (nvs_open(BLE_AUTH_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    uint8_t raw[sizeof(ble_auth_store_t)];
+    memset(raw, 0, sizeof(raw));
+    size_t len = sizeof(raw);
+    const esp_err_t err = nvs_get_blob(h, BLE_AUTH_NVS_KEY, raw, &len);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        return;
+    }
+    if (len == sizeof(ble_auth_store_t)) {
+        ble_auth_store_t st;
+        memcpy(&st, raw, sizeof(st));
+        if (st.magic == BLE_AUTH_STORE_MAGIC && st.count <= BLE_AUTH_MAX_PEERS) {
+            s_auth_count = st.count;
+            memcpy(s_auth_tokens, st.tokens, sizeof(s_auth_tokens));
+            memcpy(s_auth_names, st.names, sizeof(s_auth_names));
+            ESP_LOGI(TAG, "loaded %u authorised phone(s)", (unsigned)s_auth_count);
+        }
+    }
+}
+
+static bool ble_auth_store_save(void)
+{
+    ble_auth_store_t st;
+    memset(&st, 0, sizeof(st));
+    st.magic = BLE_AUTH_STORE_MAGIC;
+    st.count = s_auth_count;
+    memcpy(st.tokens, s_auth_tokens, sizeof(st.tokens));
+    memcpy(st.names, s_auth_names, sizeof(st.names));
+    nvs_handle_t h;
+    if (nvs_open(BLE_AUTH_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "auth storage open failed");
+        return false;
+    }
+    esp_err_t err = nvs_set_blob(h, BLE_AUTH_NVS_KEY, &st, sizeof(st));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "auth storage save failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+static bool ble_token_equal(const uint8_t *a, const uint8_t *b)
+{
+    uint8_t diff = 0;
+    for (size_t i = 0; i < BLE_PAIR_TOKEN_LEN; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static bool ble_auth_find_token(const uint8_t *token)
+{
+    for (uint8_t i = 0; i < s_auth_count; i++) {
+        if (ble_token_equal(s_auth_tokens[i], token)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ble_auth_remove_index(uint8_t idx)
+{
+    if (idx >= s_auth_count) {
+        return;
+    }
+    for (uint8_t j = (uint8_t)(idx + 1u); j < s_auth_count; j++) {
+        memcpy(s_auth_tokens[j - 1u], s_auth_tokens[j],
+               BLE_PAIR_TOKEN_LEN);
+        memcpy(s_auth_names[j - 1u], s_auth_names[j],
+               BLE_CLIENT_NAME_MAX);
+    }
+    s_auth_count--;
+    memset(s_auth_tokens[s_auth_count], 0, BLE_PAIR_TOKEN_LEN);
+    memset(s_auth_names[s_auth_count], 0, BLE_CLIENT_NAME_MAX);
+    (void)ble_auth_store_save();
+}
+
+static void ble_auth_remove_token(const uint8_t *token)
+{
+    for (uint8_t i = 0; i < s_auth_count; i++) {
+        if (ble_token_equal(s_auth_tokens[i], token)) {
+            ble_auth_remove_index(i);
+            return;
+        }
+    }
+}
+
+static uint32_t ble_pair_new_session(void)
+{
+    uint32_t s;
+    do {
+        s = esp_random();
+    } while (s == 0);
+    return s;
+}
+
+static void ble_pair_make_token(uint8_t out[BLE_PAIR_TOKEN_LEN])
+{
+    for (;;) {
+        esp_fill_random(out, BLE_PAIR_TOKEN_LEN);
+        uint8_t any = 0;
+        for (size_t i = 0; i < BLE_PAIR_TOKEN_LEN; i++) {
+            any |= out[i];
+        }
+        if (any != 0) {
+            return;
+        }
+    }
+}
+
+static void ble_pair_reset_state(void)
+{
+    s_pair_kind = 0;
+    s_pair_state = BLE_PAIR_STATE_IDLE;
+    s_pair_session = 0;
+    s_pair_code = 0;
+    s_pair_app_confirmed = false;
+    s_pair_module_confirmed = false;
+    s_pair_token_valid = false;
+    memset(s_pair_token, 0, sizeof(s_pair_token));
+    memset(s_pair_client_name, 0, sizeof(s_pair_client_name));
+    s_pair_client_name_len = 0;
+    s_pair_deadline = 0;
+}
+
+static void ble_pair_abort(uint8_t state, bool close_ui)
+{
+    if (close_ui && s_pair_kind != 0) {
+        v2_ui_ble_prompt_close(s_pair_session);
+    }
+    s_pair_kind = 0;
+    s_pair_state = state;
+    s_pair_code = 0;
+    s_pair_app_confirmed = false;
+    s_pair_module_confirmed = false;
+    s_pair_token_valid = false;
+    memset(s_pair_token, 0, sizeof(s_pair_token));
+    memset(s_pair_client_name, 0, sizeof(s_pair_client_name));
+    s_pair_client_name_len = 0;
+    s_pair_deadline = 0;
+}
+
+static void ble_pair_fill_state(ble_pair_payload_t *p, uint8_t status)
+{
+    memset(p, 0, sizeof(*p));
+    p->status = status;
+    p->state = s_pair_state;
+    p->authorized_count = s_auth_count;
+    p->session = s_pair_session;
+    p->code = s_pair_code;
+    uint8_t flags = 0;
+    if (s_authenticated) {
+        flags |= BLE_PAIR_FLAG_AUTHORIZED;
+    }
+    if (s_pair_app_confirmed) {
+        flags |= BLE_PAIR_FLAG_APP_CONFIRMED;
+    }
+    if (s_pair_module_confirmed) {
+        flags |= BLE_PAIR_FLAG_MODULE_CONFIRMED;
+    }
+    if (s_pair_token_valid) {
+        flags |= BLE_PAIR_FLAG_TOKEN_VALID;
+        memcpy(p->token, s_pair_token, BLE_PAIR_TOKEN_LEN);
+    }
+    p->flags = flags;
+}
+
+static void ble_send_pair_response(uint8_t opcode, uint8_t seq, uint8_t status)
+{
+    ble_pair_payload_t p;
+    ble_pair_fill_state(&p, status);
+    uint8_t payload[BLE_PAIR_PAYLOAD_LEN];
+    const size_t n = ble_build_pair_state(&p, payload, sizeof(payload));
+    if (n > 0) {
+        ble_send_response(opcode, seq, payload, n);
+    }
+}
+
+static bool ble_pair_finalize(void)
+{
+    if (s_auth_count >= BLE_AUTH_MAX_PEERS) {
+        s_pair_kind = 0;
+        s_pair_state = BLE_PAIR_STATE_FULL;
+        s_pair_app_confirmed = false;
+        s_pair_module_confirmed = false;
+        s_pair_token_valid = false;
+        memset(s_pair_token, 0, sizeof(s_pair_token));
+        memset(s_pair_client_name, 0, sizeof(s_pair_client_name));
+        s_pair_client_name_len = 0;
+        s_pair_deadline = 0;
+        return false;
+    }
+    uint8_t token[BLE_PAIR_TOKEN_LEN];
+    ble_pair_make_token(token);
+    memcpy(s_auth_tokens[s_auth_count], token, BLE_PAIR_TOKEN_LEN);
+    memset(s_auth_names[s_auth_count], 0, BLE_CLIENT_NAME_MAX);
+    if (s_pair_client_name_len > 0) {
+        memcpy(s_auth_names[s_auth_count], s_pair_client_name,
+               s_pair_client_name_len);
+    }
+    s_auth_count++;
+    (void)ble_auth_store_save();
+    memcpy(s_current_token, token, BLE_PAIR_TOKEN_LEN);
+    s_has_token = true;
+    s_authenticated = true;
+    memcpy(s_pair_token, token, BLE_PAIR_TOKEN_LEN);
+    s_pair_token_valid = true;
+    memset(s_pair_client_name, 0, sizeof(s_pair_client_name));
+    s_pair_client_name_len = 0;
+    s_pair_kind = 0;
+    s_pair_state = BLE_PAIR_STATE_PAIRED;
+    s_pair_deadline = 0;
+    ESP_LOGI(TAG, "pairing complete; %u authorised phone(s)",
+             (unsigned)s_auth_count);
+    return true;
+}
+
+static void ble_pair_clear_all(void)
+{
+    memset(s_auth_tokens, 0, sizeof(s_auth_tokens));
+    memset(s_auth_names, 0, sizeof(s_auth_names));
+    s_auth_count = 0;
+    (void)ble_auth_store_save();
+    if (s_authenticated || s_has_token) {
+        s_authenticated = false;
+        s_has_token = false;
+        memset(s_current_token, 0, sizeof(s_current_token));
+        if (s_config_owned) {
+            ble_exit_config(true);
+        }
+    }
+}
+
 static void ble_session_clear(bool notify_ui)
 {
     if (s_config_owned) {
         ble_exit_config(notify_ui);
     }
+    if (s_pair_kind != 0) {
+        v2_ui_ble_prompt_close(s_pair_session);
+    }
+    ble_pair_reset_state();
     s_connected = false;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     s_param_refresh_due = 0;
     s_authenticated = false;
-    s_auth_failures = 0;
-    s_auth_locked = false;
+    s_has_token = false;
+    memset(s_current_token, 0, sizeof(s_current_token));
     s_resp_subscribed = false;
     s_tlm_subscribed = false;
     s_chunk_data_max = BLE_CHUNK_DATA_MAX;
@@ -648,39 +999,398 @@ static void ble_send_pong_response(uint8_t seq)
     }
 }
 
-static void ble_handle_auth(const ble_frame_t *frame)
+static void ble_handle_pair_state(const ble_frame_t *frame)
 {
-    uint8_t status;
-    if (s_auth_locked) {
-        status = BLE_AUTH_LOCKED;
+    if (frame->payload_len != 0) {
+        ble_send_pair_response(BLE_OP_PAIR_STATE_RESP, frame->seq,
+                               BLE_PAIR_BAD_ARGS);
+        return;
+    }
+    ble_send_pair_response(BLE_OP_PAIR_STATE_RESP, frame->seq, BLE_PAIR_OK);
+}
+
+static void ble_handle_pair_request(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_PAIR_OK;
+    uint8_t cname[BLE_CLIENT_NAME_MAX];
+    uint8_t cname_len = 0;
+    const bool name_ok = ble_parse_pair_request_name(
+        frame->payload, frame->payload_len, cname, &cname_len);
+    if (!name_ok || !ble_name_bytes_valid(cname, cname_len, false)) {
+        status = BLE_PAIR_BAD_ARGS;
+    } else if (s_authenticated || s_pair_kind != 0) {
+        status = BLE_PAIR_BUSY;
+    } else if (s_auth_count >= BLE_AUTH_MAX_PEERS) {
+        s_pair_session = 0;
+        s_pair_code = 0;
+        s_pair_state = BLE_PAIR_STATE_FULL;
+        s_pair_app_confirmed = false;
+        s_pair_module_confirmed = false;
+        s_pair_token_valid = false;
+        memset(s_pair_token, 0, sizeof(s_pair_token));
+        memset(s_pair_client_name, 0, sizeof(s_pair_client_name));
+        s_pair_client_name_len = 0;
+        s_pair_deadline = 0;
+        status = BLE_PAIR_FULL;
     } else {
-        uint32_t pin = 0;
-        const bool parsed =
-            ble_parse_auth_request(frame->payload, frame->payload_len, &pin);
-        if (parsed && pin == BLE_APP_PIN) {
-            s_authenticated = true;
-            s_auth_failures = 0;
-            s_last_ctrl_tick = xTaskGetTickCount();
-            status = BLE_AUTH_OK;
-            ESP_LOGI(TAG, "authenticated");
+        s_pair_session = ble_pair_new_session();
+        s_pair_code = esp_random() % (BLE_PAIR_CODE_MAX + 1u);
+        s_pair_state = BLE_PAIR_STATE_WAIT;
+        s_pair_app_confirmed = false;
+        s_pair_module_confirmed = false;
+        s_pair_token_valid = false;
+        memset(s_pair_token, 0, sizeof(s_pair_token));
+        memset(s_pair_client_name, 0, sizeof(s_pair_client_name));
+        memcpy(s_pair_client_name, cname, cname_len);
+        s_pair_client_name_len = cname_len;
+        s_pair_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(BLE_PAIR_TIMEOUT_MS);
+        if (!v2_ui_ble_prompt_show(V2_UI_BLE_PROMPT_PAIR, s_pair_session,
+                                   s_pair_code, s_auth_count)) {
+            ble_pair_abort(BLE_PAIR_STATE_IDLE, false);
+            s_pair_session = 0;
+            s_pair_code = 0;
+            status = BLE_PAIR_BUSY;
         } else {
-            s_authenticated = false;
-            if (s_auth_failures < 255u) {
-                s_auth_failures++;
-            }
-            if (s_auth_failures >= BLE_MAX_AUTH_FAILURES) {
-                s_auth_locked = true;
-                ESP_LOGW(TAG, "auth locked after %u failures",
-                         (unsigned)s_auth_failures);
-            } else {
-                ESP_LOGW(TAG, "auth failed (%u/%u)",
-                         (unsigned)s_auth_failures,
-                         (unsigned)BLE_MAX_AUTH_FAILURES);
-            }
-            status = BLE_AUTH_BAD_PIN;
+            s_pair_kind = 1;
+            ESP_LOGI(TAG, "pairing requested: session=%lu code=%06lu",
+                     (unsigned long)s_pair_session,
+                     (unsigned long)s_pair_code);
         }
     }
-    ble_send_u8_response(BLE_OP_AUTH_RESP, frame->seq, status);
+    ble_send_pair_response(BLE_OP_PAIR_REQUEST_RESP, frame->seq, status);
+}
+
+static void ble_handle_pair_confirm(const ble_frame_t *frame)
+{
+    uint32_t session = 0;
+    uint8_t status = BLE_PAIR_OK;
+    if (!ble_parse_pair_session_request(frame->payload, frame->payload_len,
+                                        &session)) {
+        status = BLE_PAIR_BAD_ARGS;
+    } else if (s_pair_state == BLE_PAIR_STATE_PAIRED &&
+               session == s_pair_session) {
+        /* Idempotent reply for a lost PAIR_CONFIRM response. */
+    } else if (s_pair_kind != 1 || session != s_pair_session) {
+        status = BLE_PAIR_NO_SESSION;
+    } else {
+        s_pair_app_confirmed = true;
+        if (s_pair_module_confirmed) {
+            (void)ble_pair_finalize();
+        }
+    }
+    ble_send_pair_response(BLE_OP_PAIR_CONFIRM_RESP, frame->seq, status);
+}
+
+static void ble_handle_pair_cancel(const ble_frame_t *frame)
+{
+    uint32_t session = 0;
+    uint8_t status = BLE_PAIR_OK;
+    if (!ble_parse_pair_session_request(frame->payload, frame->payload_len,
+                                        &session)) {
+        status = BLE_PAIR_BAD_ARGS;
+    } else if (s_pair_kind != 0 && session == s_pair_session) {
+        ble_pair_abort(BLE_PAIR_STATE_CANCELLED, true);
+    } else if (session == s_pair_session &&
+               (s_pair_state == BLE_PAIR_STATE_CANCELLED ||
+                s_pair_state == BLE_PAIR_STATE_TIMEOUT ||
+                s_pair_state == BLE_PAIR_STATE_CLEAR_DONE)) {
+        /* Idempotent cancel. */
+    } else {
+        status = BLE_PAIR_NO_SESSION;
+    }
+    ble_send_pair_response(BLE_OP_PAIR_CANCEL_RESP, frame->seq, status);
+}
+
+static void ble_handle_pair_token_auth(const ble_frame_t *frame)
+{
+    uint8_t token[BLE_PAIR_TOKEN_LEN];
+    uint8_t status = BLE_PAIR_OK;
+    if (!ble_parse_pair_token_request(frame->payload, frame->payload_len,
+                                      token)) {
+        status = BLE_PAIR_BAD_ARGS;
+    } else if (s_authenticated) {
+        status = BLE_PAIR_OK;
+    } else if (ble_auth_find_token(token)) {
+        if (s_pair_kind != 0) {
+            v2_ui_ble_prompt_close(s_pair_session);
+            ble_pair_abort(BLE_PAIR_STATE_IDLE, false);
+        }
+        memcpy(s_current_token, token, BLE_PAIR_TOKEN_LEN);
+        s_has_token = true;
+        s_authenticated = true;
+        s_last_ctrl_tick = xTaskGetTickCount();
+        s_pair_state = BLE_PAIR_STATE_IDLE;
+        s_pair_session = 0;
+        s_pair_code = 0;
+        s_pair_app_confirmed = false;
+        s_pair_module_confirmed = false;
+        s_pair_token_valid = false;
+        memset(s_pair_client_name, 0, sizeof(s_pair_client_name));
+        s_pair_client_name_len = 0;
+        s_pair_deadline = 0;
+        ESP_LOGI(TAG, "authorised phone via saved token");
+    } else {
+        status = BLE_PAIR_BAD_TOKEN;
+    }
+    ble_send_pair_response(BLE_OP_PAIR_TOKEN_AUTH_RESP, frame->seq, status);
+}
+
+static void ble_handle_pair_unpair(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_PAIR_OK;
+    if (frame->payload_len != 0) {
+        status = BLE_PAIR_BAD_ARGS;
+    } else {
+        if (s_pair_kind != 0) {
+            v2_ui_ble_prompt_close(s_pair_session);
+            ble_pair_abort(BLE_PAIR_STATE_IDLE, false);
+        }
+        if (s_has_token) {
+            ble_auth_remove_token(s_current_token);
+        }
+        if (s_authenticated || s_has_token) {
+            s_authenticated = false;
+            s_has_token = false;
+            memset(s_current_token, 0, sizeof(s_current_token));
+            if (s_config_owned) {
+                ble_exit_config(true);
+            }
+        }
+        s_pair_state = BLE_PAIR_STATE_IDLE;
+        s_pair_session = 0;
+        s_pair_code = 0;
+        s_pair_app_confirmed = false;
+        s_pair_module_confirmed = false;
+        s_pair_token_valid = false;
+        memset(s_pair_token, 0, sizeof(s_pair_token));
+        s_pair_deadline = 0;
+    }
+    ble_send_pair_response(BLE_OP_PAIR_UNPAIR_RESP, frame->seq, status);
+}
+
+static void ble_handle_pair_clear(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_PAIR_OK;
+    if (frame->payload_len != 0) {
+        status = BLE_PAIR_BAD_ARGS;
+    } else if (s_pair_kind != 0) {
+        status = BLE_PAIR_BUSY;
+    } else if (s_auth_count == 0) {
+        s_pair_session = 0;
+        s_pair_code = 0;
+        s_pair_state = BLE_PAIR_STATE_CLEAR_DONE;
+        s_pair_app_confirmed = false;
+        s_pair_module_confirmed = false;
+        s_pair_token_valid = false;
+        memset(s_pair_token, 0, sizeof(s_pair_token));
+        s_pair_deadline = 0;
+    } else {
+        s_pair_session = ble_pair_new_session();
+        s_pair_code = 0;
+        s_pair_state = BLE_PAIR_STATE_CLEAR_WAIT;
+        s_pair_app_confirmed = false;
+        s_pair_module_confirmed = false;
+        s_pair_token_valid = false;
+        memset(s_pair_token, 0, sizeof(s_pair_token));
+        s_pair_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(BLE_PAIR_TIMEOUT_MS);
+        if (!v2_ui_ble_prompt_show(V2_UI_BLE_PROMPT_CLEAR, s_pair_session,
+                                   0, s_auth_count)) {
+            ble_pair_abort(BLE_PAIR_STATE_IDLE, false);
+            s_pair_session = 0;
+            status = BLE_PAIR_BUSY;
+        } else {
+            s_pair_kind = 2;
+            ESP_LOGI(TAG, "clear authorisation requested: %u device(s)",
+                     (unsigned)s_auth_count);
+        }
+    }
+    ble_send_pair_response(BLE_OP_PAIR_CLEAR_RESP, frame->seq, status);
+}
+
+static void ble_handle_get_theme(const ble_frame_t *frame)
+{
+    if (frame->payload_len != 0) {
+        return;
+    }
+    ble_theme_payload_t t;
+    memset(&t, 0, sizeof(t));
+    t.bg = v2_theme_color_bg();
+    t.panel = v2_theme_color_panel();
+    t.accent = v2_theme_color_accent();
+    t.alert = v2_theme_color_alert();
+    t.text = v2_theme_color_text();
+    t.text_dim = v2_theme_color_text_dim();
+    t.ui_style = v2_theme_ui_style();
+    t.anim_speed = v2_theme_anim_speed();
+    t.anim_curve = v2_theme_anim_curve();
+    uint8_t payload[BLE_THEME_PAYLOAD_LEN];
+    const size_t n = ble_build_theme(&t, payload, sizeof(payload));
+    if (n > 0) {
+        ble_send_response(BLE_OP_GET_THEME_RESP, frame->seq, payload, n);
+    }
+}
+
+static void ble_send_pairs_response(uint8_t seq, uint8_t status)
+{
+    ble_pairs_payload_t p;
+    memset(&p, 0, sizeof(p));
+    p.status = status;
+    p.count = s_auth_count;
+    p.current_index = 0xFF;
+    size_t name_len = strnlen(s_ble_name, sizeof(s_ble_name));
+    if (name_len > BLE_BLE_NAME_MAX) {
+        name_len = BLE_BLE_NAME_MAX;
+    }
+    p.name_len = (uint8_t)name_len;
+    memcpy(p.name, s_ble_name, name_len);
+    for (uint8_t i = 0; i < s_auth_count; i++) {
+        ble_peer_entry_t *e = &p.peers[i];
+        const bool current = s_authenticated && s_has_token &&
+                             ble_token_equal(s_auth_tokens[i], s_current_token);
+        e->flags = current ? BLE_PEER_FLAG_CURRENT : 0;
+        e->id = ble_token_id(s_auth_tokens[i]);
+        const size_t nlen = strnlen((const char *)s_auth_names[i],
+                                    BLE_CLIENT_NAME_MAX);
+        e->name_len = (uint8_t)nlen;
+        memcpy(e->name, s_auth_names[i], nlen);
+        if (current) {
+            p.current_index = i;
+        }
+    }
+    uint8_t payload[300];
+    const size_t n = ble_build_pairs_response(&p, payload, sizeof(payload));
+    if (n > 0) {
+        ble_send_response(BLE_OP_GET_PAIRS_RESP, seq, payload, n);
+    }
+}
+
+static void ble_handle_get_pairs(const ble_frame_t *frame)
+{
+    ble_send_pairs_response(frame->seq,
+                            frame->payload_len == 0 ? BLE_MANAGE_OK
+                                                    : BLE_MANAGE_BAD_ARGS);
+}
+
+static void ble_handle_delete_pair(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_MANAGE_OK;
+    uint8_t flags = 0;
+    uint32_t id = 0;
+    if (!ble_parse_delete_pair_request(frame->payload, frame->payload_len, &id)) {
+        status = BLE_MANAGE_BAD_ARGS;
+    } else if (!s_authenticated) {
+        status = BLE_MANAGE_AUTH_REQUIRED;
+    } else {
+        int found = -1;
+        for (uint8_t i = 0; i < s_auth_count; i++) {
+            if (ble_token_id(s_auth_tokens[i]) == id) {
+                found = (int)i;
+                break;
+            }
+        }
+        if (found < 0) {
+            status = BLE_MANAGE_NOT_FOUND;
+        } else {
+            const bool local = s_has_token &&
+                               ble_token_equal(s_auth_tokens[found], s_current_token);
+            ble_auth_remove_index((uint8_t)found);
+            if (local) {
+                s_authenticated = false;
+                s_has_token = false;
+                memset(s_current_token, 0, sizeof(s_current_token));
+                flags |= BLE_DELETE_FLAG_LOCAL_REMOVED;
+                if (s_config_owned) {
+                    ble_exit_config(true);
+                }
+            }
+            ESP_LOGI(TAG, "deleted paired phone; %u remain",
+                     (unsigned)s_auth_count);
+        }
+    }
+    uint8_t payload[BLE_DELETE_RSP_LEN];
+    const size_t n = ble_build_delete_pair_response(status, s_auth_count, flags,
+                                                    payload, sizeof(payload));
+    if (n > 0) {
+        ble_send_response(BLE_OP_DELETE_PAIR_RESP, frame->seq, payload, n);
+    }
+}
+
+static void ble_handle_set_ble_name(const ble_frame_t *frame)
+{
+    uint8_t status = BLE_MANAGE_OK;
+    if (!s_authenticated) {
+        status = BLE_MANAGE_AUTH_REQUIRED;
+    } else if (!ble_name_bytes_valid(frame->payload, frame->payload_len, false)) {
+        status = BLE_MANAGE_BAD_ARGS;
+    } else {
+        char candidate[BLE_BLE_NAME_MAX + 1];
+        memset(candidate, 0, sizeof(candidate));
+        memcpy(candidate, frame->payload, frame->payload_len);
+        if (!ble_name_store_save(candidate)) {
+            status = BLE_MANAGE_FAILED;
+        } else {
+            memcpy(s_ble_name, candidate, sizeof(s_ble_name));
+            const int rc = ble_svc_gap_device_name_set(s_ble_name);
+            if (rc != 0) {
+                ESP_LOGW(TAG, "gap device name set failed: %d", rc);
+            }
+            ESP_LOGI(TAG, "BLE name set to %s", s_ble_name);
+        }
+    }
+    const size_t cur_len = strnlen(s_ble_name, sizeof(s_ble_name));
+    const uint8_t name_len = (uint8_t)(cur_len > BLE_BLE_NAME_MAX
+                                           ? BLE_BLE_NAME_MAX : cur_len);
+    uint8_t payload[BLE_NAME_RSP_HEADER_LEN + BLE_BLE_NAME_MAX];
+    const size_t n = ble_build_ble_name_response(
+        status, (const uint8_t *)s_ble_name, name_len, payload, sizeof(payload));
+    if (n > 0) {
+        ble_send_response(BLE_OP_SET_BLE_NAME_RESP, frame->seq, payload, n);
+    }
+}
+
+static void ble_pair_periodic(TickType_t now)
+{
+    if (s_pair_kind == 0) {
+        return;
+    }
+    uint8_t decision = 0;
+    if (v2_ui_ble_prompt_poll(s_pair_session, &decision)) {
+        if (decision == V2_UI_BLE_PROMPT_CONFIRM) {
+            if (s_pair_kind == 1) {
+                s_pair_module_confirmed = true;
+                /* The physical module confirmation is sufficient; the phone
+                 * does not need a separate confirm click. */
+                (void)ble_pair_finalize();
+            } else if (s_pair_kind == 2) {
+                ble_pair_clear_all();
+                s_pair_module_confirmed = true;
+                s_pair_kind = 0;
+                s_pair_state = BLE_PAIR_STATE_CLEAR_DONE;
+                s_pair_deadline = 0;
+                s_pair_app_confirmed = false;
+                s_pair_token_valid = false;
+                memset(s_pair_token, 0, sizeof(s_pair_token));
+                ESP_LOGI(TAG, "all authorised phones cleared");
+            }
+        } else {
+            if (s_pair_kind == 1) {
+                ble_pair_abort(BLE_PAIR_STATE_CANCELLED, false);
+                s_pair_code = 0;
+            } else {
+                ble_pair_abort(BLE_PAIR_STATE_CANCELLED, false);
+            }
+            ESP_LOGI(TAG, "prompt cancelled on module");
+        }
+        if (s_pair_kind == 0) {
+            return;
+        }
+    }
+    if (s_pair_kind != 0 && (int32_t)(now - s_pair_deadline) >= 0) {
+        const uint8_t kind = s_pair_kind;
+        (void)kind;
+        ble_pair_abort(BLE_PAIR_STATE_TIMEOUT, true);
+        ESP_LOGW(TAG, "pairing prompt timed out");
+    }
 }
 
 static void ble_handle_enter_config(const ble_frame_t *frame)
@@ -1281,7 +1991,17 @@ static bool ble_is_request_opcode(uint8_t opcode)
     switch (opcode) {
     case BLE_OP_PING:
     case BLE_OP_GET_STATUS:
-    case BLE_OP_AUTH:
+    case BLE_OP_PAIR_STATE:
+    case BLE_OP_PAIR_REQUEST:
+    case BLE_OP_PAIR_CONFIRM:
+    case BLE_OP_PAIR_CANCEL:
+    case BLE_OP_PAIR_TOKEN_AUTH:
+    case BLE_OP_PAIR_UNPAIR:
+    case BLE_OP_PAIR_CLEAR:
+    case BLE_OP_GET_THEME:
+    case BLE_OP_GET_PAIRS:
+    case BLE_OP_DELETE_PAIR:
+    case BLE_OP_SET_BLE_NAME:
     case BLE_OP_ENTER_CONFIG:
     case BLE_OP_EXIT_CONFIG:
     case BLE_OP_GET_PARAM:
@@ -1335,8 +2055,38 @@ static void ble_handle_frame(const ble_frame_t *frame)
             ble_send_status_response(frame->seq);
         }
         break;
-    case BLE_OP_AUTH:
-        ble_handle_auth(frame);
+    case BLE_OP_PAIR_STATE:
+        ble_handle_pair_state(frame);
+        break;
+    case BLE_OP_PAIR_REQUEST:
+        ble_handle_pair_request(frame);
+        break;
+    case BLE_OP_PAIR_CONFIRM:
+        ble_handle_pair_confirm(frame);
+        break;
+    case BLE_OP_PAIR_CANCEL:
+        ble_handle_pair_cancel(frame);
+        break;
+    case BLE_OP_PAIR_TOKEN_AUTH:
+        ble_handle_pair_token_auth(frame);
+        break;
+    case BLE_OP_PAIR_UNPAIR:
+        ble_handle_pair_unpair(frame);
+        break;
+    case BLE_OP_PAIR_CLEAR:
+        ble_handle_pair_clear(frame);
+        break;
+    case BLE_OP_GET_THEME:
+        ble_handle_get_theme(frame);
+        break;
+    case BLE_OP_GET_PAIRS:
+        ble_handle_get_pairs(frame);
+        break;
+    case BLE_OP_DELETE_PAIR:
+        ble_handle_delete_pair(frame);
+        break;
+    case BLE_OP_SET_BLE_NAME:
+        ble_handle_set_ble_name(frame);
         break;
     case BLE_OP_ENTER_CONFIG:
         ble_handle_enter_config(frame);
@@ -1685,6 +2435,7 @@ static void ble_app_task(void *arg)
         }
 
         now = xTaskGetTickCount();
+        ble_pair_periodic(now);
         ble_periodic(now);
 
         if (s_connected && s_tlm_subscribed && !s_config_owned) {
@@ -1746,9 +2497,10 @@ static void ble_reset_session_state(void)
     s_cmd_drops = 0;
     s_connected = false;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    ble_pair_reset_state();
     s_authenticated = false;
-    s_auth_failures = 0;
-    s_auth_locked = false;
+    s_has_token = false;
+    memset(s_current_token, 0, sizeof(s_current_token));
     s_config_owned = false;
     s_resp_subscribed = false;
     s_tlm_subscribed = false;
@@ -1778,6 +2530,8 @@ esp_err_t ble_app_start(void)
     s_paused_ack = false;
     s_synced = false;
     ble_reset_session_state();
+    ble_auth_store_load();
+    ble_name_store_load_or_init();
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {
@@ -1804,7 +2558,7 @@ esp_err_t ble_app_start(void)
         (void)nimble_port_deinit();
         return ESP_FAIL;
     }
-    rc = ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
+    rc = ble_svc_gap_device_name_set(s_ble_name);
     if (rc != 0) {
         ESP_LOGW(TAG, "gap device name set failed: %d", rc);
     }
@@ -1823,7 +2577,7 @@ esp_err_t ble_app_start(void)
 
     nimble_port_freertos_init(ble_host_task);
     s_started = true;
-    ESP_LOGI(TAG, "BLE GATT server started (%s), heap %lu", BLE_DEVICE_NAME,
+    ESP_LOGI(TAG, "BLE GATT server started (%s), heap %lu", s_ble_name,
              (unsigned long)esp_get_free_heap_size());
     return ESP_OK;
 }

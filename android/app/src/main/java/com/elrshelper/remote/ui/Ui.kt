@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -101,6 +102,15 @@ object Ui {
         )) {
             val button = dialog.getButton(which)
             if (button != null) styleDialogButton(button)
+        }
+        val negative = dialog.getButton(AlertDialog.BUTTON_NEGATIVE) ?: return
+        val lp = negative.layoutParams
+        if (lp is ViewGroup.MarginLayoutParams) {
+            val gap = dp(negative.context, 8f)
+            if (lp.marginEnd != gap) {
+                lp.marginEnd = gap
+                negative.layoutParams = lp
+            }
         }
     }
 

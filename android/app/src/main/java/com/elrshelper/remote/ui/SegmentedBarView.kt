@@ -26,7 +26,7 @@ class SegmentedBarView @JvmOverloads constructor(
     private val fillPaint = Paint().apply { isAntiAlias = false }
 
     private val segmentGap = dp(3f)
-    private val barHeight = dp(7f)
+    private val barHeight = dp(10f)
 
     fun setProgress(value: Int?, color: Int = context.getColor(R.color.accent)) {
         val clamped = value?.coerceIn(0, 100)

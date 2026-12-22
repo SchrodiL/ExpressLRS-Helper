@@ -282,7 +282,7 @@ class ProtocolControllerTest {
         h.transport.autoReply = true
         val a = h.request(Opcodes.PING)
         val b = h.request(Opcodes.GET_STATUS)
-        val c = h.request(Opcodes.AUTH, hexToBytes("40e20100"))
+        val c = h.request(Opcodes.GET_THEME, hexToBytes("40e20100"))
         assertEquals(1, h.transport.sent.size)
         assertEquals(2, h.controller.queuedCount)
 
@@ -297,13 +297,13 @@ class ProtocolControllerTest {
         assertTrue(h.outcome(b) is RequestOutcome.Success)
         assertEquals(3, h.transport.sent.size)
         val frameC = FrameCodec.decode(sentFrame(h.transport.sent[2]))!!
-        assertEquals(Opcodes.AUTH, frameC.opcode)
+        assertEquals(Opcodes.GET_THEME, frameC.opcode)
         assertEquals(3, frameC.seq)
         assertArrayEquals(hexToBytes("40e20100"), frameC.payload)
 
-        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.AUTH_RESP, 3, byteArrayOf(0)))
+        h.controller.onResponseFrame(FrameCodec.encode(Opcodes.GET_THEME_RESP, 3, byteArrayOf(0)))
         val outC = h.outcome(c) as RequestOutcome.Success
-        assertEquals(Opcodes.AUTH_RESP, outC.opcode)
+        assertEquals(Opcodes.GET_THEME_RESP, outC.opcode)
         assertArrayEquals(byteArrayOf(0), outC.payload)
         assertFalse(h.controller.isBusy)
         assertEquals(0, h.scheduler.pendingCount())
@@ -315,7 +315,7 @@ class ProtocolControllerTest {
         h.transport.autoReply = null
         val a = h.request(Opcodes.PING)
         val b = h.request(Opcodes.GET_STATUS)
-        val c = h.request(Opcodes.AUTH)
+        val c = h.request(Opcodes.GET_THEME)
         h.transport.complete(0, true)
         assertEquals(1, h.scheduler.pendingCount())
 

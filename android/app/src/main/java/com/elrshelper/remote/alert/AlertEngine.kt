@@ -68,8 +68,8 @@ data class AlertThresholds(
     val lowBatteryCellMv: Int = 3700,
     /** per-cell voltage <= this value (mV) triggers critical_battery (default 3500 mV). */
     val criticalBatteryCellMv: Int = 3500,
-    /** Repeat behaviour shared by all alerts (default CONTINUOUS). */
-    val alertRepeatMode: AlertRepeatMode = AlertRepeatMode.CONTINUOUS,
+    /** Repeat behaviour shared by all alerts (default SINGLE, once per trigger). */
+    val alertRepeatMode: AlertRepeatMode = AlertRepeatMode.SINGLE,
     /** Continuous re-announcement interval shared by all alerts (default 10 s). */
     val cooldownMs: Long = 10_000L,
     /** Repeat count per trigger when alertRepeatMode == SINGLE (default 1). */

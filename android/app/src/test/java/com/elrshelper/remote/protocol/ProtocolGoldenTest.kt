@@ -48,13 +48,6 @@ class ProtocolGoldenTest {
     }
 
     @Test
-    fun authFrameGoldenVector() {
-        val payload = RequestPayloads.auth(ProtocolConstants.DEFAULT_PIN)
-        assertArrayEquals(hexToBytes("40e20100"), payload)
-        assertEquals("010301040040e201001816", FrameCodec.encode(Opcodes.AUTH, 1, payload).toHex())
-    }
-
-    @Test
     fun controlFramesGoldenVectors() {
         assertEquals("0102070000a5d3", FrameCodec.encode(Opcodes.GET_STATUS, 7, ByteArray(0)).toHex())
         assertEquals("01100500000a4b", FrameCodec.encode(Opcodes.ENTER_CONFIG, 5, ByteArray(0)).toHex())

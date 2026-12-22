@@ -32,7 +32,7 @@ extern "C" {
 #define BLE_CHUNK_DATA_MAX            16
 #define BLE_CHUNK_MAX_LEN             (BLE_CHUNK_HEADER_LEN + BLE_CHUNK_DATA_MAX) /* 20 */
 /* Large chunks are opt-in per connection (PING payload with the requested
- * data size), capped at 128 data bytes, so legacy 16-byte peers keep working. */
+ * data size), capped at 128 data bytes; unnegotiated 16-byte chunks still work. */
 #define BLE_CHUNK_DATA_MAX_LARGE      128
 #define BLE_CHUNK_MAX_LEN_LARGE       (BLE_CHUNK_HEADER_LEN + BLE_CHUNK_DATA_MAX_LARGE) /* 132 */
 #define BLE_CHUNK_MAX_COUNT           32 /* ceil(BLE_PROTO_MAX_FRAME / 16) */
@@ -40,7 +40,17 @@ extern "C" {
 /* ---- frame opcodes ---- */
 #define BLE_OP_PING                   0x01
 #define BLE_OP_GET_STATUS             0x02
-#define BLE_OP_AUTH                   0x03
+#define BLE_OP_PAIR_STATE             0x04
+#define BLE_OP_PAIR_REQUEST           0x05
+#define BLE_OP_PAIR_CONFIRM           0x06
+#define BLE_OP_PAIR_CANCEL            0x07
+#define BLE_OP_PAIR_TOKEN_AUTH        0x08
+#define BLE_OP_PAIR_UNPAIR            0x09
+#define BLE_OP_PAIR_CLEAR             0x0A
+#define BLE_OP_GET_THEME              0x0B
+#define BLE_OP_GET_PAIRS              0x0C
+#define BLE_OP_DELETE_PAIR            0x0D
+#define BLE_OP_SET_BLE_NAME           0x0E
 #define BLE_OP_ENTER_CONFIG           0x10
 #define BLE_OP_EXIT_CONFIG            0x11
 #define BLE_OP_GET_PARAM              0x20
@@ -59,7 +69,17 @@ extern "C" {
 
 #define BLE_OP_PONG                   0x81
 #define BLE_OP_STATUS                 0x82
-#define BLE_OP_AUTH_RESP              0x83
+#define BLE_OP_PAIR_STATE_RESP        0x84
+#define BLE_OP_PAIR_REQUEST_RESP      0x85
+#define BLE_OP_PAIR_CONFIRM_RESP      0x86
+#define BLE_OP_PAIR_CANCEL_RESP       0x87
+#define BLE_OP_PAIR_TOKEN_AUTH_RESP   0x88
+#define BLE_OP_PAIR_UNPAIR_RESP       0x89
+#define BLE_OP_PAIR_CLEAR_RESP        0x8A
+#define BLE_OP_GET_THEME_RESP         0x8B
+#define BLE_OP_GET_PAIRS_RESP         0x8C
+#define BLE_OP_DELETE_PAIR_RESP       0x8D
+#define BLE_OP_SET_BLE_NAME_RESP      0x8E
 #define BLE_OP_CONFIG_ENTER_RESP      0x90
 #define BLE_OP_CONFIG_EXIT_RESP       0x91
 #define BLE_OP_PARAM_RESP             0xA0
@@ -78,12 +98,88 @@ extern "C" {
 #define BLE_OP_TELEMETRY_EVENT        0xE0
 #define BLE_OP_RESPONSE_BIT           0x80
 
-/* ---- small payload status codes ---- */
+/* ---- pairing / persistent authorisation (0x04..0x0A) ----
+ * A phone pairs once with a random six-digit code shown on both screens.
+ * The module physically confirms the code (PAIR_CONFIRM from the phone is
+ * optional); the firmware then stores a random 128-bit token in NVS and
+ * returns it to the phone. Reconnecting phones authenticate with that token
+ * and never see the code again. Up to BLE_AUTH_MAX_PEERS phones may be
+ * authorised per helper; the phone keeps one token per board address. */
+#define BLE_PAIR_TOKEN_LEN            16
+#define BLE_AUTH_MAX_PEERS            8
+#define BLE_PAIR_CODE_MAX             999999u
+
 enum {
-    BLE_AUTH_OK = 0,
-    BLE_AUTH_BAD_PIN = 1,
-    BLE_AUTH_LOCKED = 2,
+    BLE_PAIR_OK = 0,
+    BLE_PAIR_BAD_TOKEN = 1,
+    BLE_PAIR_BUSY = 2,
+    BLE_PAIR_FULL = 3,
+    BLE_PAIR_BAD_ARGS = 4,
+    BLE_PAIR_NO_SESSION = 5,
 };
+
+enum {
+    BLE_PAIR_STATE_IDLE = 0,
+    BLE_PAIR_STATE_WAIT = 1,
+    BLE_PAIR_STATE_PAIRED = 2,
+    BLE_PAIR_STATE_CANCELLED = 3,
+    BLE_PAIR_STATE_TIMEOUT = 4,
+    BLE_PAIR_STATE_CLEAR_WAIT = 5,
+    BLE_PAIR_STATE_CLEAR_DONE = 6,
+    BLE_PAIR_STATE_FULL = 7,
+};
+
+#define BLE_PAIR_FLAG_AUTHORIZED       (1u << 0)
+#define BLE_PAIR_FLAG_APP_CONFIRMED    (1u << 1)
+#define BLE_PAIR_FLAG_MODULE_CONFIRMED (1u << 2)
+#define BLE_PAIR_FLAG_TOKEN_VALID      (1u << 3)
+
+typedef struct {
+    uint8_t status;            /* BLE_PAIR_* */
+    uint8_t state;             /* BLE_PAIR_STATE_* */
+    uint8_t flags;             /* BLE_PAIR_FLAG_* */
+    uint8_t authorized_count;  /* phones stored on the helper (0..8) */
+    uint32_t session;          /* pairing / clear session id */
+    uint32_t code;             /* six-digit pairing code (0 for clear) */
+    uint8_t token[BLE_PAIR_TOKEN_LEN]; /* valid when TOKEN_VALID is set */
+} ble_pair_payload_t;
+
+#define BLE_PAIR_PAYLOAD_LEN          28
+
+/* ---- connection management (0x0C..0x0E) ----
+ * Lists the phones remembered by the helper (with optional client labels),
+ * removes one remembered phone, and renames the module's BLE device name. */
+#define BLE_BLE_NAME_MAX              24
+#define BLE_CLIENT_NAME_MAX           24
+#define BLE_PEER_NAME_MAX             24
+#define BLE_PEER_FLAG_CURRENT         (1u << 0)
+#define BLE_DELETE_FLAG_LOCAL_REMOVED (1u << 0)
+#define BLE_DELETE_RSP_LEN            3
+#define BLE_NAME_RSP_HEADER_LEN       2
+
+enum {
+    BLE_MANAGE_OK = 0,
+    BLE_MANAGE_AUTH_REQUIRED = 1,
+    BLE_MANAGE_BAD_ARGS = 2,
+    BLE_MANAGE_NOT_FOUND = 3,
+    BLE_MANAGE_FAILED = 4,
+};
+
+typedef struct {
+    uint8_t flags;             /* BLE_PEER_FLAG_* */
+    uint32_t id;               /* FNV-1a fingerprint of the 16-byte token */
+    uint8_t name_len;          /* 0..BLE_PEER_NAME_MAX */
+    uint8_t name[BLE_PEER_NAME_MAX]; /* optional client label, not NUL padded */
+} ble_peer_entry_t;
+
+typedef struct {
+    uint8_t status;            /* BLE_MANAGE_* */
+    uint8_t count;             /* 0..BLE_AUTH_MAX_PEERS */
+    uint8_t current_index;     /* 0..count-1 or 0xFF when none */
+    uint8_t name_len;          /* current BLE name length, 0..BLE_BLE_NAME_MAX */
+    char name[BLE_BLE_NAME_MAX];
+    ble_peer_entry_t peers[BLE_AUTH_MAX_PEERS];
+} ble_pairs_payload_t;
 
 enum {
     BLE_CONFIG_ENTER_OK = 0,
@@ -269,7 +365,9 @@ enum {
 #define BLE_CAP_LARGE_CHUNKS          (1u << 6)
 #define BLE_CAP_MODEL_ID_WRITE        (1u << 7)
 #define BLE_CAP_PROFILES              (1u << 8)
-#define BLE_CAP_ALL                   (0x01FFu)
+#define BLE_CAP_PAIRING               (1u << 9)
+#define BLE_CAP_MANAGE                (1u << 10)
+#define BLE_CAP_ALL                   (0x07FFu)
 
 typedef struct {
     uint8_t protocol_version;
@@ -279,6 +377,22 @@ typedef struct {
     uint16_t capabilities;
     uint8_t mode;
 } ble_pong_payload_t;
+
+/* ---- active theme (0x0B) ---- */
+#define BLE_THEME_PAYLOAD_LEN         16
+
+typedef struct {
+    uint16_t bg;
+    uint16_t panel;
+    uint16_t accent;
+    uint16_t alert;
+    uint16_t text;
+    uint16_t text_dim;
+    uint8_t ui_style;     /* 0 classic, 1 ELRS */
+    uint8_t anim_speed;   /* percent, 25..250 */
+    uint8_t anim_curve;   /* 0..4 */
+    uint8_t reserved;
+} ble_theme_payload_t;
 
 /* ---- STATUS / flags ---- */
 #define BLE_STATUS_MODULE_ID               0xEEu
@@ -536,10 +650,38 @@ bool ble_parse_pong(const uint8_t *payload, size_t len, ble_pong_payload_t *out)
 size_t ble_build_status(const ble_status_payload_t *s, uint8_t *out, size_t cap);
 bool ble_parse_status(const uint8_t *payload, size_t len, ble_status_payload_t *out);
 
-size_t ble_build_auth_request(uint32_t pin, uint8_t *out, size_t cap);
-bool ble_parse_auth_request(const uint8_t *payload, size_t len, uint32_t *pin_out);
-size_t ble_build_auth_response(uint8_t status, uint8_t *out, size_t cap);
-bool ble_parse_auth_response(const uint8_t *payload, size_t len, uint8_t *status_out);
+size_t ble_build_pair_state(const ble_pair_payload_t *p, uint8_t *out, size_t cap);
+bool ble_parse_pair_state(const uint8_t *payload, size_t len, ble_pair_payload_t *out);
+uint32_t ble_token_id(const uint8_t token[BLE_PAIR_TOKEN_LEN]);
+size_t ble_build_pair_request_name(const uint8_t *name, uint8_t name_len,
+                                   uint8_t *out, size_t cap);
+bool ble_parse_pair_request_name(const uint8_t *payload, size_t len,
+                                 uint8_t *name_out, uint8_t *name_len_out);
+size_t ble_build_delete_pair_request(uint32_t id, uint8_t *out, size_t cap);
+bool ble_parse_delete_pair_request(const uint8_t *payload, size_t len,
+                                   uint32_t *id_out);
+size_t ble_build_pairs_response(const ble_pairs_payload_t *p, uint8_t *out, size_t cap);
+bool ble_parse_pairs_response(const uint8_t *payload, size_t len,
+                              ble_pairs_payload_t *out);
+size_t ble_build_delete_pair_response(uint8_t status, uint8_t count, uint8_t flags,
+                                      uint8_t *out, size_t cap);
+bool ble_parse_delete_pair_response(const uint8_t *payload, size_t len,
+                                    uint8_t *status_out, uint8_t *count_out,
+                                    uint8_t *flags_out);
+size_t ble_build_ble_name_response(uint8_t status, const uint8_t *name,
+                                   uint8_t name_len, uint8_t *out, size_t cap);
+bool ble_parse_ble_name_response(const uint8_t *payload, size_t len,
+                                 uint8_t *status_out, uint8_t *name_out,
+                                 uint8_t *name_len_out);
+size_t ble_build_pair_token_request(const uint8_t token[BLE_PAIR_TOKEN_LEN],
+                                    uint8_t *out, size_t cap);
+bool ble_parse_pair_token_request(const uint8_t *payload, size_t len,
+                                  uint8_t token_out[BLE_PAIR_TOKEN_LEN]);
+size_t ble_build_pair_session_request(uint32_t session, uint8_t *out, size_t cap);
+bool ble_parse_pair_session_request(const uint8_t *payload, size_t len,
+                                    uint32_t *session_out);
+size_t ble_build_theme(const ble_theme_payload_t *t, uint8_t *out, size_t cap);
+bool ble_parse_theme(const uint8_t *payload, size_t len, ble_theme_payload_t *out);
 
 size_t ble_build_config_enter_response(uint8_t status, uint8_t *out, size_t cap);
 bool ble_parse_config_enter_response(const uint8_t *payload, size_t len, uint8_t *status_out);
