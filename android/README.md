@@ -69,7 +69,7 @@
    - `VoicePlayer`：`SoundPool`（`maxStreams = 1`）启动时预加载 10 个音频并解析 WAV `data/byteRate` 计算时长；`AudioAttributes(USAGE_MEDIA, CONTENT_TYPE_SPEECH)`；播放前请求 `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`（API 26+ `AudioFocusRequest`），播放结束或丢失焦点时放弃焦点/停止。
    - 同一时间只播一个音频；更高优先级的新告警会打断正在播放的低优先级告警；否则按优先级排队（同级先进先出、同音频去重）；排队的告警在播放前若条件已恢复则丢弃。
    - 静音开关（实时遥测卡片右上角按钮，持久化到 SharedPreferences）立即停止当前音频并丢弃队列，同时屏蔽新的语音（包括配置进入/退出提示音）。
-   - 阈值设置对话框（`阈值` 按钮）：低 LQ 阈值（默认 70%）、低 RSSI 阈值（默认 90，幅值越大越弱）、低电量单芯电压（默认 3.50 V）、严重低电量单芯电压（默认 3.30 V）；已移除低电量/严重低电量百分比阈值。普通告警与严重低电量各有一组重复方式下拉框：`持续` 时可设置播报间隔（1–120 s，默认分别 10 s / 15 s），条件持续期间按间隔重复播报；`单次` 时可设置播报次数（1–10 次，默认 1），每次触发由 `VoicePlayer` 连续播放指定次数，之后保持静默直到条件恢复再次触发。带输入校验与“恢复默认”，保存到 `elrs_helper_prefs` 并立即应用到正在运行的 `AlertEngine`。
+   - 阈值设置对话框（`阈值` 按钮）：低 LQ 阈值（默认 70%）、低 RSSI 阈值（输入负数 dBm，默认 -90 dBm）、低电量单芯电压（默认 3.70 V）、严重低电量单芯电压（默认 3.50 V）；已移除低电量/严重低电量百分比阈值。所有告警共用一组重复设置：`持续` 时可设置播报间隔（1–120 s，默认 10 s），条件持续期间按间隔重复播报；`单次` 时可设置播报次数（1–10 次，默认 1），每次触发由 `VoicePlayer` 连续播放指定次数，之后保持静默直到条件恢复再次触发。带输入校验与“恢复默认”，保存到 `elrs_helper_prefs` 并立即应用到正在运行的 `AlertEngine`。
 
 6. **FC 通道功能读取与播报（MSP-over-CRSF）**
    - 固件在监控/RC 转发模式下通过 ELRS 的 MSP-over-CRSF 隧道读取 BF/INAV 的 `FC_VARIANT`、`API_VERSION`、`FC_VERSION`、`RX_MAP`、`MODE_RANGES`；BF 额外读取 `BOXIDS`/`BOXNAMES`（含分页与校验），INAV 跳过 `BOXIDS`/`BOXNAMES` 并按内置 INAV 永久模式 ID 表解析名称（INAV 无分页且 MSP 遥测响应缓冲可能放不下完整 BOXNAMES）。结果异步逐条缓存（最多 40 个模式范围）；BLE 新增 `0x30 FC_FETCH_START`、`0x31 FC_FETCH_STATUS`、`0x32 FC_GET_MODE` 与能力位 bit5。
@@ -94,10 +94,10 @@
 |---|---|---|---|
 | 1 | `module_lost` | 模块曾经连接过（遥测 flags bit7 或 STATUS flags bit0 为真），之后最新报告为未连接 | 持续，10 s |
 | 2 | `telemetry_lost` | BLE 已连接且：从未收到遥测时距连接 ≥ 3 s；或距最近遥测通知 > 2 s（严格大于） | 持续，10 s |
-| 3 | `critical_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.3 V | 持续，15 s |
+| 3 | `critical_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.5 V | 持续，10 s |
 | 4 | `link_lost` | `linkValid` 且（`uplink_lq == 0` 或（`elrsValid` 且 ELRS connected 位为假）） | 持续，10 s |
 | 5 | `gps_lost` | GPS 曾经有效，之后 `gpsValid` 为假且距最后一次有效 > 2 s（遥测超时期间不单独触发） | 持续，10 s |
-| 6 | `low_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.5 V，且未触发 `critical_battery` | 持续，10 s |
+| 6 | `low_battery` | `batteryValid` 且电芯数 > 0 且单芯电压 ≤ 3.7 V，且未触发 `critical_battery` | 持续，10 s |
 | 7 | `low_rssi` | `linkValid` 且未判定 `link_lost` 且当前有源天线 RSSI 幅值 `> 90`（越大越弱，即弱于 -90 dBm） | 持续，10 s |
 | 8 | `low_lq` | `linkValid` 且未判定 `link_lost` 且 `0 < uplink_lq < 70` | 持续，10 s |
 
@@ -239,7 +239,7 @@ cd android
 - 参数范围依赖固件下发的 `min`/`max`/`float_min`/`float_max`：`min == max == 0` 的整数描述符或 `float_min == float_max == 0` 的浮点描述符按“未提供范围”处理（仅按 CRSF 类型范围校验/不限制浮点范围）；`string_max_len == 0` 时回退到 57 字节上限。
 - `RF 模式`、`TX 功率` 直接显示协议原始索引值（未内置 CRSF 表映射为具体速率/功率文本）；高度、速度、航向、姿态仅做规范规定的单位换算。
 - FC 功能读取依赖：FC 固件启用 `USE_MSP_OVER_TELEMETRY`（BF/INAV 常见目标默认启用）、接收机以 CRSF 协议输出到 FC、ELRS 链路已连接且遥测比例非 Off。读取在低遥测比例下可能需要数秒到数十秒；固件会按请求重试与超时。INAV 使用内置永久 ID 名称表（INAV 8/9 的稳定映射），未收录的新 ID 回退为 `MODE <id>`。`MSP_MODE_RANGES_EXTRA`（AND/联动模式逻辑）未读取，每个已分配区间独立作为一条规则；多区间同一模式会显示为多条规则（INAV 的 AND 逻辑多条件模式下需注意）。
-- `low_rssi` 以有源天线 RSSI 幅值（dBm 绝对值）判定：幅值 `> 阈值` 时告警，默认阈值 90（约 -90 dBm）；数值越大表示信号越弱。旧版本保存的 `threshold_low_rssi` 使用相反语义，升级后不再读取，首次启动使用新默认值 90。
+- `low_rssi` 以有源天线 RSSI 幅值判定：设置界面输入带负号的 dBm（默认 -90 dBm），保存后转为幅值 90；幅值 `> 阈值` 时告警，即信号弱于设定值时触发（-90 表示弱于 -90 dBm；-80 会更早告警，-100 更晚）。旧版本保存的 `threshold_low_rssi` 使用相反语义，升级后不再读取，首次启动使用新默认值 90。
 - 界面文案全部为中文并直接写在布局/Kotlin 中（单语言应用，Lint 有对应 HardcodedText/SetTextI18n 警告）。
 - 主题编辑器在 App 内仅支持编辑和导出 `assets.bin`，不包含 USB / BLE 烧写；写入设备仍需使用网页/PWA 版 WebSerial 烧写或其他 ESP32 烧写工具。WebView 宿主已通过编译、Lint 与 headless Chrome 注入桥接/360–412 px 视口检查，但尚未在真机系统 WebView 上验证；需要系统 WebView 支持 ES 模块、`fetch` 与（GIF 导入所需）`ImageDecoder`，过旧 WebView 请先更新。GIF 导入依赖 `ImageDecoder`，不支持时界面会提示改用新版 WebView/Chrome/Edge，PNG/JPEG/字体仍可正常编辑。
 - 仅构建 debug APK（使用 Android 默认 debug 签名）；release 未配置签名。

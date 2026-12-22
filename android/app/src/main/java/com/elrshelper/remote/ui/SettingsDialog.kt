@@ -54,7 +54,14 @@ object SettingsDialog {
 
         val fields = ArrayList<Field>()
 
-        fun addField(key: String, label: String, hintText: String, value: String, decimal: Boolean): Field {
+        fun addField(
+            key: String,
+            label: String,
+            hintText: String,
+            value: String,
+            decimal: Boolean,
+            signed: Boolean = false
+        ): Field {
             val labelView = TextView(ctx).apply {
                 text = label
                 textSize = 12f
@@ -70,8 +77,11 @@ object SettingsDialog {
                 hint = hintText
                 setText(value)
                 setSelection(value.length)
-                inputType = if (decimal) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-                else InputType.TYPE_CLASS_NUMBER
+                inputType = when {
+                    decimal -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                    signed -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+                    else -> InputType.TYPE_CLASS_NUMBER
+                }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
                 setPadding(dp(12), 0, dp(12), 0)
                 isSingleLine = true
@@ -122,11 +132,11 @@ object SettingsDialog {
             }
             box.addView(spinner)
             val intervalField = addField(
-                "cooldownS_$title", "持续播报间隔（秒）", "1–120",
+                "cooldownS", "持续播报间隔（秒）", "1–120",
                 intervalS.toString(), false
             )
             val countField = addField(
-                "repeatCount_$title", "单次播报次数", "1–${AlertIds.MAX_REPEAT_COUNT}",
+                "repeatCount", "单次播报次数", "1–${AlertIds.MAX_REPEAT_COUNT}",
                 count.toString(), false
             )
             val repeatUi = RepeatUi(spinner, intervalField, countField)
@@ -141,7 +151,10 @@ object SettingsDialog {
         }
 
         addField("lowLq", "低 LQ 告警阈值（%）", "1–100", current.lowLq.toString(), false)
-        addField("lowRssi", "低 RSSI 告警阈值", "1–255", current.lowRssi.toString(), false)
+        addField(
+            "lowRssi", "低 RSSI 告警阈值（dBm）", "-255 ~ -1",
+            (-current.lowRssi).toString(), false, signed = true
+        )
         addField(
             "lowBatteryCellV", "低电量单芯电压（V）", "2.50–4.50",
             String.format(Locale.US, "%.2f", current.lowBatteryCellMv / 1000f), true
@@ -150,39 +163,29 @@ object SettingsDialog {
             "criticalBatteryCellV", "严重低电量单芯电压（V）", "2.50–4.50",
             String.format(Locale.US, "%.2f", current.criticalBatteryCellMv / 1000f), true
         )
-        val generalRepeat = addRepeatSection(
-            "告警重复",
+        val repeatUi = addRepeatSection(
+            "告警重复（全部告警）",
             current.alertRepeatMode,
             (current.cooldownMs / 1000L).toInt(),
             current.alertRepeatCount
-        )
-        val criticalRepeat = addRepeatSection(
-            "严重低电量重复",
-            current.criticalRepeatMode,
-            (current.criticalCooldownMs / 1000L).toInt(),
-            current.criticalRepeatCount
         )
 
         fun fillFields(t: AlertThresholds) {
             val map = mapOf(
                 "lowLq" to t.lowLq.toString(),
-                "lowRssi" to t.lowRssi.toString(),
+                "lowRssi" to (-t.lowRssi).toString(),
                 "lowBatteryCellV" to String.format(Locale.US, "%.2f", t.lowBatteryCellMv / 1000f),
                 "criticalBatteryCellV" to String.format(Locale.US, "%.2f", t.criticalBatteryCellMv / 1000f),
-                "cooldownS_告警重复" to (t.cooldownMs / 1000L).toString(),
-                "repeatCount_告警重复" to t.alertRepeatCount.toString(),
-                "cooldownS_严重低电量重复" to (t.criticalCooldownMs / 1000L).toString(),
-                "repeatCount_严重低电量重复" to t.criticalRepeatCount.toString()
+                "cooldownS" to (t.cooldownMs / 1000L).toString(),
+                "repeatCount" to t.alertRepeatCount.toString()
             )
             for (f in fields) {
                 val v = map[f.key] ?: continue
                 f.edit.setText(v)
                 f.edit.error = null
             }
-            generalRepeat.modeSpinner.setSelection(if (t.alertRepeatMode == AlertRepeatMode.SINGLE) 1 else 0, false)
-            criticalRepeat.modeSpinner.setSelection(if (t.criticalRepeatMode == AlertRepeatMode.SINGLE) 1 else 0, false)
-            updateRepeatVisibility(generalRepeat)
-            updateRepeatVisibility(criticalRepeat)
+            repeatUi.modeSpinner.setSelection(if (t.alertRepeatMode == AlertRepeatMode.SINGLE) 1 else 0, false)
+            updateRepeatVisibility(repeatUi)
         }
 
 
@@ -196,7 +199,7 @@ object SettingsDialog {
 
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                parse(fields, generalRepeat, criticalRepeat)?.let { parsed ->
+                parse(fields, repeatUi)?.let { parsed ->
                     onSave(parsed)
                     dialog.dismiss()
                 }
@@ -213,8 +216,7 @@ object SettingsDialog {
 
     private fun parse(
         fields: List<Field>,
-        generalRepeat: RepeatUi,
-        criticalRepeat: RepeatUi
+        repeatUi: RepeatUi
     ): AlertThresholds? {
         fun Field.intIn(label: String, min: Int, max: Int): Int? {
             val v = edit.text.toString().trim().toIntOrNull()
@@ -240,7 +242,14 @@ object SettingsDialog {
         }
 
         val lowLq = fields.first { it.key == "lowLq" }.intIn("低 LQ", 1, 100) ?: return null
-        val lowRssi = fields.first { it.key == "lowRssi" }.intIn("低 RSSI", 1, 255) ?: return null
+        val rssiField = fields.first { it.key == "lowRssi" }
+        val lowRssiDbm = rssiField.edit.text.toString().trim().toIntOrNull()
+        if (lowRssiDbm == null || lowRssiDbm !in -255..-1) {
+            rssiField.edit.error = "请输入 -255 ~ -1 的整数（dBm）"
+            rssiField.edit.requestFocus()
+            return null
+        }
+        val lowRssi = -lowRssiDbm
         val lowCellMv = fields.first { it.key == "lowBatteryCellV" }.volts() ?: return null
         val critCellMv = fields.first { it.key == "criticalBatteryCellV" }.volts() ?: return null
         if (critCellMv > lowCellMv) {
@@ -248,8 +257,7 @@ object SettingsDialog {
             return null
         }
 
-        val generalMode = generalRepeat.mode()
-        val criticalMode = criticalRepeat.mode()
+        val repeatMode = repeatUi.mode()
         // Only validate the field belonging to the selected mode; keep a valid
         // hidden value if there is one, otherwise fall back to its default.
         fun activeValue(field: Field, active: Boolean, label: String, min: Int, max: Int, fallback: Int): Int? {
@@ -257,21 +265,13 @@ object SettingsDialog {
             val v = field.edit.text.toString().trim().toIntOrNull()
             return if (v != null && v in min..max) v else fallback
         }
-        val generalInterval = activeValue(
-            generalRepeat.intervalField, generalMode == AlertRepeatMode.CONTINUOUS,
+        val interval = activeValue(
+            repeatUi.intervalField, repeatMode == AlertRepeatMode.CONTINUOUS,
             "告警播报间隔", 1, 120, 10
         ) ?: return null
-        val generalCount = activeValue(
-            generalRepeat.countField, generalMode == AlertRepeatMode.SINGLE,
+        val count = activeValue(
+            repeatUi.countField, repeatMode == AlertRepeatMode.SINGLE,
             "告警单次次数", 1, AlertIds.MAX_REPEAT_COUNT, 1
-        ) ?: return null
-        val criticalInterval = activeValue(
-            criticalRepeat.intervalField, criticalMode == AlertRepeatMode.CONTINUOUS,
-            "严重告警播报间隔", 1, 120, 15
-        ) ?: return null
-        val criticalCount = activeValue(
-            criticalRepeat.countField, criticalMode == AlertRepeatMode.SINGLE,
-            "严重告警单次次数", 1, AlertIds.MAX_REPEAT_COUNT, 1
         ) ?: return null
 
         return AlertThresholds(
@@ -279,12 +279,9 @@ object SettingsDialog {
             lowRssi = lowRssi,
             lowBatteryCellMv = lowCellMv,
             criticalBatteryCellMv = critCellMv,
-            alertRepeatMode = generalMode,
-            cooldownMs = generalInterval * 1000L,
-            alertRepeatCount = generalCount,
-            criticalRepeatMode = criticalMode,
-            criticalCooldownMs = criticalInterval * 1000L,
-            criticalRepeatCount = criticalCount
+            alertRepeatMode = repeatMode,
+            cooldownMs = interval * 1000L,
+            alertRepeatCount = count
         )
     }
 }

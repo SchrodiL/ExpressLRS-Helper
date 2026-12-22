@@ -644,8 +644,8 @@ iOS). Alert rules and cooldowns live in the app; the board only sends telemetry.
 | `link_lost` | `raw/link_lost.wav` | ELRS link invalid or uplink_lq == 0 |
 | `low_lq` | `raw/low_lq.wav` | uplink_lq below threshold (default 70%) |
 | `low_rssi` | `raw/low_rssi.wav` | active antenna RSSI magnitude above threshold (weaker signal) |
-| `low_battery` | `raw/low_battery.wav` | remaining_pct <= 25% or voltage <= threshold |
-| `critical_battery` | `raw/critical_battery.wav` | remaining_pct <= 10% or voltage <= 3.3 V/cell equivalent |
+| `low_battery` | `raw/low_battery.wav` | batteryValid and per-cell voltage <= 3.7 V (default), suppressed by critical_battery |
+| `critical_battery` | `raw/critical_battery.wav` | batteryValid and per-cell voltage <= 3.5 V (default), suppresses low_battery |
 | `gps_lost` | `raw/gps_lost.wav` | GPS valid lost after being valid |
 | `telemetry_lost` | `raw/telemetry_lost.wav` | no telemetry notify for > 2 s while connected |
 

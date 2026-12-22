@@ -36,15 +36,6 @@ class AlertPrefs(context: Context) {
             ) * 1000L,
             alertRepeatCount = clamp(
                 prefs.getInt(KEY_ALERT_REPEAT_COUNT, defaults.alertRepeatCount), 1, 10
-            ),
-            criticalRepeatMode = AlertRepeatMode.fromCode(
-                prefs.getInt(KEY_CRITICAL_REPEAT_MODE, defaults.criticalRepeatMode.code)
-            ),
-            criticalCooldownMs = clamp(
-                prefs.getInt(KEY_CRITICAL_COOLDOWN_S, (defaults.criticalCooldownMs / 1000L).toInt()), 1, 120
-            ) * 1000L,
-            criticalRepeatCount = clamp(
-                prefs.getInt(KEY_CRITICAL_REPEAT_COUNT, defaults.criticalRepeatCount), 1, 10
             )
         )
     }
@@ -58,9 +49,6 @@ class AlertPrefs(context: Context) {
             .putInt(KEY_ALERT_REPEAT_MODE, t.alertRepeatMode.code)
             .putInt(KEY_COOLDOWN_S, (t.cooldownMs / 1000L).toInt())
             .putInt(KEY_ALERT_REPEAT_COUNT, t.alertRepeatCount)
-            .putInt(KEY_CRITICAL_REPEAT_MODE, t.criticalRepeatMode.code)
-            .putInt(KEY_CRITICAL_COOLDOWN_S, (t.criticalCooldownMs / 1000L).toInt())
-            .putInt(KEY_CRITICAL_REPEAT_COUNT, t.criticalRepeatCount)
             .apply()
     }
 
@@ -77,9 +65,6 @@ class AlertPrefs(context: Context) {
         private const val KEY_ALERT_REPEAT_MODE = "threshold_alert_repeat_mode"
         private const val KEY_COOLDOWN_S = "threshold_cooldown_s"
         private const val KEY_ALERT_REPEAT_COUNT = "threshold_alert_repeat_count"
-        private const val KEY_CRITICAL_REPEAT_MODE = "threshold_critical_repeat_mode"
-        private const val KEY_CRITICAL_COOLDOWN_S = "threshold_critical_cooldown_s"
-        private const val KEY_CRITICAL_REPEAT_COUNT = "threshold_critical_repeat_count"
 
         fun clamp(value: Int, min: Int, max: Int): Int = value.coerceIn(min, max)
     }

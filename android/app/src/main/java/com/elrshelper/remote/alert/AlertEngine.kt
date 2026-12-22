@@ -41,17 +41,18 @@ object AlertIds {
     /** Lower number = more urgent; unknown IDs sort last. */
     fun priorityOf(id: String): Int = PRIORITY_ORDER.indexOf(id).let { if (it < 0) Int.MAX_VALUE else it }
 
-    fun cooldownFor(id: String, thresholds: AlertThresholds): Long =
-        if (id == CRITICAL_BATTERY) thresholds.criticalCooldownMs else thresholds.cooldownMs
+    /** All alerts, including critical_battery, share the same repeat policy. */
+    @Suppress("UNUSED_PARAMETER")
+    fun cooldownFor(id: String, thresholds: AlertThresholds): Long = thresholds.cooldownMs
 
-    fun repeatModeFor(id: String, thresholds: AlertThresholds): AlertRepeatMode =
-        if (id == CRITICAL_BATTERY) thresholds.criticalRepeatMode else thresholds.alertRepeatMode
+    @Suppress("UNUSED_PARAMETER")
+    fun repeatModeFor(id: String, thresholds: AlertThresholds): AlertRepeatMode = thresholds.alertRepeatMode
 
     /** Playback repetitions for a SINGLE-mode trigger (1 in CONTINUOUS mode). */
+    @Suppress("UNUSED_PARAMETER")
     fun repeatCountFor(id: String, thresholds: AlertThresholds): Int {
-        if (repeatModeFor(id, thresholds) != AlertRepeatMode.SINGLE) return 1
-        val count = if (id == CRITICAL_BATTERY) thresholds.criticalRepeatCount else thresholds.alertRepeatCount
-        return count.coerceIn(1, MAX_REPEAT_COUNT)
+        if (thresholds.alertRepeatMode != AlertRepeatMode.SINGLE) return 1
+        return thresholds.alertRepeatCount.coerceIn(1, MAX_REPEAT_COUNT)
     }
 
     const val MAX_REPEAT_COUNT = 10
@@ -63,22 +64,16 @@ data class AlertThresholds(
     val lowLq: Int = 70,
     /** active antenna RSSI magnitude above this value triggers low_rssi (default 90, weaker than ~-90 dBm). */
     val lowRssi: Int = 90,
-    /** per-cell voltage <= this value (mV) triggers low_battery (default 3500 mV). */
-    val lowBatteryCellMv: Int = 3500,
-    /** per-cell voltage <= this value (mV) triggers critical_battery (default 3300 mV). */
-    val criticalBatteryCellMv: Int = 3300,
-    /** Repeat behaviour for every alert except critical_battery. */
+    /** per-cell voltage <= this value (mV) triggers low_battery (default 3700 mV). */
+    val lowBatteryCellMv: Int = 3700,
+    /** per-cell voltage <= this value (mV) triggers critical_battery (default 3500 mV). */
+    val criticalBatteryCellMv: Int = 3500,
+    /** Repeat behaviour shared by all alerts (default CONTINUOUS). */
     val alertRepeatMode: AlertRepeatMode = AlertRepeatMode.CONTINUOUS,
-    /** Continuous re-announcement interval for every alert except critical_battery (default 10 s). */
+    /** Continuous re-announcement interval shared by all alerts (default 10 s). */
     val cooldownMs: Long = 10_000L,
-    /** Repeat count per trigger when alertRepeatMode == SINGLE. */
+    /** Repeat count per trigger when alertRepeatMode == SINGLE (default 1). */
     val alertRepeatCount: Int = 1,
-    /** Repeat behaviour for critical_battery. */
-    val criticalRepeatMode: AlertRepeatMode = AlertRepeatMode.CONTINUOUS,
-    /** Continuous re-announcement interval for critical_battery (default 15 s). */
-    val criticalCooldownMs: Long = 15_000L,
-    /** Repeat count per trigger when criticalRepeatMode == SINGLE. */
-    val criticalRepeatCount: Int = 1,
     /** No telemetry notification for longer than this while BLE-connected triggers telemetry_lost. */
     val telemetryLostMs: Long = 2_000L,
     /** Startup window after BLE connect before telemetry_lost may fire if no telemetry arrived yet. */
