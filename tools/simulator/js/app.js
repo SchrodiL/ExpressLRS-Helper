@@ -10,6 +10,11 @@ import { SCENES, drawScene } from './scenes.js';
 import { createRaster } from './raster.js';
 import { Simulator, paintPanel } from './simulator.js';
 import {
+  enterSettingsMode,
+  firmwareSceneId,
+  pressAndSettlePage,
+} from './page-capture.js';
+import {
   FIT_MODES,
   NO_BG,
   PANEL_H,
@@ -137,14 +142,34 @@ let simRebootSeq = 0;
 
 /*
  * Real-firmware page captures, keyed by page id ('device', 'quick0'..'quick5').
- * scenes.js remains the fallback while the ELF loads or when the simulator is
- * unavailable.
+ * While the ELF loads or a theme capture is pending, cards and the main preview
+ * show clean screenshots (or a neutral loading placeholder), never the
+ * approximate scenes.js drawings. scenes.js is only the simulator-unavailable
+ * fallback.
  */
 let thumbnailPixels = new Map();
 let thumbnailSignature = null;
 let thumbnailPending = true;
+let thumbnailStaticFallback = false;
 const assetEntryIds = new WeakMap();
 let nextAssetEntryId = 1;
+
+/*
+ * Clean screenshots of the built-in ELRS theme, rendered by the real firmware
+ * with tools/tests/render-default-previews.mjs. They fill the preview and page
+ * cards immediately on a fresh default project while the RV32 ELF is loading,
+ * so the first paint agrees with the firmware pages.
+ */
+const DEFAULT_PREVIEW_FILES = Object.freeze({
+  device: 'previews/device.png',
+  quick0: 'previews/quick0.png',
+  quick1: 'previews/quick1.png',
+  quick2: 'previews/quick2.png',
+  quick3: 'previews/quick3.png',
+  quick4: 'previews/quick4.png',
+  quick5: 'previews/quick5.png',
+});
+const defaultPreviewImages = new Map();
 
 async function loadSimulatorElf() {
   if (simulatorElf) return simulatorElf;
@@ -203,14 +228,35 @@ function thumbnailSignatureForModel() {
   return parts.join('|');
 }
 
+const defaultThumbnailSignature = thumbnailSignatureForModel();
+
 function syncThumbnailSignature() {
   const signature = thumbnailSignatureForModel();
   if (signature === thumbnailSignature) return false;
   thumbnailSignature = signature;
   thumbnailPixels = new Map();
   thumbnailPending = true;
-  setThumbnailState(simulatorState === 'ready' && simulator ? 'pending' : 'static');
+  thumbnailStaticFallback = false;
+  setThumbnailState(simulatorState === 'failed'
+    ? 'static'
+    : (simulatorState === 'ready' && simulator ? 'pending' : 'loading'));
   return true;
+}
+
+/*
+ * Stop using the simulator after a fatal interpreter error. The live preview
+ * and the cards both fall back to the static renderer and the body state says
+ * so; clearing the old captures keeps a stale firmware thumbnail from winning
+ * over the fallback.
+ */
+function fallbackToStatic(error) {
+  simulatorState = 'failed';
+  simulatorError = error;
+  thumbnailPixels = new Map();
+  thumbnailPending = false;
+  thumbnailStaticFallback = false;
+  setThumbnailState('static');
+  repaintMissionThumbnails();
 }
 
 function simStatus(text, state = 'ready') {
@@ -230,11 +276,7 @@ function simStatus(text, state = 'ready') {
  * the arithmetic (which got the wrap wrong).
  */
 function simSceneOnScreen() {
-  if (!simulator) return null;
-  const scene = simulator.ex.sim_scene();
-  if (scene === 0) return 'device';            // SC_DEVICE
-  if (scene === 2) return `quick${simulator.ex.sim_quick_page()}`;  // SC_QUICK
-  return null;
+  return firmwareSceneId(simulator, QUICK_PAGE_COUNT);
 }
 
 async function initSimulator() {
@@ -242,13 +284,12 @@ async function initSimulator() {
     simulator = Simulator.fromBytes(await loadSimulatorElf());
     simulatorState = 'ready';
     simStatus(t('simulatorReady'), 'ready');
+    if (thumbnailPending) setThumbnailState('pending');
     // Booting is deferred to the first render so it happens once, with the
     // theme the editor actually has.
     renderPreview();
   } catch (error) {
-    simulatorState = 'failed';
-    simulatorError = error;
-    setThumbnailState('static');
+    fallbackToStatic(error);
     console.error('simulator unavailable, falling back to the static preview', error);
     simStatus(t('simulatorUnavailable'), 'failed');
     renderPreview();
@@ -307,7 +348,12 @@ function renderPreview() {
     renderSimulator();
     return;
   }
-  renderStaticPreview();
+  if (simulatorState === 'failed') {
+    renderStaticPreview();
+    return;
+  }
+  if (drawDefaultPreviewImage(elements.canvas, activeSceneId)) return;
+  drawLoadingPlaceholder(elements.canvas);
 }
 
 /*
@@ -323,10 +369,11 @@ function renderSimulator() {
       // are the settings-mode pages, so step through the real confirmation
       // dialog to enter settings mode before painting the first frame.
       simulator.step(1400);
-      if (!enterSettingsMode()) {
+      if (!enterSettingsMode(simulator)) {
         scheduleSimulatorReboot();
         return;
       }
+      if (thumbnailPending) setThumbnailState('pending');
       captureThumbnailsIfNeeded(simulator, sceneIdToSimScene(activeSceneId));
       simulatorBooted = true;
     }
@@ -344,11 +391,10 @@ function renderSimulator() {
     simulator.step(simulator.now + 16);
     paintPanel(elements.canvas, simulator.readPanel());
   } catch (error) {
-    simulatorState = 'failed';
-    simulatorError = error;
+    fallbackToStatic(error);
     console.error('simulator step failed, falling back to the static preview', error);
     simStatus(t('simulatorUnavailable'), 'failed');
-    renderStaticPreview();
+    renderPreview();
   }
 }
 
@@ -364,31 +410,6 @@ function sceneIdToSimScene(sceneId) {
 }
 
 /*
- * The firmware is first of all a CRSF2 bridge: it boots into forwarding/monitor
- * mode, and the theme's pages live in settings mode. Enter settings mode the
- * way a user does: long-press CENTER to open the confirmation dialog, wait for
- * its particle transition, then confirm with a tap. Returns false when the
- * dialog never appeared (the caller then asks for a fresh boot).
- */
-function enterSettingsMode() {
-  if (!simulator) return false;
-  if (simulator.ex.sim_monitor_mode() === 0) return true;
-  const SC_MODE_CONFIRM = 15;
-  // The confirmation transition is 220 ms dissolve + 260 ms assemble at 100%
-  // animation speed. Scale that wait from the loaded theme so slow custom
-  // speeds finish the transition before we confirm or capture a page. At 100%
-  // this keeps the original 700 ms settle.
-  const speed = Math.max(1, simulator.ex.sim_theme_anim_speed() || 100);
-  const settle = Math.max(700, Math.ceil(480 * 100 / speed) + 80);
-  simulator.longPress('center', simulator.now + 20);
-  simulator.step(simulator.now + 20 + 900 + settle);
-  if (simulator.ex.sim_scene() !== SC_MODE_CONFIRM) return false;
-  simulator.press('center', simulator.now + 20);
-  simulator.step(simulator.now + 20 + 120 + settle);
-  return simulator.ex.sim_monitor_mode() === 0;
-}
-
-/*
  * Walk to a scene with LEFT/RIGHT. Returns true when the firmware actually shows
  * the target afterwards; the caller treats false as "needs a fresh boot".
  *
@@ -398,37 +419,21 @@ function enterSettingsMode() {
  * carousel position and RIGHT then cycles through the configured order.
  */
 function navigateToScene(target) {
-  const SETTLE = 260;
   let guard = 0;
 
-  if (!enterSettingsMode()) return false;
+  if (!enterSettingsMode(simulator)) return false;
 
   while (simSceneOnScreen() !== 'device' && guard++ < 12) {
-    simulator.press('left', simulator.now + 20);
-    simulator.step(simulator.now + SETTLE);
+    if (!pressAndSettlePage(simulator, 'left')) return false;
   }
   if (simSceneOnScreen() !== 'device') return false;
   if (target === 'device') return true;
 
   guard = 0;
   while (simSceneOnScreen() !== target && guard++ < 12) {
-    simulator.press('right', simulator.now + 20);
-    simulator.step(simulator.now + SETTLE);
+    if (!pressAndSettlePage(simulator, 'right')) return false;
   }
   return simSceneOnScreen() === target;
-}
-
-function pressAndSettleThumbnail(sim, key) {
-  sim.press(key, sim.now + 20);
-  // keydown at +20 ms, keyup 120 ms later; give the firmware a tick to start
-  // the page dissolve, then step until the transition flag clears.
-  sim.step(sim.now + 170);
-  let guard = 0;
-  while (sim.ex.sim_slide_active() && guard++ < 300) {
-    sim.step(sim.now + 20);
-  }
-  // One settled frame so the whole page is in the panel buffer.
-  sim.step(sim.now + 20);
 }
 
 /*
@@ -449,7 +454,9 @@ function moveSimToScene(sim, target) {
   const leftSteps = (from - to + cycle.length) % cycle.length;
   const key = rightSteps <= leftSteps ? 'right' : 'left';
   const steps = Math.min(rightSteps, leftSteps);
-  for (let i = 0; i < steps; i++) pressAndSettleThumbnail(sim, key);
+  for (let i = 0; i < steps; i++) {
+    if (!pressAndSettlePage(sim, key)) return false;
+  }
   return simSceneOnScreen() === target;
 }
 
@@ -481,24 +488,34 @@ function refreshThumbnailCanvases() {
 function captureThumbnailsIfNeeded(sim, targetScene) {
   if (!thumbnailPending) return true;
   try {
-    if (simSceneOnScreen() !== 'device') return false;
+    if (simSceneOnScreen() !== 'device' || sim.ex.sim_slide_active()) {
+      throw new Error('firmware was not settled on the device page before capture');
+    }
     const captured = new Map();
     captured.set('device', sim.readPanel());
     for (let i = 0; i < QUICK_PAGE_COUNT; i++) {
-      pressAndSettleThumbnail(sim, 'right');
+      // pressAndSettlePage waits for the key release debounce and the full
+      // dissolve, so the panel never contains a half-pushed page or orange
+      // frontier specks here.
+      if (!pressAndSettlePage(sim, 'right')) break;
       const scene = simSceneOnScreen();
       if (!scene || scene === 'device') break;
-      if (!captured.has(scene)) captured.set(scene, sim.readPanel());
+      if (captured.has(scene)) {
+        throw new Error(`thumbnail capture reached ${scene} twice`);
+      }
+      captured.set(scene, sim.readPanel());
     }
     const expected = missionSceneIds();
-    if (!expected.every((id) => captured.has(id))) {
-      console.warn('thumbnail capture could not reach every page; using static previews');
-      thumbnailPending = false;
-      setThumbnailState('static');
-      return false;
+    if (captured.size !== expected.length ||
+        !expected.every((id) => captured.has(id))) {
+      throw new Error(
+        `thumbnail capture got ${[...captured.keys()].join(',')}; ` +
+        `expected ${expected.join(',')}`,
+      );
     }
     thumbnailPixels = captured;
     thumbnailPending = false;
+    thumbnailStaticFallback = false;
     setThumbnailState('firmware');
     repaintMissionThumbnails();
     moveSimToScene(sim, targetScene);
@@ -506,7 +523,9 @@ function captureThumbnailsIfNeeded(sim, targetScene) {
   } catch (error) {
     console.warn('thumbnail capture failed; using static previews', error);
     thumbnailPending = false;
+    thumbnailStaticFallback = true;
     setThumbnailState('static');
+    repaintMissionThumbnails();
     return false;
   }
 }
@@ -553,13 +572,57 @@ function drawStaticThumbnail(canvas, sceneId) {
   canvas.getContext('2d').putImageData(thumb.flush(), 0, 0);
 }
 
+function canUseDefaultPreview() {
+  return simulatorState !== 'failed'
+    && thumbnailSignature !== null
+    && thumbnailSignature === defaultThumbnailSignature;
+}
+
+function drawDefaultPreviewImage(canvas, sceneId) {
+  if (!canUseDefaultPreview()) return false;
+  const image = defaultPreviewImages.get(sceneId);
+  if (!image || !image.complete || image.naturalWidth === 0) return false;
+  const context = canvas.getContext('2d');
+  context.imageSmoothingEnabled = false;
+  context.drawImage(image, 0, 0, PANEL_W, PANEL_H);
+  return true;
+}
+
+function drawLoadingPlaceholder(canvas) {
+  const context = canvas.getContext('2d');
+  context.fillStyle = rgb565ToHex(model.colors.bg);
+  context.fillRect(0, 0, PANEL_W, PANEL_H);
+  context.fillStyle = rgb565ToHex(model.colors.textDim);
+  context.font = 'bold 12px system-ui, sans-serif';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  context.fillText(t('previewLoading'), PANEL_W / 2, PANEL_H / 2);
+}
+
+function preloadDefaultPreviews() {
+  for (const [sceneId, file] of Object.entries(DEFAULT_PREVIEW_FILES)) {
+    const image = new Image();
+    image.decoding = 'async';
+    image.onload = () => {
+      repaintMissionThumbnails();
+      if (simulatorState === 'loading') renderPreview();
+    };
+    image.onerror = () => {
+      // Leave the neutral loading placeholder; the firmware capture replaces it.
+    };
+    image.src = new URL(file, document.baseURI).href;
+    defaultPreviewImages.set(sceneId, image);
+  }
+}
+preloadDefaultPreviews();
+
 /*
  * Pages are presented as live thumbnails, not as tabs: clicking a thumbnail
  * previews that page, dragging a quick page onto another reorders the carousel.
  * The device page is the home screen and is not part of the carousel, so it is
- * pinned and not draggable. The cards use the firmware capture whenever it is
- * available so they match the large preview, with the JS scene renderer as the
- * loading/error fallback.
+ * pinned and not draggable. Each card uses the firmware capture as soon as it
+ * is ready; while loading or re-capturing, a default-theme screenshot or a
+ * neutral placeholder stands in so approximate scenes.js drawings never show.
  */
 function drawThumbnail(canvas, sceneId) {
   const pixels = thumbnailPixels.get(sceneId);
@@ -567,7 +630,12 @@ function drawThumbnail(canvas, sceneId) {
     paintPanel(canvas, pixels);
     return;
   }
-  drawStaticThumbnail(canvas, sceneId);
+  if (simulatorState === 'failed' || thumbnailStaticFallback) {
+    drawStaticThumbnail(canvas, sceneId);
+    return;
+  }
+  if (drawDefaultPreviewImage(canvas, sceneId)) return;
+  drawLoadingPlaceholder(canvas);
 }
 
 function renderPresetPicker() {
@@ -891,10 +959,10 @@ function pressKey(key, holdMs) {
     paintPanel(elements.canvas, simulator.readPanel());
     syncActiveSceneFromSimulator();
   } catch (error) {
-    simulatorState = 'failed';
-    simulatorError = error;
+    fallbackToStatic(error);
     console.error('key press failed', error);
     simStatus(t('simulatorUnavailable'), 'failed');
+    renderPreview();
   }
 }
 
@@ -946,13 +1014,12 @@ function simFrameTick(ts) {
       syncActiveSceneFromSimulator();
     }
   } catch (error) {
-    simulatorState = 'failed';
-    simulatorError = error;
+    fallbackToStatic(error);
     console.error('simulator clock failed, falling back to the static preview', error);
     simStatus(t('simulatorUnavailable'), 'failed');
     cancelAnimationFrame(simFrame);
     simFrame = 0;
-    renderStaticPreview();
+    renderPreview();
   }
 }
 
@@ -1220,11 +1287,10 @@ function scheduleSimulatorReboot(delayMs = 70) {
       simulatorBooted = false;
       renderPreview();
     } catch (error) {
-      simulatorState = 'failed';
-      simulatorError = error;
-      setThumbnailState('static');
+      fallbackToStatic(error);
       console.error('simulator reboot failed', error);
       simStatus(t('simulatorUnavailable'), 'failed');
+      renderPreview();
     }
   }, delayMs);
 }

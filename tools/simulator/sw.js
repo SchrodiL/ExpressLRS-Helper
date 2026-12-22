@@ -38,7 +38,7 @@
  * the following launch.
  */
 
-const CACHE_NAME = 'elrs-theme-v6';
+const CACHE_NAME = 'elrs-theme-v7';
 // CacheStorage is shared by every app on the origin (schrodil.github.io hosts
 // all of the owner's Pages sites), so cleanup must only ever touch our own
 // caches. Deleting everything else would silently wipe a sibling app's data.
@@ -69,6 +69,7 @@ const SHELL = [
   './js/fontbake.js',
   './js/format.js',
   './js/i18n.js',
+  './js/page-capture.js',
   './js/palette.js',
   './js/quantize.js',
   './js/raster.js',
@@ -87,6 +88,13 @@ const SHELL = [
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-maskable-512.png',
+  './previews/device.png',
+  './previews/quick0.png',
+  './previews/quick1.png',
+  './previews/quick2.png',
+  './previews/quick3.png',
+  './previews/quick4.png',
+  './previews/quick5.png',
 ];
 
 /** Only a real, same-origin, fully successful response may enter the cache. */

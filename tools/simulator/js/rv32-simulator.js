@@ -6,7 +6,7 @@
  *   static async load(urlOrBytes), static fromBytes(bytes), reset()
  *   step(targetMs), boot(containerBytes), loadContainer(bytes)
  *   press(key, atMs, holdMs), longPress(key, atMs), keyDown(key), keyUp()
- *   readPanel(), get pageCount()
+ *   readPanel(), readFramebuffer(), get pageCount()
  *
  * Additional host/runtime surface:
  *   ex                 compatibility object with all sim_* host queries/mutators
@@ -380,6 +380,17 @@ export class Rv32Simulator {
   /* The 240x135 panel as RGB565, a fresh copy each call. */
   readPanel() {
     const ptr = this.ex.panel_fb() >>> 0;
+    const out = new Uint16Array(PANEL_W * PANEL_H);
+    for (let i = 0, addr = ptr; i < out.length; i++, addr = (addr + 2) >>> 0) {
+      out[i] = this.sim.readU16(addr);
+    }
+    return out;
+  }
+
+  /* The firmware framebuffer (sim_fb) as RGB565, a fresh copy each call.
+   * Unlike the panel it never contains slide-frontier or particle overlays. */
+  readFramebuffer() {
+    const ptr = this.ex.sim_fb() >>> 0;
     const out = new Uint16Array(PANEL_W * PANEL_H);
     for (let i = 0, addr = ptr; i < out.length; i++, addr = (addr + 2) >>> 0) {
       out[i] = this.sim.readU16(addr);

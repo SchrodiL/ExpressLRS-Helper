@@ -84,7 +84,7 @@
    - 页面从虚拟 HTTPS 源 `https://appassets.androidplatform.net/theme_editor/index.html` 加载，由 `WebViewClient.shouldInterceptRequest` 从 APK assets 读取（不使用 `file://`，无需 `INTERNET` 权限）；ES 模块、`fetch('vendor/ui.rv32.elf')`、RV32 固件预览、图片/字体处理与容器导出逻辑沿用网页端。
    - 文件导入使用 `WebChromeClient.onShowFileChooser` → 系统 `ACTION_OPEN_DOCUMENT` 多选（不请求存储权限）；导出由 JS 桥 `AndroidThemeEditor.exportAssets(base64, "assets.bin")` 交给 `ACTION_CREATE_DOCUMENT`，由系统文件选择器选择位置并写入 `assets.bin`（上限 640 KB，与固件 `assets` 分区一致）。
    - App 内为**仅编辑 / 导出**模式：隐藏“烧写(Flash)”与 PWA 安装按钮，不加载 WebSerial / esptool-js；网页/PWA 端仍保留原有的直接 WebSerial 烧写。预览区五向控制改为五个可见按钮（上 / 左 / 确认 / 右 / 下），已移除摇杆与拖动映射；快捷页顺序除拖动外提供 ▲/▼ 按钮以适配触屏；工程自动保存在 WebView `localStorage`（清除应用数据会清空）。
-   - 左侧 7 个页面缩略图（设备页 + 6 个快捷页）由同一真实固件实例逐页抓取（`body[data-thumbnails="firmware"]`），主题/背景/配色/字体/页序变化后重建缓存，仅加载中或模拟器不可用时回退 `scenes.js` 静态绘制；五向按钮改为 10 px 圆角矩形，移除预览框向下投影，消除“上”按钮顶部黑色渐变。
+   - 左侧 7 个页面缩略图（设备页 + 6 个快捷页）由同一真实固件实例逐页抓取（`body[data-thumbnails="firmware"]`），抓取会等每次翻页溶解完全结束，避免橙色转场残留；默认 ELRS 主题加载期间显示由真实固件渲染的 `previews/*.png`，其他主题重建期间显示中性占位，仅模拟器不可用时回退 `scenes.js` 静态绘制；五向按钮改为 10 px 圆角矩形，移除预览框向下投影，消除“上”按钮顶部黑色渐变。
 
 ### 告警规则（纯 Kotlin `AlertEngine`，`app/src/main/java/com/elrshelper/remote/alert/AlertEngine.kt`）
 

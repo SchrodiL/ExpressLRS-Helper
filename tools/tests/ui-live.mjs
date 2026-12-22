@@ -227,7 +227,17 @@ try {
         /Device simulation is on|设备模拟已开启/.test(status), status);
     await waitFor('firmware-rendered page thumbnails',
         () => evaluate(`document.body.dataset.thumbnails === 'firmware'`), 60000);
-    const thumbMatch = await evaluate(`(() => {
+    const thumbMatch = await evaluate(`(async () => {
+        const hashCanvas = (c) => {
+            const d = c.getContext('2d').getImageData(0, 0, 240, 135).data;
+            let h = 2166136261;
+            for (let i = 0; i < d.length; i += 4) {
+                h ^= d[i] | (d[i + 1] << 8) | (d[i + 2] << 16);
+                h = Math.imul(h, 16777619);
+            }
+            return h >>> 0;
+        };
+        const cards = [...document.querySelectorAll('.mission-card')];
         const thumb = document.querySelector('.mission-card[data-scene="device"] canvas');
         const main = document.getElementById('preview');
         const a = thumb?.getContext('2d').getImageData(0, 0, 240, 135).data;
@@ -237,16 +247,39 @@ try {
         for (let i = 0; i < a.length; i += 4) {
             if (a[i] === b[i] && a[i + 1] === b[i + 1] && a[i + 2] === b[i + 2]) same++;
         }
+        const matches = {};
+        for (const card of cards) {
+            const scene = card.dataset.scene;
+            const img = new Image();
+            img.src = new URL('previews/' + scene + '.png', document.baseURI).href;
+            try { await img.decode(); } catch { matches[scene] = -1; continue; }
+            const tmp = document.createElement('canvas');
+            tmp.width = 240; tmp.height = 135;
+            tmp.getContext('2d').drawImage(img, 0, 0);
+            const expected = tmp.getContext('2d').getImageData(0, 0, 240, 135).data;
+            const got = card.querySelector('canvas').getContext('2d').getImageData(0, 0, 240, 135).data;
+            let eq = 0;
+            for (let i = 0; i < expected.length; i += 4) {
+                if (expected[i] === got[i] && expected[i + 1] === got[i + 1]
+                    && expected[i + 2] === got[i + 2]) eq++;
+            }
+            matches[scene] = eq / (240 * 135);
+        }
+        const unique = new Set(cards.map((card) => hashCanvas(card.querySelector('canvas')))).size;
         return {
             ok: true,
             state: document.body.dataset.thumbnails,
-            cards: document.querySelectorAll('.mission-card canvas').length,
+            cards: cards.length,
             same: same / (240 * 135),
+            unique,
+            pngMin: Math.min(...Object.values(matches)),
+            matches,
         };
     })()`);
-    check('page thumbnails are captured from the real firmware and match the preview',
+    check('page thumbnails are clean firmware captures matching their pages and the preview',
         thumbMatch.ok && thumbMatch.state === 'firmware' && thumbMatch.cards === 7
-        && thumbMatch.same >= 0.8,
+        && thumbMatch.same >= 0.8 && thumbMatch.unique === 7
+        && thumbMatch.pngMin >= 0.99,
         JSON.stringify(thumbMatch));
     await sleep(600);
 
@@ -513,6 +546,7 @@ try {
         if (!classicBtn || !topGunBtn) return { ok: false, reason: 'missing preset buttons' };
         const before = canvases().map(hashCanvas).join(',');
         classicBtn.click();
+        const pendingState = document.body.dataset.thumbnails;
         const afterClassic = canvases().map(hashCanvas).join(',');
         const docClassic = JSON.parse(localStorage.getItem('elrs-helper-theme-v1') || '{}');
         topGunBtn.click();
@@ -522,6 +556,7 @@ try {
             ok: true,
             classicChanged: before !== afterClassic,
             topGunChanged: afterClassic !== afterTopGun,
+            pendingState,
             classicStyle: docClassic.uiStyle,
             topGunStyle: docTopGun.uiStyle,
             topGunSpeed: docTopGun.animSpeed,
@@ -533,6 +568,7 @@ try {
     await sleep(500);
     check('preset themes update left page thumbnails and saved theme',
         presets.ok && presets.classicChanged && presets.topGunChanged
+        && presets.pendingState === 'pending'
         && presets.classicStyle === 0 && presets.topGunStyle === 1
         && presets.topGunSpeed === 120 && presets.topGunCurve === 3
         && presets.topGunAccent === 0xfd80 && presets.active === 'topgun',
@@ -540,6 +576,16 @@ try {
     await waitFor('firmware-rendered thumbnails after the theme change',
         () => evaluate(`document.body.dataset.thumbnails === 'firmware'`), 60000);
     const recaptured = await evaluate(`(() => {
+        const cards = [...document.querySelectorAll('.mission-card')];
+        const hashCanvas = (c) => {
+            const d = c.getContext('2d').getImageData(0, 0, 240, 135).data;
+            let h = 2166136261;
+            for (let i = 0; i < d.length; i += 4) {
+                h ^= d[i] | (d[i + 1] << 8) | (d[i + 2] << 16);
+                h = Math.imul(h, 16777619);
+            }
+            return h >>> 0;
+        };
         const thumb = document.querySelector('.mission-card[data-scene="device"] canvas');
         const main = document.getElementById('preview');
         const a = thumb?.getContext('2d').getImageData(0, 0, 240, 135).data;
@@ -552,13 +598,14 @@ try {
         return {
             ok: true,
             state: document.body.dataset.thumbnails,
-            cards: document.querySelectorAll('.mission-card canvas').length,
+            cards: cards.length,
+            unique: new Set(cards.map((card) => hashCanvas(card.querySelector('canvas')))).size,
             same: same / (240 * 135),
         };
     })()`);
     check('theme changes are re-captured from the firmware and still match the preview',
         recaptured.ok && recaptured.state === 'firmware' && recaptured.cards === 7
-        && recaptured.same >= 0.8,
+        && recaptured.unique === 7 && recaptured.same >= 0.8,
         JSON.stringify(recaptured));
 
     /* ------------------------------------------------------------ errors */
