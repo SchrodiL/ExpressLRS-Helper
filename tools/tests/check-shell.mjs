@@ -23,7 +23,7 @@
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, relative, sep } from 'node:path';
-import { parseFirmwareManifest } from '../simulator/js/firmware.js';
+import { FIRMWARE_LAYOUT, parseFirmwareManifest } from '../simulator/js/firmware.js';
 
 const dir = process.argv[2] || '.';
 const problems = [];
@@ -286,6 +286,63 @@ if (!existsSync(firmwareManifestPath)) {
         note(`firmware manifest ok (${manifest.parts.length} parts, version ${manifest.version})`);
     } catch (error) {
         fail(`firmware manifest invalid: ${error.message}`);
+    }
+}
+
+/* --------------------------------------------- 6. partition layout parity */
+
+// FIRMWARE_LAYOUT is hard-coded in browser JS (partitions.csv is not shipped
+// to Pages), so verify its offsets and end boundaries still match the repo's
+// partition table. Mutation copies of the shell have no partitions.csv nearby
+// and skip this check; CI and local repo runs enforce it.
+const partitionsPath = join(dir, '..', '..', 'partitions.csv');
+if (!existsSync(partitionsPath)) {
+    note('partitions.csv not reachable from the staging directory; layout parity skipped');
+} else {
+    const partitions = new Map();
+    for (const raw of readFileSync(partitionsPath, 'utf8').split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        const fields = line.split(',').map((field) => field.trim());
+        const [name, , , offset, size] = fields;
+        if (!name || !offset || !size) {
+            fail(`partitions.csv has a malformed row: ${line}`);
+            continue;
+        }
+        partitions.set(name, { offset: Number(offset), size: Number(size) });
+    }
+    const required = ['nvs', 'otadata', 'phy_init', 'ota_0', 'ota_1', 'assets'];
+    const missing = required.filter((name) => !partitions.has(name));
+    if (missing.length) {
+        fail(`partitions.csv is missing partitions: ${missing.join(', ')}`);
+    } else {
+        const before = problems.length;
+        const [boot, table, ota, app] = FIRMWARE_LAYOUT;
+        const nvs = partitions.get('nvs');
+        const otadata = partitions.get('otadata');
+        const phyInit = partitions.get('phy_init');
+        const ota0 = partitions.get('ota_0');
+        const ota1 = partitions.get('ota_1');
+        const assets = partitions.get('assets');
+        const expect = (label, actual, wanted) => {
+            if (actual !== wanted) {
+                fail(`FIRMWARE_LAYOUT disagrees with partitions.csv (${label}: ` +
+                    `0x${actual.toString(16)} != 0x${wanted.toString(16)})`);
+            }
+        };
+        expect('bootloader start', boot.offset, 0);
+        expect('bootloader/partition-table boundary', boot.end, table.offset);
+        expect('partition-table/NVS boundary', table.end, nvs.offset);
+        expect('otadata offset', ota.offset, otadata.offset);
+        expect('otadata end', ota.end, otadata.offset + otadata.size);
+        expect('otadata/phy_init boundary', ota.end, phyInit.offset);
+        expect('application offset', app.offset, ota0.offset);
+        expect('application partition end', app.end, ota0.offset + ota0.size);
+        expect('application/ota_1 boundary', app.end, ota1.offset);
+        if (app.end > assets.offset) {
+            fail(`FIRMWARE_LAYOUT application end 0x${app.end.toString(16)} overlaps assets partition`);
+        }
+        if (problems.length === before) note('FIRMWARE_LAYOUT matches partitions.csv boundaries');
     }
 }
 

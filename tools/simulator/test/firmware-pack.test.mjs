@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { EXPECTED_OFFSETS, packFirmware, readBuildImages } from '../../flasher/pack-firmware.mjs';
+import { packFirmware, readBuildImages } from '../../flasher/pack-firmware.mjs';
 import { FIRMWARE_LAYOUT, parseFirmwareManifest, verifyFirmwareParts } from '../js/firmware.js';
 
 function makeBuild(root, { omit, flashLine = '--flash-mode dio --flash-freq 80m --flash-size 4MB' } = {}) {
@@ -179,6 +179,33 @@ test('readBuildImages refuses an incomplete build or unexpected layout', () => {
     }
 });
 
-test('pack script and browser validator agree on the fixed flash layout', () => {
-    assert.deepEqual([...EXPECTED_OFFSETS], FIRMWARE_LAYOUT.map((part) => part.offset));
+test('FIRMWARE_LAYOUT boundaries match partitions.csv', () => {
+    const csv = readFileSync(new URL('../../../partitions.csv', import.meta.url), 'utf8');
+    const partitions = new Map();
+    for (const raw of csv.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        const [name, , , offset, size] = line.split(',').map((field) => field.trim());
+        partitions.set(name, { offset: Number(offset), size: Number(size) });
+    }
+    for (const name of ['nvs', 'otadata', 'phy_init', 'ota_0', 'ota_1', 'assets']) {
+        assert.ok(partitions.has(name), `partitions.csv missing ${name}`);
+    }
+    const [boot, table, ota, app] = FIRMWARE_LAYOUT;
+    const nvs = partitions.get('nvs');
+    const otadata = partitions.get('otadata');
+    const phyInit = partitions.get('phy_init');
+    const ota0 = partitions.get('ota_0');
+    const ota1 = partitions.get('ota_1');
+    const assets = partitions.get('assets');
+    assert.equal(boot.offset, 0);
+    assert.equal(boot.end, table.offset);
+    assert.equal(table.end, nvs.offset);
+    assert.equal(ota.offset, otadata.offset);
+    assert.equal(ota.end, otadata.offset + otadata.size);
+    assert.equal(ota.end, phyInit.offset);
+    assert.equal(app.offset, ota0.offset);
+    assert.equal(app.end, ota0.offset + ota0.size);
+    assert.equal(app.end, ota1.offset);
+    assert.ok(app.end <= assets.offset);
 });

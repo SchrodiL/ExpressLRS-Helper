@@ -203,7 +203,7 @@ powershell -File tools/tests/browser-smoke.ps1
 
 1. `sw.js` 的预缓存清单里每个文件都必须存在（防止改名后出现"半个离线应用"）
 2. 页面和脚本不得引用任何远程 URL（否则断网即废）
-3. 暂存了 `firmware/manifest.json` 时，清单合法、只包含固定的四个分区区间且每个镜像存在、大小和 SHA-256 一致
+3. 暂存了 `firmware/manifest.json` 时，清单合法、只包含与 `partitions.csv` 一致的固定四个分区区间且每个镜像存在、大小和 SHA-256 一致
 
 **首次发布前需要仓库所有者在 Settings → Pages 里把 Source 设为 "GitHub Actions"**，否则工作流会因 Pages 未启用而失败（`configure-pages` 默认不会自动开启，而自动开启需要一个有 Pages 写权限的 PAT，不能用 `GITHUB_TOKEN`）。
 
