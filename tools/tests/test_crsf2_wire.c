@@ -48,45 +48,47 @@ static void test_link_stats_rewrite_active_antenna(void)
     seal_link_stats(f);
     TEST_ASSERT(v2_crsf2_rewrite_link_stats(f, sizeof(f)));
     TEST_ASSERT(f[0] == 0xEA && f[1] == 0x0C && f[2] == 0x14);
-    TEST_ASSERT(f[3] == 48);   /* antenna 1 magnitude */
-    TEST_ASSERT(f[4] == 70);   /* offset 1: active antenna (ant 2) */
+    TEST_ASSERT(f[3] == 70);   /* active antenna (ant 2) in offset 0 */
+    TEST_ASSERT(f[4] == 70);   /* active antenna (ant 2) in offset 1 */
     TEST_ASSERT(f[10] == 80);  /* downlink magnitude */
     TEST_ASSERT(f[13] == v2_crsf2_crc8_d5(&f[2], 11));
     /* LQ/SNR/RF fields preserved. */
     TEST_ASSERT(f[5] == 100 && f[6] == 0xF9 && f[7] == 1 && f[8] == 4 && f[9] == 3);
 }
 
-static void test_link_stats_uses_active_antenna_for_offset1(void)
+static void test_link_stats_active_antenna_at_offset0(void)
 {
-    /* Single-radio receiver with antenna 0 active: RSSI2 stays 0, but the
-       PL18 reads only offset 1, so it must receive antenna 1's RSSI. */
+    /* PL18 reads offset 0 for its single RSSI display. Antenna 1 is active
+       (RSSI1 -48), while offset 1 keeps antenna 2's own magnitude (-70). */
     uint8_t f[14] = {
-        0xEA, 0x0C, 0x14, 0xD0, 0x00, 0x64, 0x00,
+        0xEA, 0x0C, 0x14, 0xD0, 0xBA, 0x64, 0x00,
         0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00,
     };
     seal_link_stats(f);
     TEST_ASSERT(v2_crsf2_rewrite_link_stats(f, sizeof(f)));
     TEST_ASSERT(f[3] == 48);
-    TEST_ASSERT(f[4] == 48);
-    TEST_ASSERT(f[10] == V2_CRSF2_RSSI_STANDBY);
+    TEST_ASSERT(f[4] == 70);
     TEST_ASSERT(f[13] == v2_crsf2_crc8_d5(&f[2], 11));
 
-    /* Active antenna 1 with its RSSI unavailable falls back to antenna 1 RSSI. */
+    /* Active antenna 1 with its RSSI unavailable falls back to antenna 1 at
+       offset 0; offset 1 remains unavailable. */
     uint8_t g[14] = {
         0xEA, 0x0C, 0x14, 0xBA, 0x00, 0x64, 0x00,
         0x01, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00,
     };
     seal_link_stats(g);
     TEST_ASSERT(v2_crsf2_rewrite_link_stats(g, sizeof(g)));
-    TEST_ASSERT(g[4] == 70);
+    TEST_ASSERT(g[3] == 70);
+    TEST_ASSERT(g[4] == V2_CRSF2_RSSI_STANDBY);
 
-    /* Both antennas unavailable -> standby sentinel. */
+    /* Both antennas unavailable -> standby sentinel in offset 0 and 1. */
     uint8_t h[14] = {
         0xEA, 0x0C, 0x14, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00,
     };
     seal_link_stats(h);
     TEST_ASSERT(v2_crsf2_rewrite_link_stats(h, sizeof(h)));
+    TEST_ASSERT(h[3] == V2_CRSF2_RSSI_STANDBY);
     TEST_ASSERT(h[4] == V2_CRSF2_RSSI_STANDBY);
 }
 
@@ -115,6 +117,6 @@ void test_crsf2_wire(void)
     test_rssi_encoding();
     test_crc_matches_protocol_examples();
     test_link_stats_rewrite_active_antenna();
-    test_link_stats_uses_active_antenna_for_offset1();
+    test_link_stats_active_antenna_at_offset0();
     test_non_link_stats_left_alone();
 }

@@ -11,7 +11,8 @@
 // radio inside its reply window (after the ~800 us release, before the next
 // channel frame). 0x14 link-stat replies are additionally translated from
 // standard CRSF signed RSSI bytes to CRSF2 positive-dBm magnitudes (the PL18
-// displays them as -dBm; active antenna mirrored to offset 1, CRC recomputed).
+// displays them as -dBm; active antenna's RSSI placed at offset 0, CRC
+// recomputed).
 esp_err_t v2_bridge_start(void);
 
 // Local-UI CONFIG session request: lets the helper act as a CRSF config host

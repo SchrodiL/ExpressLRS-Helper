@@ -48,9 +48,11 @@ static inline uint8_t v2_crsf2_rssi_magnitude(uint8_t raw)
 }
 
 // Rewrite an address-normalized module reply in place for the PL18 radio.
-// Only 0x14 link-stat frames are changed: RSSI fields 0/1/7 become positive
-// magnitudes, offset 1 carries the active antenna's RSSI (PL18 Ultra reads
-// only offset 1), and the CRC is recomputed. Returns true when modified.
+// Only 0x14 link-stat frames are changed: offset 0 carries the active
+// antenna's RSSI (the PL18 reads that field for its single RSSI display) as a
+// positive magnitude, offset 1 stays the other antenna's positive magnitude,
+// downlink RSSI (offset 7) becomes a positive magnitude, and the CRC is
+// recomputed. Returns true when modified.
 static inline bool v2_crsf2_rewrite_link_stats(uint8_t *frame, size_t len)
 {
     if (len < 14u || frame[2] != V2_CRSF2_FRAMETYPE_LINK_STATS) {
@@ -69,8 +71,8 @@ static inline bool v2_crsf2_rewrite_link_stats(uint8_t *frame, size_t len)
         }
     }
 
-    frame[3] = rssi1;
-    frame[4] = active;
+    frame[3] = active;
+    frame[4] = rssi2;
     frame[10] = v2_crsf2_rssi_magnitude(frame[10]);
     frame[len - 1u] = v2_crsf2_crc8_d5(&frame[2], len - 3u);
     return true;
