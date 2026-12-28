@@ -21,10 +21,13 @@ static void test_rssi_encoding(void)
     /* Values above the PL18 range clamp to 100. */
     TEST_ASSERT(v2_crsf2_rssi_magnitude(0x88) == 100); /* -120 dBm */
     TEST_ASSERT(v2_crsf2_rssi_magnitude(0x80) == 100); /* -128 dBm */
-    /* No RSSI -> standby sentinel; a real -31 dBm avoids the sentinel. */
+    /* No RSSI -> 0xFF standby. 0x1F is a real magnitude (PL18 shows -31 dBm),
+       and wire 0xFF is signed -1 dBm, not the standby sentinel. */
+    TEST_ASSERT(V2_CRSF2_RSSI_STANDBY == 0xFF);
     TEST_ASSERT(v2_crsf2_rssi_magnitude(0) == V2_CRSF2_RSSI_STANDBY);
-    TEST_ASSERT(v2_crsf2_rssi_magnitude(0xE1) == 30);
-    TEST_ASSERT(v2_crsf2_rssi_magnitude(0x1F) == 30);
+    TEST_ASSERT(v2_crsf2_rssi_magnitude(0xE1) == 31);
+    TEST_ASSERT(v2_crsf2_rssi_magnitude(0x1F) == 31);
+    TEST_ASSERT(v2_crsf2_rssi_magnitude(0xFF) == 1);
 }
 
 static void test_crc_matches_protocol_examples(void)
@@ -81,15 +84,57 @@ static void test_link_stats_active_antenna_at_offset0(void)
     TEST_ASSERT(g[3] == 70);
     TEST_ASSERT(g[4] == V2_CRSF2_RSSI_STANDBY);
 
-    /* Both antennas unavailable -> standby sentinel in offset 0 and 1. */
+    /* Both antennas unavailable -> 0xFF standby in offset 0 and 1. */
     uint8_t h[14] = {
-        0xEA, 0x0C, 0x14, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0xEA, 0x0C, 0x14, 0x00, 0x00, 0x64, 0x00,
+        0x00, 0x02, 0x02, 0x00, 0x64, 0x00, 0x00,
     };
     seal_link_stats(h);
     TEST_ASSERT(v2_crsf2_rewrite_link_stats(h, sizeof(h)));
     TEST_ASSERT(h[3] == V2_CRSF2_RSSI_STANDBY);
     TEST_ASSERT(h[4] == V2_CRSF2_RSSI_STANDBY);
+    TEST_ASSERT(h[10] == V2_CRSF2_RSSI_STANDBY);
+
+    /* A real -31 dBm is meaningful and must not be nudged or treated as
+       standby: PL18 displays 31 as -31 dBm on offset 0. */
+    uint8_t k[14] = {
+        0xEA, 0x0C, 0x14, 0xE1, 0x1F, 0x64, 0x00,
+        0x00, 0x02, 0x02, 0xE1, 0x64, 0x00, 0x00,
+    };
+    seal_link_stats(k);
+    TEST_ASSERT(v2_crsf2_rewrite_link_stats(k, sizeof(k)));
+    TEST_ASSERT(k[3] == 31);
+    TEST_ASSERT(k[4] == 31);
+    TEST_ASSERT(k[10] == 31);
+}
+
+static void test_link_stats_lq_zero_masks_stale_rssi(void)
+{
+    /* ELRS keeps the last uplink RSSI after telemetry loss and sends LQ 0.
+       The bridge must not forward that stale value as a valid RSSI. */
+    uint8_t f[14] = {
+        0xEA, 0x0C, 0x14, 0xD0, 0xBA, 0x00, 0xF9,
+        0x01, 0x04, 0x03, 0xB0, 0x00, 0xF9, 0x00,
+    };
+    seal_link_stats(f);
+    TEST_ASSERT(v2_crsf2_rewrite_link_stats(f, sizeof(f)));
+    TEST_ASSERT(f[3] == V2_CRSF2_RSSI_STANDBY);
+    TEST_ASSERT(f[4] == V2_CRSF2_RSSI_STANDBY);
+    TEST_ASSERT(f[10] == V2_CRSF2_RSSI_STANDBY);
+    TEST_ASSERT(f[5] == 0x00 && f[11] == 0x00);
+    TEST_ASSERT(f[13] == v2_crsf2_crc8_d5(&f[2], 11));
+
+    /* A live uplink with LQ 1 still forwards its RSSI, while a zero downlink
+       LQ masks only the downlink RSSI. */
+    uint8_t g[14] = {
+        0xEA, 0x0C, 0x14, 0xD0, 0xBA, 0x01, 0xF9,
+        0x00, 0x04, 0x03, 0xB0, 0x00, 0xF9, 0x00,
+    };
+    seal_link_stats(g);
+    TEST_ASSERT(v2_crsf2_rewrite_link_stats(g, sizeof(g)));
+    TEST_ASSERT(g[3] == 48);
+    TEST_ASSERT(g[4] == 70);
+    TEST_ASSERT(g[10] == V2_CRSF2_RSSI_STANDBY);
 }
 
 static void test_non_link_stats_left_alone(void)
@@ -118,5 +163,6 @@ void test_crsf2_wire(void)
     test_crc_matches_protocol_examples();
     test_link_stats_rewrite_active_antenna();
     test_link_stats_active_antenna_at_offset0();
+    test_link_stats_lq_zero_masks_stale_rssi();
     test_non_link_stats_left_alone();
 }

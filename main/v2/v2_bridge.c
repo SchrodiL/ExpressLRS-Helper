@@ -234,7 +234,8 @@ static void module_handle_frame(const uint8_t *frame, size_t len)
     } else {
         // Translate standard CRSF link statistics into the CRSF2 wire format
         // the PL18 expects (positive-magnitude/dBm RSSI, active antenna at
-        // offset 1, recomputed CRC). The parser still gets the raw frame.
+        // offset 0, stale RSSI masked when the matching LQ is 0, recomputed
+        // CRC). The parser still gets the raw frame.
         uint8_t radio[BRIDGE_FRAME_MAX];
         memcpy(radio, norm, len);
         (void)v2_crsf2_rewrite_link_stats(radio, len);
