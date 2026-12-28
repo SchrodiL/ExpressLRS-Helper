@@ -64,15 +64,14 @@ idf.py -p COMx flash
 
 ### 首次烧录（空白 ESPC3-12-N4）
 
-下载口是 USB-Serial-JTAG（GPIO18/19）。板子如无 USB 座/VBUS，按板子丝印的
+下载口是 USB-Serial-JTAG（GPIO18 = D−、GPIO19 = D+），支持自动进入下载模式，
+**首次刷写不需要把 IO9 接地**。板子如无 USB 座/VBUS，按板子丝印的
 DN/DP/GND 接线（USB D− 白线、D+ 绿线、GND 黑线）；板子由遥控器仓或外部 5.7 V
 供电，**不要把 USB 的 5 V 红线上板**，也不要同时接仓电源和 USB 5 V。
-D± 接反不会枚举，先万用表确认网络 DN/DP。
-2. 空白芯片需要强制进下载模式：用细线/探针把 **U1 第 18 脚（IO9）焊盘**短到 GND，
-   保持短接上电。PC 出现 “USB JTAG/serial debug unit (COMx)” 或串口打印
-   `waiting for download` 后可以松开。
-   （不短接也有机会成功，但会因 RTC 看门狗反复复位、USB 反复枚举而不稳定。）
-3. 刷写：
+D± 接反不会枚举，先万用表确认网络 DN/DP。IO9 是启动 strapping 脚，保持悬空。
+
+1. 用 USB 线连接电脑，出现 “USB JTAG/serial debug unit (COMx)” 即可刷写。
+2. 刷写（`idf.py`、esptool 和浏览器烧写器都会自动让芯片复位进入下载模式）：
 
 ```bash
 idf.py -p COMx flash
@@ -89,16 +88,20 @@ python -m esptool --chip esp32c3 -p COMx -b 460800 \
   0x20000 build\elrshelper.bin
 ```
 
+3. 只有固件把 GPIO18/19 挪作他用或芯片完全没跑起来时，才需要手动进入下载模式：
+   用细线/探针把 **U1 第 18 脚（IO9）焊盘**短到 GND 后上电，PC 出现
+   “USB JTAG/serial debug unit (COMx)” 或串口打印 `waiting for download` 后松开。
+   本板固件不会把 GPIO18/19 改作他用（始终作为 USB-Serial-JTAG 控制台）。
+
 烧录用 esptool / `idf.py flash` 就够，**不需要 OpenOCD**。VSCode 里请用
 ESP-IDF 的 “Build, Flash and Monitor”（UART），不要点 OpenOCD/JTAG 调试。
 本板只有飞线到 H1 的 D±，USB-JTAG 对线材和驱动很敏感；OpenOCD 报
 `libusb_bulk_write error: LIBUSB_ERROR_IO` 是 JTAG 通道失败，不影响 esptool 烧录。
 
-4. 刷完拔掉 IO9 的短接线，重新上电。固件使用 USB-Serial-JTAG 主控制台
-   （`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`），但开机默认**不输出任何日志**
-   （bootloader 日志关闭，应用默认日志级别 NONE）。在同一个 COM 口发送 `read` 加回车后
-   才打开日志，发送 `stop` 加回车或拔掉 USB 会关闭。之后再次烧录也不需要再短 IO9
-   （除非固件没跑起来）。
+固件使用 USB-Serial-JTAG 主控制台（`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`），
+但开机默认**不输出任何日志**（bootloader 日志关闭，应用默认日志级别 NONE）。
+在同一个 COM 口发送 `read` 加回车后才打开日志，发送 `stop` 加回车或拔掉 USB 会关闭。
+之后再次烧录同样不需要短接 IO9。
 
 转发板不再使用 UART0（GPIO20/21 空闲），只能通过 USB-Serial-JTAG 烧录/看日志。
 
