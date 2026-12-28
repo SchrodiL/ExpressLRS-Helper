@@ -106,6 +106,7 @@ import com.elrshelper.remote.protocol.StatusInfo
 import com.elrshelper.remote.protocol.Telemetry
 import com.elrshelper.remote.protocol.TelemetryCodec
 import com.elrshelper.remote.protocol.ThemeCodec
+import com.elrshelper.remote.protocol.TxPowerCodec
 import com.elrshelper.remote.protocol.WriteStatus
 import com.elrshelper.remote.settings.AlertPrefs
 import com.elrshelper.remote.settings.AppPrefs
@@ -1405,7 +1406,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     pong = decoded
                     if (lastStatus == null) {
                         currentMode = decoded.mode
-                        engine.setConfigMode(now(), decoded.mode == 1)
                     }
                     updateConnectionInfoUi()
                     updateConfigUi()
@@ -1472,7 +1472,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val prevModuleFwMajor = lastStatus?.moduleFwMajor ?: 0
         lastStatus = status
         currentMode = status.mode
-        engine.setConfigMode(now(), status.isConfigMode)
         if (status.isConfigMode && fcFetching) {
             abortFcFetch("FC 读取已取消")
         }
@@ -2400,7 +2399,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             cancelProfileOps(clearStatus = true, resetSlots = true)
             modelIdOverride = null
             currentMode = 0
-            engine.setConfigMode(now(), false)
             paramsLoadedFlag = false
             awaitingParamsLoaded = false
             fastPollUntil = 0L
@@ -2492,7 +2490,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 is RequestOutcome.Success -> when (val status = StatusByteCodec.enterConfig(outcome.payload)) {
                     EnterConfigStatus.OK -> {
                         currentMode = 1
-                        engine.setConfigMode(now(), true)
                         awaitingParamsLoaded = true
                         fastPollUntil = now() + 15_000L
                         reloadRequested = false
@@ -2548,7 +2545,6 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                         modelIdOverride = null
                         paramsLoadedFlag = false
                         currentMode = 0
-                        engine.setConfigMode(now(), false)
                         awaitingParamsLoaded = false
                         fastPollUntil = 0L
                         reloadRequested = false
@@ -4432,7 +4428,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
             setMetric(tvSnr, t.uplinkSnr.toString(), true)
             setMetric(tvAntenna, if (t.activeAntenna == 0) "A1" else "A2", true)
             setMetric(tvRfMode, RfModeCodec.display(t.rfMode, rfModeMajor), true)
-            setMetric(tvTxPower, t.txPower.toString(), true)
+            setMetric(tvTxPower, TxPowerCodec.display(t.txPower), true)
             setMetric(tvDownlinkRssi, fmtRssiDbmValue(t.downlinkRssi), true)
             setMetric(tvDownlinkSnr, t.downlinkSnr.toString(), true)
         } else {

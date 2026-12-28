@@ -140,54 +140,6 @@ class AlertEngineTest {
         assertTrue(engine.activeAlertIds().isEmpty())
     }
 
-    // --- config mode ---
-
-    @Test
-    fun configModePausesTelemetryAlertsAndResumesOnExit() {
-        val engine = connectedEngine()
-        assertTrue(engine.feed(100, telemetry()).isEmpty())
-
-        engine.setConfigMode(500, true)
-        // Firmware suppresses telemetry notifications while BLE owns config mode.
-        assertTrue(engine.tick(5_000).isEmpty())
-        assertTrue(engine.activeAlertIds().isEmpty())
-        assertFalse(engine.isTelemetryLost(5_000))
-        assertFalse(engine.isConditionActive("telemetry_lost"))
-        // Even telemetry-derived conditions stay quiet while paused.
-        assertTrue(engine.feed(5_100, telemetry(lq = 0, elrsConnected = false, voltageDv = 130, cellCount = 4)).isEmpty())
-        assertTrue(engine.activeAlertIds().isEmpty())
-
-        // Leaving config re-baselines the timeout; the deliberate quiet window is not telemetry_lost.
-        engine.setConfigMode(6_000, false)
-        assertTrue(engine.tick(8_000).isEmpty())
-        assertEquals(listOf("telemetry_lost"), engine.tick(8_001))
-
-        // Fresh telemetry after exiting restores normal evaluation.
-        assertTrue(engine.feed(8_100, telemetry()).isEmpty())
-        assertTrue(engine.activeAlertIds().isEmpty())
-    }
-
-    @Test
-    fun configModeStillReportsModuleLostFromStatus() {
-        val engine = connectedEngine()
-        assertTrue(engine.feed(100, telemetry(moduleConnected = true)).isEmpty())
-        engine.setConfigMode(200, true)
-        assertEquals(listOf("module_lost"), engine.feedStatus(300, false))
-        assertEquals(listOf("module_lost"), engine.activeAlertIds())
-        assertTrue(engine.feedStatus(400, true).isEmpty())
-        assertTrue(engine.activeAlertIds().isEmpty())
-    }
-
-    @Test
-    fun reconnectClearsConfigModePause() {
-        val engine = connectedEngine()
-        engine.setConfigMode(200, true)
-        engine.setBleConnected(300, false)
-        engine.setBleConnected(400, true)
-        assertTrue(engine.feed(500, telemetry()).isEmpty())
-        assertEquals(listOf("critical_battery"), engine.feed(600, telemetry(voltageDv = 130, cellCount = 4)))
-    }
-
     // --- telemetry_lost ---
 
     @Test

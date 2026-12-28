@@ -107,7 +107,6 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
         private set
 
     private var bleConnected = false
-    private var configMode = false
     private var connectedAtMs = 0L
     private var lastTelemetryAtMs: Long? = null
     private var latestTelemetry: Telemetry? = null
@@ -133,7 +132,6 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     fun setBleConnected(nowMs: Long, connected: Boolean) {
         if (connected == bleConnected) return
         bleConnected = connected
-        configMode = false
         connectedAtMs = nowMs
         lastTelemetryAtMs = null
         latestTelemetry = null
@@ -147,31 +145,6 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     }
 
     val isBleConnected: Boolean get() = bleConnected
-
-    /**
-     * Pause telemetry-derived alerts while the helper bridge is in BLE CONFIG
-     * mode: the firmware suppresses BLE telemetry notifications during that
-     * window to give the parameter traffic bandwidth (RC forwarding itself
-     * keeps running on the radio link). STATUS-driven module_lost remains
-     * active. Leaving CONFIG re-baselines the telemetry-loss timeout with
-     * [nowMs] so the intentional quiet window is not reported as telemetry_lost.
-     */
-    fun setConfigMode(nowMs: Long, inConfig: Boolean) {
-        if (inConfig == configMode) return
-        configMode = inConfig
-        activeConditions = emptySet()
-        singleFired.clear()
-        latestTelemetry = null
-        lastGpsValidAtMs = null
-        gpsCurrentlyValid = false
-        if (!inConfig && bleConnected) {
-            if (lastTelemetryAtMs != null) {
-                lastTelemetryAtMs = nowMs
-            } else {
-                connectedAtMs = nowMs
-            }
-        }
-    }
 
     /**
      * Feed a newly received telemetry notification at [nowMs]. Returns the alert IDs to announce
@@ -188,7 +161,6 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
         } else {
             gpsCurrentlyValid = false
         }
-        if (configMode) return emptyList()
         return apply(nowMs)
     }
 
@@ -231,7 +203,7 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     }
 
     private fun isTelemetryTimedOut(nowMs: Long): Boolean {
-        if (!bleConnected || configMode) return false
+        if (!bleConnected) return false
         val last = lastTelemetryAtMs
         return if (last == null) {
             // Never received telemetry since BLE became ready: wait for the startup grace window.
@@ -250,11 +222,6 @@ class AlertEngine(thresholds: AlertThresholds = AlertThresholds()) {
     private fun evaluateConditions(nowMs: Long): Set<String> {
         if (!bleConnected) return emptySet()
         val conditions = LinkedHashSet<String>()
-        if (configMode) {
-            if (everModuleConnected && !moduleConnectedNow) conditions.add(AlertIds.MODULE_LOST)
-            return conditions
-        }
-
         val telemetryTimedOut = isTelemetryTimedOut(nowMs)
         if (telemetryTimedOut) conditions.add(AlertIds.TELEMETRY_LOST)
 
