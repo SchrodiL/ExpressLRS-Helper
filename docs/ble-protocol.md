@@ -694,12 +694,10 @@ often cannot hold the full BOXNAMES reply.
 
 ### 0xE0 Telemetry event (notify on Telemetry characteristic)
 
-While BLE owns CONFIG mode, the firmware suppresses periodic telemetry event
-notifications so BLE buffers and link time stay available for parameter
-responses; RC forwarding and module telemetry parsing continue unaffected and
-BLE telemetry notifications resume immediately after CONFIG exits. Clients
-should not treat this intentional CONFIG-mode notification gap as telemetry
-loss (the Android app pauses telemetry-derived alerts until CONFIG exits).
+Telemetry event notifications continue at ~5 Hz while BLE owns CONFIG mode
+(`mode = 1`); RC forwarding and module telemetry parsing also stay active.
+Parameter responses keep priority over telemetry when the BLE link is
+congested, and telemetry backs off/retries without stalling configuration.
 
 `seq` is 0; no request. Sent at ~5 Hz while the phone has notifications enabled
 on the Telemetry characteristic (also once immediately after subscribing). If
@@ -768,10 +766,11 @@ transitions so monitor-mode telemetry can report it when ELRS status bit2
 
 - BLE only (ESP32-C3 has no Classic BT/A2DP); NimBLE peripheral, one connection.
 - Telemetry notifications never stop RC forwarding; CONFIG mode and parameter
-  reads/writes also keep RC forwarding active by scheduling helper-origin frames
-  (parameter tree, UID/bind, RX Model ID, model ID, status/ping) into free gaps
-  of the module UART scheduler. Only BLE telemetry event notifications are
-  suppressed while BLE owns CONFIG to save BLE bandwidth for parameters.
+  reads/writes also keep RC forwarding and BLE telemetry event notifications
+  active by scheduling helper-origin frames (parameter tree, UID/bind, RX Model
+  ID, model ID, status/ping) into free gaps of the module UART scheduler.
+  Response notifications wait for buffer space ahead of telemetry, which backs
+  off temporarily when the BLE link is congested.
 - The physical UI and BLE must not both own a CONFIG session; BLE CONFIG is
   refused while the local UI is in settings/CONFIG mode or OTA Wi-Fi mode, and
   local long-press/OTA entry is ignored while BLE owns CONFIG.

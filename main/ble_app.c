@@ -2438,7 +2438,7 @@ static void ble_app_task(void *arg)
         ble_pair_periodic(now);
         ble_periodic(now);
 
-        if (s_connected && s_tlm_subscribed && !s_config_owned) {
+        if (s_connected && s_tlm_subscribed) {
             if (s_telemetry_now || ble_tick_due(now, s_next_telemetry_tick)) {
                 s_telemetry_now = false;
                 const bool ok = ble_send_telemetry();
