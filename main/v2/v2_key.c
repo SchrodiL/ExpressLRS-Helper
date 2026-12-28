@@ -27,26 +27,26 @@ typedef struct {
     v2_key_t key;
 } key_cal_t;
 
-// R3 10k pull-up; new board ladder F1..F5 = 2.7k/7.5k/18k/30k/68k to GND.
+// R3 10k pull-up; board ladder uses 1k/4.7k/10k/15k/20k resistors to GND.
 // Calibrated voltages (curve-fitting ADC calibration, 4-sample average) are
-// measured on the real bridge board (2026-12-18). If the network changes, set
+// measured on the real bridge board (2026-12-28). If the network changes, set
 // V2_KEY_LOG_ADC to 1, press each key and copy the stable mV values here.
 static const key_cal_t s_cal_mv[] = {
-    {1160, V2_KEY_CENTER},   // F1 2.7k  (raw ~1617)
-    {1707, V2_KEY_UP},       // F2 7.5k  (raw ~2395)
-    {1808, V2_KEY_LEFT},     // F3 18k   (raw ~2541; pressing left can briefly show ~1988 mV first)
-    {2442, V2_KEY_RIGHT},    // F4 30k   (raw ~3472)
-    {2670, V2_KEY_DOWN},     // F5 68k   (raw ~3825)
+    {554, V2_KEY_CENTER},    // raw ~744
+    {1614, V2_KEY_UP},       // raw ~2196
+    {2483, V2_KEY_LEFT},     // raw ~3431
+    {2209, V2_KEY_RIGHT},    // raw ~3032
+    {2658, V2_KEY_DOWN},     // raw ~3694
 };
 
 // Fallback used only if the chip has no ADC calibration data (should not
 // happen on ESP32-C3): the same keys in raw ADC counts.
 static const key_cal_t s_cal_raw[] = {
-    {1617, V2_KEY_CENTER},
-    {2395, V2_KEY_UP},
-    {2541, V2_KEY_LEFT},
-    {3472, V2_KEY_RIGHT},
-    {3825, V2_KEY_DOWN},
+    {744, V2_KEY_CENTER},
+    {2196, V2_KEY_UP},
+    {3431, V2_KEY_LEFT},
+    {3032, V2_KEY_RIGHT},
+    {3694, V2_KEY_DOWN},
 };
 
 #define EVENT_QUEUE_LEN 6

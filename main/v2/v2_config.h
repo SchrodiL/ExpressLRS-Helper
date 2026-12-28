@@ -38,9 +38,9 @@
 #define V2_KEY_ADC_UNIT      ADC_UNIT_1
 // Raw ADC above this is treated as "no key" (idle ~4095). Between the
 // centres everything is mapped to the nearest one, no dead zones.
-// New key ladder (2.7k/7.5k/18k/30k/68k on F1..F5): measured on the real
-// bridge board, DOWN reads ~3820 and idle is 4095, so the idle threshold is
-// 3950.
+// Current key ladder (1k/4.7k/10k/15k/20k resistors to GND): measured on the
+// real bridge board, DOWN reads ~3694 and idle is 4095, so the idle threshold
+// is 3950.
 #define V2_KEY_IDLE_ABOVE   3950
 // Debug switch: set to 1 to mirror the raw key ADC value on the USB serial
 // console from boot (printed on change and once per second). Off by default.
