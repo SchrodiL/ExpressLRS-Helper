@@ -1,6 +1,6 @@
 # ELRS Helper — Android BLE 客户端（协议 v1）
 
-原生 Android 应用：Kotlin + XML Views，`android.app.Activity` 单 Activity，**不使用 AndroidX / Compose / TTS / 网络权限**；主界面全部为原生 View，仅“主题编辑器”页使用 Android framework `WebView` 离线承载 `tools/simulator`。
+原生 Android 应用：Kotlin + XML Views，`android.app.Activity` 单 Activity，**不使用 AndroidX / Compose / TTS**；主界面全部为原生 View，仅“主题编辑器”页使用 Android framework `WebView` 离线承载 `tools/simulator`。网络仅用于版本更新检查与内置 WiFi OTA，且明文 HTTP 仅对模块 OTA 地址 `10.0.0.1` 放开。
 运行时依赖只有 Kotlin stdlib（`org.jetbrains.kotlin:kotlin-stdlib:2.0.21`，由 Kotlin 插件自动添加），其余全部是 Android framework API。
 
 对应固件协议：[`../docs/ble-protocol.md`](../docs/ble-protocol.md)（BLE GATT v1，权威规范）。  
@@ -83,10 +83,24 @@
 7. **主题编辑器（仅编辑 / 导出 `assets.bin`）**
    - 主界面标题区“主题编辑器”按钮进入独立全屏 `ThemeEditorActivity`（锁定竖屏、黑色状态栏/导航栏；系统栏与输入法 inset 施加在 `FrameLayout` 容器上，由容器避让状态栏，避免 WebView 自身忽略 padding 导致顶栏压到状态栏）。
    - 直接复用仓库 `tools/simulator` 网页编辑器，不维护第二份副本：Gradle `syncThemeEditorAssets` 在构建时把运行时文件同步到 `app/build/generated/themeEditorAssets/theme_editor` 并打包进 APK 的 `assets/theme_editor/`（排除 `test/`、`README.md`、`package.json`、`sw.js`、`vendor/ui.wasm`、`vendor/esptool-js-0.7.1.js`、`vendor/LICENSE-esptool-js.txt`）。
-   - 页面从虚拟 HTTPS 源 `https://appassets.androidplatform.net/theme_editor/index.html` 加载，由 `WebViewClient.shouldInterceptRequest` 从 APK assets 读取（不使用 `file://`，无需 `INTERNET` 权限）；ES 模块、`fetch('vendor/ui.rv32.elf')`、RV32 固件预览、图片/字体处理与容器导出逻辑沿用网页端。
+   - 页面从虚拟 HTTPS 源 `https://appassets.androidplatform.net/theme_editor/index.html` 加载，由 `WebViewClient.shouldInterceptRequest` 从 APK assets 读取（不使用 `file://`，编辑器自身不访问网络；APP 的更新检查与 WiFi OTA 使用独立网络权限）；ES 模块、`fetch('vendor/ui.rv32.elf')`、RV32 固件预览、图片/字体处理与容器导出逻辑沿用网页端。
    - 文件导入使用 `WebChromeClient.onShowFileChooser` → 系统 `ACTION_OPEN_DOCUMENT` 多选（不请求存储权限）；导出由 JS 桥 `AndroidThemeEditor.exportAssets(base64, "assets.bin")` 交给 `ACTION_CREATE_DOCUMENT`，由系统文件选择器选择位置并写入 `assets.bin`（上限 640 KB，与固件 `assets` 分区一致）。
    - App 内为**仅编辑 / 导出**模式：隐藏“烧写(Flash)”与 PWA 安装按钮，不加载 WebSerial / esptool-js；网页/PWA 端仍保留原有的直接 WebSerial 烧写。预览区五向控制改为五个可见按钮（上 / 左 / 确认 / 右 / 下），已移除摇杆与拖动映射；快捷页顺序除拖动外提供 ▲/▼ 按钮以适配触屏；工程自动保存在 WebView `localStorage`（清除应用数据会清空）。
    - 左侧 7 个页面缩略图（设备页 + 6 个快捷页）由同一真实固件实例逐页抓取（`body[data-thumbnails="firmware"]`），抓取会等每次翻页溶解完全结束，避免橙色转场残留；默认 ELRS 主题加载期间显示由真实固件渲染的 `previews/*.png`，其他主题重建期间显示中性占位，仅模拟器不可用时回退 `scenes.js` 静态绘制；五向按钮改为 10 px 圆角矩形，移除预览框向下投影，消除“上”按钮顶部黑色渐变。
+
+8. **软件设置 / 深色浅色 / 语音音量 / 版本更新 / WiFi OTA**
+   - 主界面标题区新增“软件设置”按钮（位于“主题编辑器”右侧），进入独立页面 `AppSettingsActivity`，包含四块：外观（深色/浅色）、声音（语音音量）、版本更新（APP/模块版本、检查更新、两个自动检查开关）、关于（项目地址 `https://github.com/SchrodiL/ExpressLRS-Helper` 与 QQ 群 `https://qm.qq.com/q/LIcQjd0Ec`，可点击打开）。设置保存在 SharedPreferences `elrs_helper_app_prefs`（`theme_mode` 默认 `dark`、`voice_volume_percent` 默认 `100`、`auto_check_app_update` 与 `auto_check_module_update` 默认 `true`）。
+   - **主题**：`AppTheme.wrap` 在各 Activity `attachBaseContext` 中按保存的主题覆盖 `Configuration.uiMode`（`UI_MODE_NIGHT_NO/YES`）。深色调色板保留在默认 `values/colors.xml`，浅色覆盖在 `values-notnight/colors.xml` 与 `values-notnight/themes.xml`（`windowLightStatusBar=true`）；`Ui.applyChip`、`Ui.metricCell`、`ChannelBarsView`、`ModeRangeBarView`、`Bg*` drawable 及 FC 模式行等原有硬编码颜色全部改为 `@color` 资源，因此布局、对话框与自绘控件都会随主题切换；状态栏/导航栏图标亮暗由 `AppTheme.applySystemBarInsets` 按当前主题设置。返回主界面 `onResume` 检测到主题变化时 `recreate()` 立即切换。`ThemeEditorActivity` 固定用 `AppTheme.wrapDark` 保持黑色编辑器外观。
+   - **语音音量**：0–100% 滑块实时显示百分比并持久化，返回主界面 `onResume` 应用到 `VoicePlayer.setVolume`；`VoicePlayer` 以该音量调用 `SoundPool.play`，并即时更新当前正在播放的流音量；与静音开关独立（音量为 0 等同无声）。
+   - **版本号**：APP 版本来自 `PackageManager`（`versionName`，当前 `1.0.0`）；模块固件版本来自连接后 `PONG` 的 `fwMajor.fwMinor.fwPatch`（当前固件 `1.0.0`）。未连接时设置页显示“模块版本：未连接”，已连接但尚未收到 PONG 显示“尚未读取”。
+   - **更新清单**：`UpdateRepository` 通过 HTTPS 拉取 GitHub Pages 上的 `update.json`（`https://schrodil.github.io/ExpressLRS-Helper/update.json`，5 分钟内存缓存，6 s 连接/8 s 读取超时，最大 64 KB），`MiniJson` + `UpdateManifest` 严格校验 `schema=1`、APP/module 版本为点分数字、HTTP(S) 地址、SHA-256 为 64 位十六进制、size > 0；`UpdateVersions` 按补零后的数字段比较版本。手动检查失败时按原因显示：HTTP 404 提示“更新清单尚未发布（HTTP 404）”，其他 HTTP 错误显示状态码，连接超时/DNS 失败/无法连接分别给出对应中文提示（自动检查仍静默忽略失败）。
+   - **检查与弹窗**：设置页“检查更新”强制刷新清单并同时检查 APP 与已连接模块；自动检查两个开关分别控制：APP 开启时每次启动（`savedInstanceState == null`）检查 APP 更新，模块开启时每次连接（`resetProtocolSession` 后首次 PONG）检查模块更新；自动检查失败静默忽略。发现有更新时弹出 `UpdateDialogs` 合并弹窗：仅 APP 更新为「更新 / 取消」，仅模块更新为「关闭 / 去更新」，两者都有时合并为一个弹窗，按钮为「更新」（打开 APP 更新地址）、「去更新」（进入 OTA 页）、「关闭」。主界面用 `pendingAppUpdate`/`pendingModuleUpdate` 暂存待显示更新，在 `onResume` 且权限弹窗、配对/连接管理弹窗均未显示时弹出；若弹窗已显示期间另一类更新到达，会用合并后的新弹窗替换原弹窗。APP 更新地址当前指向项目 GitHub 页面。
+   - **更新清单元数据**：`tools/flasher/write-update-manifest.mjs` 从 `android/app/build.gradle.kts` 读取 `versionName`/`versionCode`、从 `main/ble_app.c` 读取 `BLE_HELPER_FW_MAJOR/MINOR/PATCH`、从 `pack-firmware.mjs` 生成的 `tools/simulator/firmware/manifest.json` 读取 `elrshelper.bin` 的 `size`/`sha256`，写出 `tools/simulator/update.json`；`.github/workflows/pages.yml` 在打包固件后、部署 Pages 前执行该脚本，因此 APP 版本/固件变化时发布清单会自动更新；仓库中保留一份同格式的 `tools/simulator/update.json` 作为本地预览（`sw.js` 已加入预缓存并升级缓存名为 `elrs-theme-v8`）。
+   - **内置 WiFi OTA**（`OtaUpdateActivity`）：点击模块更新弹窗的「去更新」进入。流程：
+     1. 后台下载清单中的 `elrshelper.bin` 到 `cacheDir/ota/`，显示进度；校验下载大小、`sha256`（清单提供时）与 ESP 镜像魔数 `0xE9`，校验失败删除临时文件并显示「重新下载」。**下载进行中（及下载失败时）不显示/禁用「打开 WiFi 设置」按钮**，`openWifiSettings()` 在 `DOWNLOADING`/`UPLOADING` 阶段也有状态保护直接忽略，页面明确提示保持当前网络、下载完成前不要连接模块热点 `ELRS-HELPER`，避免切换 WiFi 导致下载中断。
+     2. 仅在下载并校验完成后才显示步骤提示和「打开 WiFi 设置」按钮：模块监视首页长按 DOWN 5 秒并确认进入 OTA（开启热点 `ELRS-HELPER`），手机连接该 WiFi（密码 `elrshelper`），若提示无互联网选择保持连接。
+     3. 点击「上传更新」后以固定 `Content-Length` 流式 `POST http://10.0.0.1/update`（`application/octet-stream`，原始 `.bin`），显示上传百分比；通过 `ConnectivityManager.allNetworks` 找到 WiFi `Network` 并用 `Network.openConnection` 绑定，避免手机有蜂窝数据时把请求路由到移动网络；仅当模块返回 HTTP 200 且响应体（去除首尾空白后）为 `OK` 判定成功，随后删除缓存文件并提示模块重启；上传中禁用返回按钮/返回键。上传失败时保留已下载文件：若为手机未检测到 WiFi，则提示先连接 `ELRS-HELPER` 热点；其余上传失败（连接超时、模块返回非 200/非 OK、写入错误等）状态显示「上传失败，请重启模块后重试」，并给出断电重启模块、重新进入 OTA 页面并重新连接热点后点击「重新上传」的步骤，同时保留「打开 WiFi 设置」入口。
+     4. 明文 HTTP 由 `res/xml/network_security_config.xml` 仅对 `10.0.0.1` 放开，其余域名要求 HTTPS；Manifest 新增 `INTERNET` 与 `ACCESS_NETWORK_STATE` 权限。
 
 ### 告警规则（纯 Kotlin `AlertEngine`，`app/src/main/java/com/elrshelper/remote/alert/AlertEngine.kt`）
 
@@ -126,7 +140,9 @@ android/
         ├── main/
         │   ├── AndroidManifest.xml
         │   ├── java/com/elrshelper/remote/
-        │   │   ├── MainActivity.kt                (UI + BLE/协议/参数/告警编排)
+        │   │   ├── MainActivity.kt                (UI + BLE/协议/参数/告警编排 + 自动更新检查)
+        │   │   ├── AppSettingsActivity.kt         (软件设置：主题/音量/更新检查/关于)
+        │   │   ├── OtaUpdateActivity.kt           (内置 WiFi OTA：下载→连接热点→上传)
         │   │   ├── ThemeEditorActivity.kt         (离线主题编辑器 WebView 宿主 + 文件选择/导出桥)
         │   │   ├── protocol/                      (纯 Kotlin，可 JVM 测试)
         │   │   │   ├── ProtocolConstants.kt       (UUID/opcode/能力位/常量)
@@ -144,15 +160,19 @@ android/
         │   │   ├── protocol/Pairing.kt            (配对/连接管理/主题载荷编解码)
         │   │   ├── ui/RippleChoiceDialog.kt       (主题化静态配对/确认弹窗)
         │   │   ├── ui/ConnectionManageDialog.kt   (连接管理弹窗：模块改名/已配对设备列表)
+        │   │   ├── ui/AppTheme.kt                 (深浅主题配置覆盖/系统栏图标与 inset)
+        │   │   ├── ui/UpdateDialogs.kt            (APP/模块合并更新弹窗)
+        │   │   ├── update/                        (MiniJson/UpdateManifest/UpdateRepository/版本比较)
         │   │   ├── voice/VoiceClip.kt             (10 个固定音频及优先级)
         │   │   ├── voice/VoicePlayer.kt           (SoundPool 预加载/优先级打断/音频焦点)
         │   │   ├── voice/ModeVoiceCatalog.kt      (FC 模式音频目录/中英片段/PREARM/别名)
         │   │   ├── settings/AlertPrefs.kt         (阈值/静音 SharedPreferences)
+        │   │   ├── settings/AppPrefs.kt           (主题/音量/自动更新开关 SharedPreferences)
         │   │   ├── settings/FcModePrefs.kt        (FC 规则/朗读语言/FC 原始范围持久化 v3)
         │   │   └── ui/                            (ChannelBarsView, FullWidthTitleView, SettingsDialog, Ui 工具)
         │   └── res/
-        │       ├── layout/                        (activity_main + activity_theme_editor + 4 个 section + spinner item)
-        │       ├── drawable/ color/ mipmap-anydpi-v26/ values/
+        │       ├── layout/                        (activity_main + activity_theme_editor + activity_app_settings + activity_ota_update + 4 个 section + spinner item)
+        │       ├── drawable/ color/ mipmap-anydpi-v26/ values/ values-notnight/ xml/
         │       └── raw/*.wav                      (10 个固定语音 + 298 个 FC 模式语音，共 308 个)
         └── test/java/com/elrshelper/remote/
             ├── protocol/ProtocolGoldenTest.kt     (CRC/帧/分片黄金向量与重组规则)
@@ -169,6 +189,7 @@ android/
             ├── alert/FcModeAlertEngineTest.kt     (模式播报触发/静默基线)
             ├── alert/FcModeAlertTimingTest.kt     (次数/时长窗口)
             ├── settings/FcRuleCodecTest.kt        (规则 v1/v2/v3 编解码与迁移)
+            ├── update/UpdateTest.kt               (更新清单解析/版本比较/主题名归一化)
             ├── voice/VoiceClipTest.kt             (10 个 ID 映射与优先级一致性)
             └── voice/ModeVoiceCatalogTest.kt      (150 个模式音频选项/中英映射/PREARM)
 ```
@@ -196,16 +217,17 @@ cd android
 
 本次在临时目录安装的便携工具链（`%TEMP%\opencode\android-tools`、`%TEMP%\opencode\android-sdk`、`%TEMP%\opencode\gradle-home`）仅用于构建，没有进入仓库；项目本身不需要代理配置。
 
-### 本次验证结果（2026-12-22）
+### 最近一次验证结果（2026-12-28 更新）
 
 | 检查 | 结果 |
 |---|---|
-| `gradlew.bat testDebugUnitTest --offline` | **BUILD SUCCESSFUL** — 150 个 JVM 测试全部通过（AlertEngine 32、ProtocolGolden 17、Param 14、ProtocolController 17、Messages 10、Telemetry 9、VoiceClip 3、ModeVoiceCatalog 7、FcRuleCodec 10、FcModeRulePreset 6、FcModeRange 6、FcModeAlertTiming 4、FcModeAlertEngine 12、FcModes 3） |
-| `gradlew.bat assembleDebug --offline` | **BUILD SUCCESSFUL** — `app-debug.apk` **16,110,508 字节（15.36 MiB）**（含 308 个未压缩 WAV 与 28 个主题编辑器 assets 文件，debug 签名） |
-| `gradlew.bat lintDebug --offline` | **0 errors**，165 warnings（HardcodedText / SetTextI18n / UnusedResources / Overdraw 等非阻断项；无 NewApi/InlinedApi 警告；无 ThemeEditorActivity 相关告警） |
+| `gradlew.bat testDebugUnitTest` | **BUILD SUCCESSFUL** — 177 个 JVM 测试全部通过（含新增 `UpdateTest` 8 个：MiniJson / update.json 校验 / 版本比较 / 主题名归一化） |
+| `gradlew.bat assembleDebug` | **BUILD SUCCESSFUL** — `app-debug.apk` **16,572,537 字节（15.80 MiB）**（debug 签名；含新增设置/OTA 页面、浅色资源 `values-notnight` 与网络配置） |
+| `gradlew.bat lintDebug` | **0 errors**，188 warnings（全部为非阻断文案/Overdraw 等既有类型；无 Error 级告警） |
+| 更新清单脚本/前端检查 | `node --test test/*.test.mjs` 109/109 通过（含新增 `update-manifest.test.mjs` 4 个）；`check-shell` PASS（42 个预缓存条目 / 40 个随包资源）；`check-shell.mutations` 42/42 被捕获 |
 | 主题编辑器检查 | Node 单测 86 个通过、`check-shell` PASS（30 个预缓存条目 / 28 个随包资源）、浏览器 smoke/持久化通过、PWA 离线/更新/Worker/poison/隔离测试通过（cache `elrs-theme-v5`）；RV32 固件测试通过（`test.mjs` 9/9、`test-interactive.mjs` 6/6）；`ui-live.mjs` PASS：左侧 7 张缩略图由真实固件抓取且与主预览一致（设备页像素匹配 92%，预设切换后重新抓取）、五个 64×44 圆角矩形按钮（10 px）及中/英标签、“上”按钮无顶部渐变/无预览框投影、Right/Left/Up/Down 点击驱动固件、Select 点击与指针点击后 Enter 行为正确、拖动空白区域无动作、焦点框与实时动画正常；headless Chrome 注入 `AndroidThemeEditor` 桥在 360×800 与 412×915 移动视口下验证：Flash 隐藏、导出按钮为 primary 并调用桥、▲/▼ 重排生效、无横向溢出；APK `assets/theme_editor/` 含 28 个文件（626,923 字节），不含 `sw.js` / esptool-js / `ui.wasm` / test / joystick |
 | 运行时依赖 | `:app:dependencies --configuration debugRuntimeClasspath` 仅 `org.jetbrains.kotlin:kotlin-stdlib:2.0.21`；测试仅 `junit:junit:4.13.2` |
-| 权限检查（`aapt2 dump badging`） | `BLUETOOTH_SCAN`（`neverForLocation`）、`BLUETOOTH_CONNECT`、`BLUETOOTH`/`BLUETOOTH_ADMIN`（maxSdk 30）、`ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION`（maxSdk 30）、`VIBRATE`；**没有 INTERNET 权限** |
+| 权限检查（`aapt2 dump badging`） | `BLUETOOTH_SCAN`（`neverForLocation`）、`BLUETOOTH_CONNECT`、`BLUETOOTH`/`BLUETOOTH_ADMIN`（maxSdk 30）、`ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION`（maxSdk 30）、`VIBRATE`、`INTERNET`、`ACCESS_NETWORK_STATE`；`networkSecurityConfig` 已写入 Manifest，APK 同时包含 `values`（深色）与 `values-notnight`（浅色）资源 |
 | APK 内容 | `classes*.dex` 共 8 个（主 dex 为 Kotlin stdlib，其余为应用类；debug 原生 multidex）；10 个固定告警 WAV + 298 个 FC 模式 WAV 全部 `method=0`（未压缩存储）并随包携带；`assets/theme_editor/` 为构建时从 `tools/simulator` 同步；无 AndroidX/Material 资源 |
 | DEX 兼容性检查 | 未引用 `BluetoothStatusCodes` 类（`SUCCESS` 常量已内联），API 26..30 设备不会因该类（API 31 引入）出现验证问题 |
 
@@ -224,10 +246,13 @@ cd android
 | `BLUETOOTH` / `BLUETOOTH_ADMIN` | ≤ 30 | 旧版 BLE |
 | `ACCESS_FINE_LOCATION` + `ACCESS_COARSE_LOCATION` | ≤ 30 | Android 10/11 BLE 扫描结果所必需的位置权限 |
 | `VIBRATE` | 全部 | FC 模式播报振动（普通权限，无需运行时授权） |
+| `INTERNET` | 全部 | 拉取 `update.json` 检查更新（HTTPS）；内置 WiFi OTA 下载固件并上传到模块 `10.0.0.1` |
+| `ACCESS_NETWORK_STATE` | 全部 | 查找当前 WiFi 网络并把 OTA 上传绑定到该网络 |
 
+- 网络权限均为普通权限，无需运行时授权；`network_security_config.xml` 默认禁止明文流量、仅对 `10.0.0.1` 允许 HTTP，其余请求必须 HTTPS。
 - APP 每次启动都会检查所需权限：API 31+ 为 `BLUETOOTH_SCAN` + `BLUETOOTH_CONNECT`，API 26..30 为精确+粗略位置权限（Android 10/11 需选择“精确位置”才能获得扫描结果）。未授权时弹出主题化静态「需要权限」弹窗（「授权」/「退出」），点击「授权」后发起系统权限请求；授权成功后自动进入首次扫描。若被拒绝则弹窗改为「授权」/「去系统设置」，从系统设置开启权限并返回后自动继续。
 - 授权后若蓝牙关闭，连接信息区会提示“蓝牙未开启”；点击“扫描”时通过 `ACTION_REQUEST_ENABLE` 请求开启，开启成功后继续原操作。运行中再次需要权限时仍会触发系统权限请求。
-- 无 `POST_NOTIFICATIONS`、无 `INTERNET`、无后台定位。
+- 无 `POST_NOTIFICATIONS`、无后台定位。
 
 ---
 
@@ -250,4 +275,8 @@ cd android
 - `low_rssi` 以有源天线 RSSI 幅值判定：设置界面输入带负号的 dBm（默认 -90 dBm），保存后转为幅值 90；幅值 `> 阈值` 时告警，即信号弱于设定值时触发（-90 表示弱于 -90 dBm；-80 会更早告警，-100 更晚）。旧版本保存的 `threshold_low_rssi` 使用相反语义，升级后不再读取，首次启动使用新默认值 90。
 - 界面文案全部为中文并直接写在布局/Kotlin 中（单语言应用，Lint 有对应 HardcodedText/SetTextI18n 警告）。
 - 主题编辑器在 App 内仅支持编辑和导出 `assets.bin`，不包含 USB / BLE 烧写；写入设备仍需使用网页/PWA 版 WebSerial 烧写或其他 ESP32 烧写工具。WebView 宿主已通过编译、Lint 与 headless Chrome 注入桥接/360–412 px 视口检查，但尚未在真机系统 WebView 上验证；需要系统 WebView 支持 ES 模块、`fetch` 与（GIF 导入所需）`ImageDecoder`，过旧 WebView 请先更新。GIF 导入依赖 `ImageDecoder`，不支持时界面会提示改用新版 WebView/Chrome/Edge，PNG/JPEG/字体仍可正常编辑。
+- 切换深/浅主题通过重建 Activity 立即生效：设置页会重建自身，返回主界面时主界面重建会重新扫描并自动重连模块（当前连接/配置会话状态不跨重建保留）；配对 token 持久化，自动重连后通常可恢复授权。
+- 更新检查依赖 GitHub Pages 上发布的 `update.json`（由 CI 根据 `build.gradle.kts` 与固件宏生成）；APP 更新弹窗的「更新」目前打开项目 GitHub 页面，项目尚未配置 APK 发布/下载流水线。自动检查失败静默忽略；版本比较仅支持最多 4 段点分数字，不支持 `-rc` 等预发布后缀。
+- 内置 WiFi OTA 需要用户手动让模块进入 OTA 热点并连接 `ELRS-HELPER`；上传绑定当前 WiFi 网络，如果手机同时连接了其他 WiFi 可能选错网络而失败（页面会提示重启模块并检查连接后重试）。OTA 下载/校验/上传流程已通过编译与 JVM 逻辑测试，但与本项目 BLE/UI 一样尚未在真机或模拟器上端到端验证；模块 OTA 端点 `POST /update` 的原始二进制上传协议按 `main/ota_wifi.c` 实现对齐。
+- 浅色主题通过资源限定符覆盖所有 `@color`/drawable/Kotlin 取色；`RippleChoiceDialog` 配对/确认弹窗按模块当前主题颜色绘制，不随 APP 深/浅色变化。
 - 仅构建 debug APK（使用 Android 默认 debug 签名）；release 未配置签名。

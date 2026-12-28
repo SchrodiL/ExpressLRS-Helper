@@ -41,6 +41,14 @@
                 android:layout_height="32dp"
                 android:layout_marginStart="10dp"
                 android:text="@string/theme_editor_title" />
+
+            <Button
+                android:id="@+id/btnAppSettings"
+                style="@style/BtnGhostSmall"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_marginStart="6dp"
+                android:text="软件设置" />
         </LinearLayout>
 
         <include layout="@layout/section_connection" />

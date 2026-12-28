@@ -9,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -27,7 +26,6 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -110,8 +108,10 @@ import com.elrshelper.remote.protocol.TelemetryCodec
 import com.elrshelper.remote.protocol.ThemeCodec
 import com.elrshelper.remote.protocol.WriteStatus
 import com.elrshelper.remote.settings.AlertPrefs
+import com.elrshelper.remote.settings.AppPrefs
 import com.elrshelper.remote.settings.FcConfigMeta
 import com.elrshelper.remote.settings.FcModePrefs
+import com.elrshelper.remote.ui.AppTheme
 import com.elrshelper.remote.ui.ChannelBarsView
 import com.elrshelper.remote.ui.ConnectionManageDialog
 import com.elrshelper.remote.ui.ModuleTheme
@@ -120,6 +120,11 @@ import com.elrshelper.remote.ui.RippleChoiceDialog
 import com.elrshelper.remote.ui.SegmentedBarView
 import com.elrshelper.remote.ui.SettingsDialog
 import com.elrshelper.remote.ui.Ui
+import com.elrshelper.remote.ui.UpdateDialogs
+import com.elrshelper.remote.update.AppVersion
+import com.elrshelper.remote.update.UpdateFetchResult
+import com.elrshelper.remote.update.UpdateRepository
+import com.elrshelper.remote.update.UpdateVersions
 import com.elrshelper.remote.vibration.VibrationPlayer
 import com.elrshelper.remote.voice.VoiceClip
 import com.elrshelper.remote.voice.VoiceLanguage
@@ -128,10 +133,15 @@ import java.util.Locale
 import java.util.TreeMap
 
 /**
- * Single-activity, foreground-only BLE remote for ELRS Helper (protocol v1).
- * Uses only Android framework widgets (no AndroidX, no Compose, no network, no TTS).
+ * Single-activity BLE remote for ELRS Helper (protocol v1).
+ * Uses only Android framework widgets (no AndroidX, no Compose, no TTS).
+ * Network access is limited to update checks and the built-in Wi-Fi OTA flow.
  */
 class MainActivity : android.app.Activity(), BleClient.Listener {
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppTheme.wrap(newBase))
+    }
 
     private enum class ParamsState { NOT_LOADED, LOADING, LOADED, ERROR }
 
@@ -173,6 +183,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private lateinit var btnMute: Button
     private lateinit var btnSettings: Button
     private lateinit var btnThemeEditor: Button
+    private lateinit var btnAppSettings: Button
 
     // ---- views: connection ----
     private lateinit var tvBleState: TextView
@@ -260,6 +271,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private lateinit var voice: VoicePlayer
     private lateinit var vibration: VibrationPlayer
     private lateinit var prefs: AlertPrefs
+    private lateinit var appPrefs: AppPrefs
     private lateinit var fcPrefs: FcModePrefs
     private lateinit var engine: AlertEngine
     private val modeEngine = FcModeAlertEngine()
@@ -274,6 +286,20 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private var destroyed = false
     private var muted = false
+
+    // ---- app settings / update checks ----
+    private var appliedTheme: String = AppPrefs.THEME_DARK
+    private var activityResumed = false
+    private var pendingAppUpdate: UpdateDialogs.AppUpdate? = null
+    private var pendingModuleUpdate: UpdateDialogs.ModuleUpdate? = null
+    private var updateDialog: AlertDialog? = null
+    private var updateDialogKey: String? = null
+    private var moduleUpdateCheckStarted = false
+    private val otaHandoff = {
+        if (!destroyed && bleState == BleState.READY && authenticated && currentMode == 1) {
+            sendExitConfig()
+        }
+    }
 
     // ---- BLE / scan state ----
     private var bleState: BleState = BleState.IDLE
@@ -453,6 +479,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                 updateTelemetryAgeChip(stale)
             }
             updateAlertLine()
+            maybeShowUpdateDialog()
             handler.postDelayed(this, UI_TICK_MS)
         }
     }
@@ -463,6 +490,8 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appPrefs = AppPrefs(this)
+        appliedTheme = appPrefs.themeMode
         setContentView(R.layout.activity_main)
         applySystemBarInsets()
         bindViews()
@@ -480,6 +509,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         voice = VoicePlayer(this)
         voice.shouldPlayAlert = { alertId -> engine.isConditionActive(alertId) }
         voice.preloadLanguage(fcLanguage)
+        voice.setVolume(appPrefs.voiceVolumePercent / 100f)
         voice.setMuted(muted)
         vibration = VibrationPlayer(this)
         vibration.setEnabled(!muted)
@@ -525,41 +555,30 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         } else {
             startInitialScanAfterPermissions()
         }
+
+        UpdateDialogs.beforeStartOta = otaHandoff
+
+        if (savedInstanceState == null && appPrefs.autoCheckApp) {
+            autoCheckAppUpdate()
+        }
     }
 
-    /**
-     * Draw edge-to-edge behind a transparent status bar on Android 11+, while
-     * padding the scroll content clear of system bars, cutouts and the IME.
-     * clipToPadding=false lets scrolled content pass behind the transparent bar
-     * once the padded top area is scrolled past.
-     */
+    /** Edge-to-edge transparent status bar with content inset clear of system bars. */
     private fun applySystemBarInsets() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
-        @Suppress("DEPRECATION")
-        window.statusBarColor = Color.TRANSPARENT
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // Do not let the system draw a contrast scrim behind the transparent bar.
-            window.setStatusBarContrastEnforced(false)
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        window.setDecorFitsSystemWindows(false)
-        val scroll = findViewById<ScrollView>(R.id.scrollRoot)
-        scroll.clipToPadding = false
-        scroll.setOnApplyWindowInsetsListener { view, insets ->
-            val bars = insets.getInsets(
-                WindowInsets.Type.systemBars() or
-                    WindowInsets.Type.displayCutout() or
-                    WindowInsets.Type.ime()
-            )
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
-        }
-        scroll.requestApplyInsets()
+        AppTheme.applySystemBarInsets(this, findViewById(R.id.scrollRoot))
     }
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        if (appPrefs.themeMode != appliedTheme) {
+            recreate()
+            return
+        }
+        if (::voice.isInitialized) {
+            voice.setVolume(appPrefs.voiceVolumePercent / 100f)
+        }
+        maybeShowUpdateDialog()
         if (!destroyed && permissionFlowActive && !permissionRequestInFlight) {
             if (hasBlePermissions()) {
                 permissionFlowActive = false
@@ -576,11 +595,21 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         }
     }
 
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
+    }
+
     override fun onDestroy() {
         destroyed = true
+        activityResumed = false
         permissionRequestInFlight = false
         permissionFlowActive = false
         dismissPermissionDialog()
+        dismissUpdateDialogOnly()
+        if (UpdateDialogs.beforeStartOta === otaHandoff) {
+            UpdateDialogs.beforeStartOta = null
+        }
         cancelPairingUi()
         handler.removeCallbacksAndMessages(null)
         cancelPoll()
@@ -662,6 +691,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnMute = findViewById(R.id.btnMute)
         btnSettings = findViewById(R.id.btnSettings)
         btnThemeEditor = findViewById(R.id.btnThemeEditor)
+        btnAppSettings = findViewById(R.id.btnAppSettings)
 
         tvBleState = findViewById(R.id.tvBleState)
         tvModuleInfo = findViewById(R.id.tvModuleInfo)
@@ -768,6 +798,105 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         btnThemeEditor.setOnClickListener {
             startActivity(Intent(this, ThemeEditorActivity::class.java))
         }
+        btnAppSettings.setOnClickListener {
+            val currentPong = pong?.takeIf { bleState == BleState.READY }
+            val intent = Intent(this, AppSettingsActivity::class.java).apply {
+                putExtra(AppSettingsActivity.EXTRA_MODULE_CONNECTED, currentPong != null)
+                if (currentPong != null) {
+                    putExtra(AppSettingsActivity.EXTRA_MODULE_VERSION, currentPong.fwVersion)
+                }
+            }
+            startActivity(intent)
+        }
+    }
+
+    // =============================================================================================
+    // App settings / update checks
+    // =============================================================================================
+
+    private fun autoCheckAppUpdate() {
+        val current = AppVersion.name(this)
+        UpdateRepository.fetch(force = false) { result ->
+            if (destroyed || result !is UpdateFetchResult.Success) return@fetch
+            if (!appPrefs.autoCheckApp) return@fetch
+            val manifest = result.manifest
+            if (!UpdateVersions.isNewer(manifest.app.versionName, current)) return@fetch
+            pendingAppUpdate = if (pendingAppUpdate == null) {
+                UpdateDialogs.AppUpdate(current, manifest.app)
+            } else {
+                pendingAppUpdate
+            }
+            maybeShowUpdateDialog()
+        }
+    }
+
+    /** Once per connection, when enabled, check the connected module firmware version. */
+    private fun maybeAutoCheckModuleUpdate(fwVersion: String) {
+        if (moduleUpdateCheckStarted) return
+        if (!appPrefs.autoCheckModule) return
+        val current = fwVersion.trim()
+        if (current.isEmpty()) return
+        moduleUpdateCheckStarted = true
+        UpdateRepository.fetch(force = false) { result ->
+            if (destroyed || result !is UpdateFetchResult.Success) return@fetch
+            if (!appPrefs.autoCheckModule) return@fetch
+            if (bleState != BleState.READY) return@fetch
+            if (pong?.fwVersion != current) return@fetch
+            val manifest = result.manifest
+            if (!UpdateVersions.isNewer(manifest.module.version, current)) return@fetch
+            pendingModuleUpdate = if (pendingModuleUpdate == null) {
+                UpdateDialogs.ModuleUpdate(current, manifest.module)
+            } else {
+                pendingModuleUpdate
+            }
+            maybeShowUpdateDialog()
+        }
+    }
+
+    private fun updateDialogBlocked(): Boolean =
+        permissionDialog != null ||
+            permissionRequestInFlight ||
+            (permissionFlowActive && !hasBlePermissions()) ||
+            // Let the initial pairing/authorization prompt settle before covering it.
+            (pairingSupported && !paired && !readOnlyMode) ||
+            unpairedDialog != null ||
+            pairDialog != null ||
+            unpairConfirmDialog != null ||
+            clearConfirmDialog != null ||
+            connectionManageDialog != null ||
+            manageDeleteDialog != null
+
+    /** Show one merged dialog when APP and/or module updates are pending. */
+    private fun maybeShowUpdateDialog() {
+        if (destroyed || !activityResumed) return
+        if (updateDialogBlocked()) return
+        val app = pendingAppUpdate
+        val module = pendingModuleUpdate
+        if (app == null && module == null) return
+        val key = "${app?.latest?.versionName.orEmpty()}|${module?.latest?.version.orEmpty()}"
+        if (updateDialog != null && updateDialogKey == key) return
+        dismissUpdateDialogOnly()
+        val dialog = UpdateDialogs.create(this, app, module) ?: return
+        updateDialog = dialog
+        updateDialogKey = key
+        dialog.setOnDismissListener {
+            if (updateDialog === dialog) {
+                updateDialog = null
+                updateDialogKey = null
+                pendingAppUpdate = null
+                pendingModuleUpdate = null
+            }
+        }
+        dialog.show()
+        Ui.styleDialogButtons(dialog)
+    }
+
+    /** Dismiss the current update dialog without discarding pending releases. */
+    private fun dismissUpdateDialogOnly() {
+        val dialog = updateDialog
+        updateDialog = null
+        updateDialogKey = null
+        dialog?.let { runCatching { it.dismiss() } }
     }
 
     private fun setupConnectionViews() {
@@ -904,6 +1033,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun showPermissionDialog(deniedOnce: Boolean) {
         if (destroyed || hasBlePermissions()) return
+        dismissUpdateDialogOnly()
         dismissPermissionDialog()
         val message = if (deniedOnce) {
             "未获得蓝牙所需权限，无法扫描和连接模块。\n\n请点击「授权」，或前往系统设置为 ELRS Helper 开启权限后返回。"
@@ -1196,6 +1326,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         manageSupported = false
         moduleTheme = ModuleTheme.DEFAULT
         pong = null
+        moduleUpdateCheckStarted = false
         lastStatus = null
         currentMode = 0
         paramCount = 0
@@ -1278,6 +1409,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
                     }
                     updateConnectionInfoUi()
                     updateConfigUi()
+                    maybeAutoCheckModuleUpdate(decoded.fwVersion)
                     maybeNegotiateLargeChunks(decoded)
                     if (!pairHandshakeStarted) {
                         pairHandshakeStarted = true
@@ -1565,6 +1697,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
     private fun showUnpairedPrompt(st: PairState?) {
         if (destroyed || bleState != BleState.READY) return
         if (paired || unpairedPromptShown || readOnlyMode) return
+        dismissUpdateDialogOnly()
         if (st != null) authorizedCount = st.authorizedCount
         unpairedPromptShown = true
         val msg = buildString {
@@ -1673,6 +1806,7 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
 
     private fun showPairCodeDialog(code: Int) {
         if (destroyed || bleState != BleState.READY) return
+        dismissUpdateDialogOnly()
         val spec = RippleChoiceDialog.Spec(
             title = "配对确认",
             message = "请核对模块屏幕上的配对码，并在模块上确认。",
@@ -5150,19 +5284,19 @@ class MainActivity : android.app.Activity(), BleClient.Listener {
         val stateText: String
         when {
             !enabled -> {
-                infoBg = Color.parseColor("#FF20090C")
+                infoBg = getColor(R.color.fc_disabled_bg)
                 nameColor = getColor(R.color.text_primary)
-                stateColor = Color.parseColor("#FFFF5A62")
+                stateColor = getColor(R.color.fc_disabled_fg)
                 stateText = "禁用"
             }
             active == true -> {
                 infoBg = getColor(R.color.accent)
                 nameColor = getColor(R.color.on_accent)
-                stateColor = Color.parseColor("#FF351406")
+                stateColor = getColor(R.color.fc_active_fg)
                 stateText = "ON"
             }
             else -> {
-                infoBg = Color.parseColor("#FF121216")
+                infoBg = getColor(R.color.folder_bg)
                 nameColor = getColor(R.color.text_primary)
                 stateColor = getColor(R.color.text_muted)
                 stateText = if (active == false) "OFF" else "—"

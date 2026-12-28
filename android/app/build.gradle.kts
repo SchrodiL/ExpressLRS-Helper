@@ -21,6 +21,7 @@ val syncThemeEditorAssets by tasks.registering(Sync::class) {
             "flash.html",
             "js/flasher.js",
             "firmware/**",
+            "update.json",
             "vendor/ui.wasm",
             "vendor/esptool-js-0.7.1.js",
             "vendor/LICENSE-esptool-js.txt",

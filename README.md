@@ -12,7 +12,7 @@ ELRS Helper is ESP32-C3 firmware for an inline bridge board between a CRSF2 radi
 - **Live monitor**: device status (module/firmware, RSSI, LQ, TX power, battery, model ID, ELRS state), link stats, battery, 16-channel bar/numeric view, GPS, attitude/flight mode and monitor counters.
 - **Settings host**: long-press CENTER to enter settings mode with confirmation; the helper acts as a CRSF config host on the module side to browse and edit parameters and MODEL ID while RC forwarding stays active (configuration frames are interleaved in module-bus gaps).
 - **About page**: press UP in monitor mode to show the GitHub project and QQ group QR codes.
-- **OTA update**: hold DOWN on the monitor home page for 5 s and confirm `ENTER OTA UPDATE`; the board opens WiFi AP `ELRS-HELPER` (password `elrshelper`, web UI `http://10.0.0.1`) for firmware upload.
+- **OTA update**: hold DOWN on the monitor home page for 5 s and confirm `ENTER OTA UPDATE`; the board opens WiFi AP `ELRS-HELPER` (password `elrshelper`, web UI `http://10.0.0.1`) for firmware upload. The Android app can also run this flow from its settings page; the GitHub Pages deployment publishes `update.json` (app version, firmware version, download URL, size and SHA-256) for its update checks.
 
 ### Hardware
 
@@ -68,7 +68,7 @@ ELRS Helper 是运行在 ESP32-C3 转发板上的固件，串接在 CRSF2 遥控
 - **实时监视**：设备状态（模块/固件、RSSI、LQ、发射功率、电池、MODEL ID、ELRS 状态）、链路统计、电池、16 通道条形/数值视图、GPS、姿态/飞行模式及监视计数。
 - **设置模式**：长按中键并确认后进入设置模式，helper 在模块侧作为 CRSF 配置主机，在转发空隙中读写参数和 MODEL ID，RC 转发不中断。
 - **About 页面**：监视模式下按 UP 显示 GitHub 项目与 QQ 群二维码。
-- **OTA 更新**：在监视首页长按 DOWN 5 s 并确认 `ENTER OTA UPDATE` 后，打开 WiFi 热点 `ELRS-HELPER`（密码 `elrshelper`，网页 `http://10.0.0.1`）用于上传固件。
+- **OTA 更新**：在监视首页长按 DOWN 5 s 并确认 `ENTER OTA UPDATE` 后，打开 WiFi 热点 `ELRS-HELPER`（密码 `elrshelper`，网页 `http://10.0.0.1`）用于上传固件。Android APP 的软件设置页也可走同一流程完成内置 WiFi OTA；GitHub Pages 部署会同时发布 `update.json`（APP 版本、固件版本、下载地址、大小与 SHA-256）供 APP 检查更新。
 
 ### 硬件
 

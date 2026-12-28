@@ -2,7 +2,6 @@ package com.elrshelper.remote.ui
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -27,18 +26,18 @@ class ChannelBarsView @JvmOverloads constructor(
     private var valid = false
 
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF80808C")
+        color = context.getColor(R.color.text_muted)
         textSize = sp(10f)
         typeface = Typeface.MONOSPACE
     }
     private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFEEEEF2")
+        color = context.getColor(R.color.text_value)
         textSize = sp(10f)
         typeface = Typeface.MONOSPACE
         textAlign = Paint.Align.RIGHT
     }
     private val invalidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF4C4C58")
+        color = context.getColor(R.color.text_faint)
         textSize = sp(10f)
         typeface = Typeface.MONOSPACE
         textAlign = Paint.Align.RIGHT

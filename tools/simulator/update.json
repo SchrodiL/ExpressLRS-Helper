@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "app": {
+    "versionName": "1.0.0",
+    "versionCode": 1,
+    "url": "https://github.com/SchrodiL/ExpressLRS-Helper"
+  },
+  "module": {
+    "version": "1.0.0",
+    "url": "https://schrodil.github.io/ExpressLRS-Helper/firmware/elrshelper.bin",
+    "sha256": "97e6a840eb6e8648820e135a506f9f31d15177eba098101d65711de98ec8d172",
+    "size": 1205648
+  }
+}

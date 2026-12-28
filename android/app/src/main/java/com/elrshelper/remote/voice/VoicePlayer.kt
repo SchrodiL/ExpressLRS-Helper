@@ -85,6 +85,7 @@ class VoicePlayer(context: Context) {
 
     var isMuted: Boolean = false
         private set
+    private var volume: Float = 1f
     private var hasFocus = false
     private var focusRequest: AudioFocusRequest? = null
 
@@ -127,7 +128,7 @@ class VoicePlayer(context: Context) {
             }
             if (conditionActive && windowOk && soundId != null && cur.resId in loadedRes) {
                 val streamId = try {
-                    soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
+                    soundPool.play(soundId, volume, volume, 1, 0, 1f)
                 } catch (_: Exception) {
                     0
                 }
@@ -258,6 +259,21 @@ class VoicePlayer(context: Context) {
         return true
     }
 
+    /** Output volume for all clips, 0.0 (silent) to 1.0 (full). */
+    @Synchronized
+    fun setVolume(value: Float) {
+        val clamped = value.coerceIn(0f, 1f)
+        if (volume == clamped) return
+        volume = clamped
+        val cur = current
+        if (cur != null) {
+            try {
+                soundPool.setVolume(cur.streamId, volume, volume)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     @Synchronized
     fun setMuted(value: Boolean) {
         if (isMuted == value) return
@@ -365,7 +381,7 @@ class VoicePlayer(context: Context) {
                 return
             }
             val streamId = try {
-                soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
+                soundPool.play(soundId, volume, volume, 1, 0, 1f)
             } catch (_: Exception) {
                 0
             }

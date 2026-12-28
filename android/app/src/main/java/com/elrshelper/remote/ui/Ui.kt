@@ -2,7 +2,6 @@ package com.elrshelper.remote.ui
 
 import android.app.AlertDialog
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -23,40 +22,52 @@ object Ui {
     /** Style a chip-like TextView with a tinted rounded background. */
     fun applyChip(tv: TextView, text: CharSequence, tone: Tone) {
         val ctx = tv.context
-        val bg: String
-        val border: String
-        val fg: String
+        val bgRes: Int
+        val borderRes: Int
+        val fgRes: Int
         when (tone) {
             Tone.NEUTRAL -> {
-                bg = "#FF0C0C10"; border = "#FF34343E"; fg = "#FFA6A6B2"
+                bgRes = R.color.tone_neutral_bg
+                borderRes = R.color.tone_neutral_border
+                fgRes = R.color.tone_neutral_fg
             }
             Tone.OK -> {
-                bg = "#FF0A140D"; border = "#8050DC78"; fg = "#FF6EE696"
+                bgRes = R.color.tone_ok_bg
+                borderRes = R.color.tone_ok_border
+                fgRes = R.color.tone_ok_fg
             }
             Tone.WARN -> {
-                bg = "#FF1A1004"; border = "#80FFB020"; fg = "#FFFFC04A"
+                bgRes = R.color.tone_warn_bg
+                borderRes = R.color.tone_warn_border
+                fgRes = R.color.tone_warn_fg
             }
             Tone.DANGER -> {
-                bg = "#FF1E080A"; border = "#B0FF2430"; fg = "#FFFF5A62"
+                bgRes = R.color.tone_danger_bg
+                borderRes = R.color.tone_danger_border
+                fgRes = R.color.tone_danger_fg
             }
             Tone.ACCENT -> {
-                bg = "#FF1A0C06"; border = "#B0FF601C"; fg = "#FFFF7A3A"
+                bgRes = R.color.tone_accent_bg
+                borderRes = R.color.tone_accent_border
+                fgRes = R.color.tone_accent_fg
             }
             Tone.INFO -> {
-                bg = "#FF0C0C10"; border = "#804E4E5A"; fg = "#FFEEEEF2"
+                bgRes = R.color.tone_info_bg
+                borderRes = R.color.tone_info_border
+                fgRes = R.color.tone_info_fg
             }
         }
         tv.text = text
-        tv.setTextColor(Color.parseColor(fg))
+        tv.setTextColor(ctx.getColor(fgRes))
         tv.background = GradientDrawable().apply {
             cornerRadius = Ui.dp(ctx, 2f).toFloat()
-            setColor(Color.parseColor(bg))
-            setStroke(Ui.dp(ctx, 1f), Color.parseColor(border))
+            setColor(ctx.getColor(bgRes))
+            setStroke(Ui.dp(ctx, 1f), ctx.getColor(borderRes))
         }
     }
 
     /** Label + value pair used inside metric cells built programmatically. */
-    fun metricCell(ctx: Context, label: String, value: String, valueSizeSp: Float = 15f, valueColor: Int = Color.parseColor("#FFFFFFFF")): LinearLayout {
+    fun metricCell(ctx: Context, label: String, value: String, valueSizeSp: Float = 15f, valueColor: Int? = null): LinearLayout {
         val cell = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -64,13 +75,13 @@ object Ui {
         cell.addView(TextView(ctx).apply {
             text = label
             textSize = 11f
-            setTextColor(Color.parseColor("#FFA6A6B2"))
+            setTextColor(ctx.getColor(R.color.text_secondary))
         })
         cell.addView(TextView(ctx).apply {
             text = value
             textSize = valueSizeSp
             typeface = Typeface.MONOSPACE
-            setTextColor(valueColor)
+            setTextColor(valueColor ?: ctx.getColor(R.color.text_value))
             gravity = Gravity.START
         })
         return cell

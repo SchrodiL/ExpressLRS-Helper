@@ -68,7 +68,7 @@ npx --yes serve -l 8000
 原生 Android 主界面的“主题编辑器”直接承载本目录页面；构建 APK 时 Gradle `syncThemeEditorAssets` 会自动把运行时文件复制到 `assets/theme_editor/`，本目录仍是唯一源码，不需要手动维护副本。
 
 - App 内隐藏“烧写”和 PWA 安装按钮，不打包 `sw.js` 与 `vendor/esptool-js-0.7.1.js`；导出按钮调用 Android 系统保存对话框写入 `assets.bin`。
-- “选择文件”通过系统文件选择器多选 PNG/JPEG/GIF/TTF/OTF；不申请存储权限，也不需要 `INTERNET` 权限。
+- “选择文件”通过系统文件选择器多选 PNG/JPEG/GIF/TTF/OTF；不申请存储权限，主题编辑器自身不访问网络（APP 的版本更新检查与 WiFi OTA 另行使用 `INTERNET` 权限）。
 - 页面由 `ThemeEditorActivity` 从虚拟 HTTPS 源拦截提供，编辑、预览、字体烘焙与容器格式与网页版一致；工程自动保存在应用 WebView 的 `localStorage`。
 - 快捷页顺序除拖动外还可用 ▲/▼ 按钮调整，便于触屏操作。
 - 左侧页面缩略图由真实固件逐页抓取，与中间模拟画面一致；五向按钮为 10 px 圆角矩形，预览框不再向下投影到“上”按钮。

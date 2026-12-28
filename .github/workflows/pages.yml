@@ -16,6 +16,7 @@ on:
       - 'tools/simulator/**'
       - 'tools/flasher/**'
       - 'tools/tests/check-shell.mjs'
+      - 'android/app/build.gradle.kts'
       - 'main/**'
       - 'CMakeLists.txt'
       - 'partitions.csv'
@@ -63,6 +64,10 @@ jobs:
 
       - name: Stage browser flasher payload
         run: node tools/flasher/pack-firmware.mjs --version "${GITHUB_SHA::7}"
+
+      # Publish the APP + module update metadata next to the firmware payload.
+      - name: Write app update manifest
+        run: node tools/flasher/write-update-manifest.mjs
 
       # Re-run the static check with firmware staged: validates
       # firmware/manifest.json (offsets, sizes, SHA-256) against the images.

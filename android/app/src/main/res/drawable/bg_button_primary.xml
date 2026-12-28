@@ -3,7 +3,7 @@
     <item android:state_enabled="false">
         <shape android:shape="rectangle">
             <corners android:radius="2dp" />
-            <solid android:color="#FF1E1E24" />
+            <solid android:color="@color/btn_primary_disabled_bg" />
         </shape>
     </item>
     <item android:state_pressed="true">

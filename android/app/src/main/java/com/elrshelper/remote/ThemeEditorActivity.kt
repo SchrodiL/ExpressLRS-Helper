@@ -2,6 +2,7 @@ package com.elrshelper.remote
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -23,6 +24,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import com.elrshelper.remote.ui.AppTheme
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.Locale
@@ -32,12 +34,16 @@ import java.util.Locale
  *
  * The editor files are copied into the APK assets/theme_editor at build time
  * and served from an intercepted virtual HTTPS origin, so ES modules and the
- * RV32 preview fetch() work without file:// restrictions and without INTERNET
- * permission. The WebView exposes one JS bridge method, exportAssets, which
+ * RV32 preview fetch() work without file:// restrictions and without using
+ * the network. The WebView exposes one JS bridge method, exportAssets, which
  * hands the packed assets.bin to Android's document picker. Flashing stays in
  * the web/PWA editor over WebSerial and is intentionally unavailable here.
  */
 class ThemeEditorActivity : Activity() {
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppTheme.wrapDark(newBase))
+    }
+
     companion object {
         private const val ASSET_ROOT = "theme_editor"
         private const val APP_HOST = "appassets.androidplatform.net"

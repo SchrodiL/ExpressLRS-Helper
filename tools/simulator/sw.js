@@ -38,7 +38,7 @@
  * the following launch.
  */
 
-const CACHE_NAME = 'elrs-theme-v7';
+const CACHE_NAME = 'elrs-theme-v8';
 // CacheStorage is shared by every app on the origin (schrodil.github.io hosts
 // all of the owner's Pages sites), so cleanup must only ever touch our own
 // caches. Deleting everything else would silently wipe a sibling app's data.
@@ -59,6 +59,7 @@ const SHELL = [
   './flash.html',
   './style.css',
   './manifest.webmanifest',
+  './update.json',
   './js/app.js',
   './js/anim-import.js',
   './js/bytes.js',

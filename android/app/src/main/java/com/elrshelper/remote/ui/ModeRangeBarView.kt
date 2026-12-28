@@ -68,11 +68,11 @@ class ModeRangeBarView @JvmOverloads constructor(
         color = context.getColor(R.color.accent)
     }
     private val pipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF34343E")
+        color = context.getColor(R.color.border)
         strokeWidth = dp(1f)
     }
     private val pipLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF80808C")
+        color = context.getColor(R.color.text_muted)
         textSize = sp(9.5f)
         typeface = Typeface.MONOSPACE
         textAlign = Paint.Align.CENTER
