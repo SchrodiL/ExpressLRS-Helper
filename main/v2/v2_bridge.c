@@ -233,19 +233,11 @@ static void module_handle_frame(const uint8_t *frame, size_t len)
         s_module_reply_us = now_us;
     } else {
         // Translate standard CRSF link statistics into the CRSF2 wire format
-        // the PL18 expects (sensitivity-linearized 0..100 RSSI, active
-        // antenna at offset 1, recomputed CRC). The parser still gets the raw
-        // frame. The link-stat rf_Mode byte plus the module firmware major
-        // selects the RF-mode sensitivity table.
-        uint8_t fw_major = 0;
-        if (len >= 3 && norm[2] == V2_CRSF2_FRAMETYPE_LINK_STATS) {
-            crsf_status_t st;
-            crsf_driver_get_status_snapshot(&st);
-            fw_major = st.fw_major;
-        }
+        // the PL18 expects (positive-magnitude/dBm RSSI, active antenna at
+        // offset 1, recomputed CRC). The parser still gets the raw frame.
         uint8_t radio[BRIDGE_FRAME_MAX];
         memcpy(radio, norm, len);
-        (void)v2_crsf2_rewrite_link_stats(radio, len, fw_major);
+        (void)v2_crsf2_rewrite_link_stats(radio, len);
         txq_push(radio, len);
     }
     // Feed the parser for every valid frame so the driver can update ELRS
