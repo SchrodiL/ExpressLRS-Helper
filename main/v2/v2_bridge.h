@@ -9,7 +9,11 @@
 // The radio's 0xEE frames are forwarded unchanged to the module; module
 // replies (0xC8 ...) are rewritten to 0xEA ... and transmitted back to the
 // radio inside its reply window (after the ~800 us release, before the next
-// channel frame).
+// channel frame). 0x14 link-stat replies are additionally translated from
+// standard CRSF signed RSSI bytes to CRSF2/PL18 0..100 values linearized over
+// the current RF mode's sensitivity range (one sensitivity table shared by
+// all ELRS firmware versions; active antenna mirrored to offset 1, CRC
+// recomputed).
 esp_err_t v2_bridge_start(void);
 
 // Local-UI CONFIG session request: lets the helper act as a CRSF config host

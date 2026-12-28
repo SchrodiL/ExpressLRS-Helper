@@ -24,6 +24,7 @@ $candidates = @(
     "$root\tools\tests\test_anim.c",
     "$root\tools\tests\test_ble_protocol.c",
     "$root\tools\tests\test_fc_msp.c",
+    "$root\tools\tests\test_crsf2_wire.c",
     "$root\tools\tests\host_stubs.c",
     "$root\tools\tests\test_main.c"
 )

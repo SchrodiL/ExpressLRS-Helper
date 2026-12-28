@@ -16,6 +16,7 @@
 #include "halfduplex_uart.h"
 #include "user_config.h"
 #include "v2_config.h"
+#include "v2_crsf2_wire.h"
 #include "v2_radio_link.h"
 
 static const char *TAG = "bridge";
@@ -135,19 +136,6 @@ typedef struct {
 
 static bridge_stats_t s_stats;
 
-static uint8_t crc8_d5(const uint8_t *data, size_t len)
-{
-    uint8_t crc = 0;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; b++) {
-            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0xD5)
-                               : (uint8_t)(crc << 1);
-        }
-    }
-    return crc;
-}
-
 static bool valid_header(uint8_t b)
 {
     return b == 0xC8 || b == 0xEA || b == 0xEE || b == 0xEC || b == 0x00;
@@ -244,7 +232,21 @@ static void module_handle_frame(const uint8_t *frame, size_t len)
     if (helper_reply) {
         s_module_reply_us = now_us;
     } else {
-        txq_push(norm, len);
+        // Translate standard CRSF link statistics into the CRSF2 wire format
+        // the PL18 expects (sensitivity-linearized 0..100 RSSI, active
+        // antenna at offset 1, recomputed CRC). The parser still gets the raw
+        // frame. The link-stat rf_Mode byte plus the module firmware major
+        // selects the RF-mode sensitivity table.
+        uint8_t fw_major = 0;
+        if (len >= 3 && norm[2] == V2_CRSF2_FRAMETYPE_LINK_STATS) {
+            crsf_status_t st;
+            crsf_driver_get_status_snapshot(&st);
+            fw_major = st.fw_major;
+        }
+        uint8_t radio[BRIDGE_FRAME_MAX];
+        memcpy(radio, norm, len);
+        (void)v2_crsf2_rewrite_link_stats(radio, len, fw_major);
+        txq_push(radio, len);
     }
     // Feed the parser for every valid frame so the driver can update ELRS
     // status, parameter cache and UID regardless of CONFIG ownership.
@@ -285,7 +287,7 @@ static void module_feed_bytes(const uint8_t *data, size_t n)
         if (s_acc_len - off < flen) {
             break;
         }
-        if (crc8_d5(&f[2], (size_t)pl - 1) != f[flen - 1]) {
+        if (v2_crsf2_crc8_d5(&f[2], (size_t)pl - 1) != f[flen - 1]) {
             s_stats.module_crc++;
             off++;
             continue;
