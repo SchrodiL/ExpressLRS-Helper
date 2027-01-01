@@ -14,6 +14,7 @@
 #include "crsf_driver.h"
 #include "fc_msp.h"
 #include "halfduplex_uart.h"
+#include "module_link.h"
 #include "user_config.h"
 #include "v2_config.h"
 #include "v2_crsf2_wire.h"
@@ -112,6 +113,7 @@ static int64_t s_next_ping_us = 0;
 static int64_t s_next_status_us = 0;
 static int64_t s_helper_reply_until_us = 0;
 static int64_t s_module_reply_us = 0;
+static module_link_state_t s_link;
 
 /* Mode ownership is shared between the UI task, the BLE task and the bridge
  * task. Every check-and-set goes through s_mode_lock so only one owner can be
@@ -202,6 +204,7 @@ static void txq_push(const uint8_t *frame, size_t len)
 static void module_handle_frame(const uint8_t *frame, size_t len)
 {
     s_stats.module_rx++;
+    module_link_note_valid_frame(&s_link, (uint64_t)esp_timer_get_time());
 
     // Module -> radio frames use sync 0xC8 (or already 0xEA on some
     // firmware); the PL18 CRSF2 radio expects 0xEA as the first byte. The
@@ -551,8 +554,60 @@ static bool bridge_driver_line_ready(int64_t now, bool radio_active)
     return true;
 }
 
+static void bridge_link_tick(void)
+{
+    const int64_t now = esp_timer_get_time();
+    const bool radio_active =
+        s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
+
+    if (module_link_should_ping(&s_link, (uint64_t)now)) {
+        if (bridge_query_line_ready(now, radio_active)) {
+            for (int i = 0; i < MODULE_LINK_PROBE_PING_BURST; i++) {
+                if (!crsf_driver_bridge_send_ping()) {
+                    break;
+                }
+            }
+            s_last_mod_tx_us = esp_timer_get_time();
+        }
+        module_link_note_ping(&s_link, (uint64_t)now);
+    }
+
+    switch (module_link_tick(&s_link, (uint64_t)now)) {
+    case MODULE_LINK_ACTION_LOCK: {
+        const module_link_candidate_t *c = module_link_current(&s_link);
+        if (c) {
+            crsf_driver_set_transport_family(c->family);
+        }
+        ESP_LOGI(TAG, "link locked: baud=%lu inverted=%d family=%d",
+                 (unsigned long)(c ? c->baud : 0), c ? (int)c->inverted : 0,
+                 c ? (int)c->family : 0);
+        break;
+    }
+    case MODULE_LINK_ACTION_NEXT: {
+        s_acc_len = 0;
+        const module_link_candidate_t *c = module_link_current(&s_link);
+        if (c) {
+            (void)halfduplex_uart_set_line_config(c->baud, c->inverted);
+        }
+        ESP_LOGI(TAG, "link probe: next candidate baud=%lu inverted=%d",
+                 (unsigned long)(c ? c->baud : 0), c ? (int)c->inverted : 0);
+        break;
+    }
+    case MODULE_LINK_ACTION_RELOCK:
+        s_acc_len = 0;
+        ESP_LOGW(TAG, "link lost: re-probing");
+        break;
+    default:
+        break;
+    }
+}
+
 static void bridge_try_module_queries(void)
 {
+    if (!s_link.locked) {
+        // The probe owns the bus until two valid frames identify the link.
+        return;
+    }
     int64_t now = esp_timer_get_time();
     bool radio_active =
         s_have_last && (now - s_last_done_us) < BRIDGE_RADIO_QUIET_US;
@@ -679,6 +734,12 @@ static void bridge_task(void *arg)
         ESP_LOGW(TAG, "UART wake task failed; using 1 ms polling");
     }
 
+    module_link_init(&s_link, (uint64_t)esp_timer_get_time());
+    const module_link_candidate_t *c0 = module_link_current(&s_link);
+    if (c0) {
+        (void)halfduplex_uart_set_line_config(c0->baud, c0->inverted);
+    }
+
     uint32_t last_log_ms = xTaskGetTickCount();
     while (1) {
         // Woken by the RMT RX done callback, by module UART events, or at
@@ -714,6 +775,7 @@ static void bridge_task(void *arg)
         }
 
         drain_uart();
+        bridge_link_tick();
         bridge_try_tx();
         bridge_process_parseq();
         crsf_driver_bridge_poll();
