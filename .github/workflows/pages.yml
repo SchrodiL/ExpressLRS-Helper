@@ -16,7 +16,6 @@ on:
       - 'tools/simulator/**'
       - 'tools/flasher/**'
       - 'tools/tests/check-shell.mjs'
-      - 'android/app/build.gradle.kts'
       - 'main/**'
       - 'CMakeLists.txt'
       - 'partitions.csv'
@@ -65,9 +64,19 @@ jobs:
       - name: Stage browser flasher payload
         run: node tools/flasher/pack-firmware.mjs --version "${GITHUB_SHA::7}"
 
+      # The APP version lives in the ELRS-Helper-App repository; fetch its build
+      # file (public repo, no cross-repo token needed) so update.json advertises
+      # the latest APP release.
+      - name: Fetch Android app metadata
+        run: |
+          mkdir -p android-app/app
+          curl -fsSL https://raw.githubusercontent.com/SchrodiL/ELRS-Helper-App/main/app/build.gradle.kts \
+            -o android-app/app/build.gradle.kts
+          grep -q 'versionName' android-app/app/build.gradle.kts
+
       # Publish the APP + module update metadata next to the firmware payload.
       - name: Write app update manifest
-        run: node tools/flasher/write-update-manifest.mjs
+        run: node tools/flasher/write-update-manifest.mjs --app-gradle android-app/app/build.gradle.kts
 
       # Re-run the static check with firmware staged: validates
       # firmware/manifest.json (offsets, sizes, SHA-256) against the images.

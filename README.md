@@ -36,9 +36,11 @@ ELRS Helper is an ESP32-C3 bridge board that sits inline between a FlySky PL18U 
 |---|---|---|
 | `elrshelper-v1.0.1.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | Firmware app image for OTA (app or `http://10.0.0.1`) |
 | `elrshelper-v1.0.1-full.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | 4 MB full image for a blank chip (first USB flash) |
-| `ELRS-Helper-1.0.0.apk` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | Android app (Android 8.0+) |
+| `ELRS-Helper-1.0.0.apk` | [ELRS-Helper-App v1.0.0](https://github.com/SchrodiL/ELRS-Helper-App/releases/tag/v1.0.0) | Android app (Android 8.0+) |
 | `ELRS-Helper-V1.0-PCB-Gerber.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | PCB fabrication files |
 | `ELRS-Helper-V1.0-3D-Print.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | Enclosure STL files |
+
+The Android app is developed and released from its own repository: [SchrodiL/ELRS-Helper-App](https://github.com/SchrodiL/ELRS-Helper-App).
 
 **First flash: no IO9 grounding needed.** The board is programmed through the ESP32-C3's built-in USB-Serial-JTAG. esptool, `idf.py flash` and the browser flasher reset the chip into download mode automatically, so a blank board can be flashed straight away — leave IO9 unconnected. Manual download mode is only needed if GPIO18/19 were repurposed or the chip does not enumerate; this firmware never repurposes those pins (they stay the USB-Serial-JTAG console).
 
@@ -91,7 +93,7 @@ ELRS Helper is an ESP32-C3 bridge board that sits inline between a FlySky PL18U 
 
 #### 2. Android app
 
-**Install** — download `ELRS-Helper-1.0.0.apk` from the [v1.0.0 release](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) and install it (Android 8.0 or newer; allow installation from unknown sources).
+**Install** — download `ELRS-Helper-1.0.0.apk` from the [ELRS-Helper-App v1.0.0 release](https://github.com/SchrodiL/ELRS-Helper-App/releases/tag/v1.0.0) and install it (Android 8.0 or newer; allow installation from unknown sources).
 
 **Connect and pair**
 1. On first launch grant the permission the app asks for (Android 12+: Nearby devices; Android 8–11: location, with precise location required on Android 10/11) and turn Bluetooth on.
@@ -134,7 +136,7 @@ The flasher verifies and writes the bootloader (`0x0`), partition table (`0x8000
 ### Build from source
 
 - **Firmware** — ESP-IDF v6.0: `idf.py build`, `idf.py -p COMx flash`. `idf.py menuconfig` → **ELRS Helper → Supported TX module families** selects ExpressLRS only, TBS Crossfire only, or both (default); `sdkconfig.elrs.defaults` and `sdkconfig.tbs.defaults` are one-line variants. Details in [HARDWARE.md](HARDWARE.md).
-- **Android** — JDK 17 and Android SDK 35: `cd android && ./gradlew assembleDebug` (Windows: `gradlew.bat`) → `android/app/build/outputs/apk/debug/app-debug.apk`. Details in [android/README.md](android/README.md).
+- **Android** — source in [ELRS-Helper-App](https://github.com/SchrodiL/ELRS-Helper-App): JDK 17 and Android SDK 35, `git submodule update --init`, then `./gradlew assembleDebug` (Windows: `gradlew.bat`) → `app/build/outputs/apk/debug/app-debug.apk`. Details in the [app README](https://github.com/SchrodiL/ELRS-Helper-App#readme).
 - **Web** — after `idf.py build`, run `node tools/flasher/pack-firmware.mjs`, serve `tools/simulator` (for example `python -m http.server 8000`) and open <http://localhost:8000>. Details in [tools/simulator/README.md](tools/simulator/README.md).
 
 ### Documentation
@@ -143,7 +145,7 @@ The flasher verifies and writes the bootloader (`0x0`), partition table (`0x8000
 - [UI.md](UI.md) — screens and key gestures
 - [CRSF2.md](CRSF2.md) — CRSF2 / PL18U protocol notes
 - [docs/ble-protocol.md](docs/ble-protocol.md) — BLE GATT protocol v1
-- [android/README.md](android/README.md) — app behaviour and architecture
+- [ELRS-Helper-App README](https://github.com/SchrodiL/ELRS-Helper-App#readme) — app behaviour and architecture
 - [tools/simulator/README.md](tools/simulator/README.md) — theme format and editor internals
 
 ### Community
@@ -180,9 +182,11 @@ ELRS Helper 是一套 ESP32-C3 转发板方案，串接在 FlySky PL18U / ST16 �
 |---|---|---|
 | `elrshelper-v1.0.1.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | 固件应用镜像，用于 APP 或 `http://10.0.0.1` 的 OTA |
 | `elrshelper-v1.0.1-full.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | 4 MB 完整镜像，用于空白芯片首次烧录 |
-| `ELRS-Helper-1.0.0.apk` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | Android APP（Android 8.0+） |
+| `ELRS-Helper-1.0.0.apk` | [ELRS-Helper-App v1.0.0](https://github.com/SchrodiL/ELRS-Helper-App/releases/tag/v1.0.0) | Android APP（Android 8.0+） |
 | `ELRS-Helper-V1.0-PCB-Gerber.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | PCB 制板文件 |
 | `ELRS-Helper-V1.0-3D-Print.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | 外壳 3D 打印文件 |
+
+Android APP 的源码与 APK 发布在独立仓库：[SchrodiL/ELRS-Helper-App](https://github.com/SchrodiL/ELRS-Helper-App)。
 
 **首次刷写不需要将 IO9 接地。** 开发板通过 ESP32-C3 内置的 USB-Serial-JTAG 烧录，esptool、`idf.py flash` 和浏览器烧写器都会自动让芯片复位进入下载模式，空白芯片到手即可直接刷写，IO9 保持悬空即可。只有 GPIO18/19 被挪作他用或芯片无法枚举时，才需要手动进入下载模式；本固件不会把这两个引脚改作他用（始终作为 USB-Serial-JTAG 控制台）。
 
@@ -235,7 +239,7 @@ ELRS Helper 是一套 ESP32-C3 转发板方案，串接在 FlySky PL18U / ST16 �
 
 #### 2. APP 使用
 
-**安装**：从 [v1.0.0 发布页](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) 下载 `ELRS-Helper-1.0.0.apk` 安装（Android 8.0 及以上，需允许安装未知来源应用）。
+**安装**：从 [ELRS-Helper-App v1.0.0 发布页](https://github.com/SchrodiL/ELRS-Helper-App/releases/tag/v1.0.0) 下载 `ELRS-Helper-1.0.0.apk` 安装（Android 8.0 及以上，需允许安装未知来源应用）。
 
 **连接与配对**
 1. 首次启动按提示授予权限（Android 12+：附近设备；Android 8–11：位置信息，其中 Android 10/11 需精确位置）并打开蓝牙。
@@ -278,7 +282,7 @@ ELRS Helper 是一套 ESP32-C3 转发板方案，串接在 FlySky PL18U / ST16 �
 ### 从源码构建
 
 - **固件**：ESP-IDF v6.0，`idf.py build`、`idf.py -p COMx flash`；`idf.py menuconfig` → **ELRS Helper → Supported TX module families** 可选只适配 ExpressLRS、只适配 TBS Crossfire 或两者（默认），`sdkconfig.elrs.defaults` / `sdkconfig.tbs.defaults` 是一行变体。详见 [HARDWARE.md](HARDWARE.md)。
-- **Android**：JDK 17 与 Android SDK 35，`cd android && ./gradlew assembleDebug`（Windows 用 `gradlew.bat`）→ `android/app/build/outputs/apk/debug/app-debug.apk`，详见 [android/README.md](android/README.md)。
+- **Android**：源码在 [ELRS-Helper-App](https://github.com/SchrodiL/ELRS-Helper-App)，JDK 17 与 Android SDK 35，先 `git submodule update --init`，再 `./gradlew assembleDebug`（Windows 用 `gradlew.bat`）→ `app/build/outputs/apk/debug/app-debug.apk`，详见 [APP README](https://github.com/SchrodiL/ELRS-Helper-App#readme)。
 - **网页**：`idf.py build` 后执行 `node tools/flasher/pack-firmware.mjs`，再把 `tools/simulator` 作为静态站点启动（如 `python -m http.server 8000`），打开 <http://localhost:8000>，详见 [tools/simulator/README.md](tools/simulator/README.md)。
 
 ### 文档
@@ -287,7 +291,7 @@ ELRS Helper 是一套 ESP32-C3 转发板方案，串接在 FlySky PL18U / ST16 �
 - [UI.md](UI.md)：界面与按键说明
 - [CRSF2.md](CRSF2.md)：CRSF2 / PL18U 协议笔记
 - [docs/ble-protocol.md](docs/ble-protocol.md)：BLE GATT 协议 v1
-- [android/README.md](android/README.md)：APP 行为与架构
+- [ELRS-Helper-App README](https://github.com/SchrodiL/ELRS-Helper-App#readme)：APP 行为与架构
 - [tools/simulator/README.md](tools/simulator/README.md)：主题格式与编辑器内部说明
 
 ### 交流

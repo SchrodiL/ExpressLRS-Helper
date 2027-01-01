@@ -1,8 +1,9 @@
 # ELRS Helper BLE GATT Protocol (v1)
 
 Status: implemented by ESP32-C3 firmware (`main/ble_protocol.c`, `main/ble_app.c`) and
-the Android app (`android/`). The protocol is platform neutral so a future native
-iOS app can implement the same specification without sharing app code.
+the Android app ([ELRS-Helper-App](https://github.com/SchrodiL/ELRS-Helper-App)). The
+protocol is platform neutral so a future native iOS app can implement the same
+specification without sharing app code.
 
 ## Advertising and GATT layout
 
@@ -835,14 +836,15 @@ phrase the Chinese file reuses the English sequence. Mode names not in the
 catalog (e.g. CAMSTAB, GCS NAV, USER1..4, camera/gimbal controls) still fall
 back to the generic on/off clips (and to no audio for the mode-only preset) and
 can be remapped by the user. Generators: `tools/audio/build_mode_clips.py` and
-`tools/audio/build_fixed_clips.py`.
+`tools/audio/build_fixed_clips.py` in the
+[ELRS-Helper-App](https://github.com/SchrodiL/ELRS-Helper-App) repository.
 
-All WAVs under `android/app/src/main/res/raw/` (10 fixed alert clips + 298 mode
-clips = 308 files) are processed offline by `tools/audio/voice_dsp.py`
+All WAVs under `app/src/main/res/raw/` in that repository (10 fixed alert clips +
+298 mode clips = 308 files) are processed offline by `tools/audio/voice_dsp.py`
 (`boost_pcm16`): +6 dB gain followed by a 4 ms look-ahead peak limiter with a
 0.985 full-scale ceiling (peak sample 32275), so SoundPool plays at its maximum
 volume 1.0 without clipping. The unboosted fixed masters remain in
-`shared/voice/raw/`. The app lets the user choose the voice
+`shared/voice/raw/` of the app repository. The app lets the user choose the voice
 language (中文/English), pick each mode's alert modality (语音 / 振动), timing
 preset (1x..5x repeat count or 1s..5s duration window) and alert style
 (仅模式 / 模式开/关, positioned after the modality and timing selectors)

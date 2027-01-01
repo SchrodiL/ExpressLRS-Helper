@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    APP_URL,
+    APP_REPO_URL,
     PAGES_BASE_URL,
+    appDownloadUrl,
     buildUpdateManifest,
     parseAppVersion,
     parseFirmwareVersion,
@@ -42,7 +43,7 @@ test('buildUpdateManifest produces the app/update.json schema', () => {
     });
     assert.deepEqual(manifest, {
         schema: 1,
-        app: { versionName: '1.2.0', versionCode: 12, url: APP_URL },
+        app: { versionName: '1.2.0', versionCode: 12, url: appDownloadUrl('1.2.0') },
         module: {
             version: '1.1.0',
             url: `${PAGES_BASE_URL}/firmware/elrshelper.bin`,
@@ -50,6 +51,31 @@ test('buildUpdateManifest produces the app/update.json schema', () => {
             size: 1205648,
         },
     });
+});
+
+test('appDownloadUrl points at the versioned APK asset of ELRS-Helper-App', () => {
+    assert.equal(
+        appDownloadUrl('1.2.0'),
+        `${APP_REPO_URL}/releases/download/v1.2.0/ELRS-Helper-1.2.0.apk`,
+    );
+    assert.equal(
+        appDownloadUrl('1.2.0'),
+        'https://github.com/SchrodiL/ELRS-Helper-App/releases/download/v1.2.0/ELRS-Helper-1.2.0.apk',
+    );
+    assert.throws(() => appDownloadUrl('bad'), /versionName/);
+    assert.throws(() => appDownloadUrl(''), /versionName/);
+});
+
+test('buildUpdateManifest accepts an explicit APP url and rejects a bad one', () => {
+    const base = {
+        appVersionName: '1.2.0',
+        appVersionCode: 12,
+        firmwareVersion: '1.1.0',
+        firmwarePart: { path: 'elrshelper.bin', size: 10, sha256: sha },
+    };
+    const manifest = buildUpdateManifest({ ...base, appUrl: 'https://example.com/app.apk' });
+    assert.equal(manifest.app.url, 'https://example.com/app.apk');
+    assert.throws(() => buildUpdateManifest({ ...base, appUrl: 'not-a-url' }), /APP url/);
 });
 
 test('buildUpdateManifest rejects invalid metadata', () => {
