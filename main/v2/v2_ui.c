@@ -916,7 +916,12 @@ static bool name_contains(const char *name, const char *needle)
 
 static uint8_t field_type(const crsf_param_field_t *f)
 {
-    return f->type & CRSF_PARAM_FIELD_TYPE_MASK;
+    if (f->type == PARAM_FIELD_OUT_OF_RANGE) {
+        // 0x7F is stored as-is by crsf_param_type_from_raw(); keep it so the
+        // menu can skip it instead of masking it to an unknown type 63.
+        return (uint8_t)PARAM_FIELD_OUT_OF_RANGE;
+    }
+    return (uint8_t)(f->type & CRSF_PARAM_FIELD_TYPE_MASK);
 }
 
 static void dashboard_scan(void)
@@ -9320,8 +9325,12 @@ static void menu_enter(void)
         return;
     }
     if (t == PARAM_FIELD_COMMAND) {
-        const bool is_bind = name_contains(f.name, "BIND");
-        const bool is_wifi = name_contains(f.name, "WIFI");
+        // SC_BIND / SC_WIFI are ELRS command flows; on a TBS module the
+        // command still runs but the menu stays put.
+        const bool elrs =
+            crsf_driver_get_module_family() != CRSF_MODULE_FAMILY_TBS;
+        const bool is_bind = elrs && name_contains(f.name, "BIND");
+        const bool is_wifi = elrs && name_contains(f.name, "WIFI");
         send_command(id);
         if (is_bind) {
             s.scene = SC_BIND;

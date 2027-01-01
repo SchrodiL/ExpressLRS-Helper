@@ -513,6 +513,11 @@ static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 	field->parent = payload[offset++];
 	field->type = crsf_param_type_from_raw(payload[offset]);
 	field->hidden = (payload[offset] & CRSF_PARAM_FIELD_HIDDEN_FLAG) ? true : false;
+	// An out-of-range reply means the module has no such field. Treat it as
+	// hidden so neither the board menu nor the BLE app lists it.
+	if (field->type == PARAM_FIELD_OUT_OF_RANGE) {
+		field->hidden = true;
+	}
 	offset++;
 
 	// Parse name string

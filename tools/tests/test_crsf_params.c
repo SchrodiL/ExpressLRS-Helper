@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "crsf_device_info.h"
 #include "crsf_params.h"
 #include "test_harness.h"
 
@@ -111,13 +112,23 @@ void test_crsf_params(void)
     TEST_ASSERT(out.type == PARAM_FIELD_FOLDER);
     TEST_ASSERT(strcmp(out.name, "RF") == 0);
 
-    /* 4: OUT_OF_RANGE. */
+    /* 4: OUT_OF_RANGE: stored as 127 and hidden so no UI lists it. */
     n = frame_begin(f, 4);
     f[n++] = 0;
     f[n++] = 0x7F;
     feed(f, n);
     TEST_ASSERT(crsf_params_get_field_snapshot(MODULE, 4, &out));
     TEST_ASSERT(out.type == PARAM_FIELD_OUT_OF_RANGE);
+    TEST_ASSERT(out.hidden);
+
+    /* Raw 0xFF is the same out-of-range type with the hidden bit set. */
+    n = frame_begin(f, 1);
+    f[n++] = 0;
+    f[n++] = 0xFF;
+    feed(f, n);
+    TEST_ASSERT(crsf_params_get_field_snapshot(MODULE, 1, &out));
+    TEST_ASSERT(out.type == PARAM_FIELD_OUT_OF_RANGE);
+    TEST_ASSERT(out.hidden);
 
     /* 5: hidden SELECT. */
     n = frame_begin(f, 5);
@@ -136,4 +147,18 @@ void test_crsf_params(void)
     TEST_ASSERT(out.hidden);
 
     TEST_ASSERT(crsf_params_is_loaded(MODULE));
+
+    /* 0x29 device-info name length: the name's own NUL wins over the payload
+       size, so a module with a longer trailer still parses its name. */
+    uint8_t di[64];
+    memset(di, 'X', sizeof(di));
+    di[5 + 10] = 0;                       /* 11-byte name starting at frame[5] */
+    TEST_ASSERT(crsf_device_info_name_size(di, 40) == 11);
+    memset(di, 'X', sizeof(di));
+    TEST_ASSERT(crsf_device_info_name_size(di, 40) == 22);  /* fallback: 40 - 18 */
+    memset(di, 'X', sizeof(di));
+    di[5 + 21] = 0;                       /* NUL at the ELRS region's last byte */
+    TEST_ASSERT(crsf_device_info_name_size(di, 40) == 22);
+    TEST_ASSERT(crsf_device_info_name_size(di, 18) == 0);   /* empty region */
+    TEST_ASSERT(crsf_device_info_name_size(di, 17) == 0);   /* too short */
 }
