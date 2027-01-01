@@ -16,6 +16,7 @@
 #include "crsf_params.h"
 #include "fc_msp.h"
 #include "module_family.h"
+#include "module_command.h"
 
 static const char *TAG = "crsf_tx";
 
@@ -132,6 +133,41 @@ static crsf_write_req_t g_write_queue[CRSF_WRITE_QUEUE_LEN];
 static uint8_t g_write_head = 0;
 static uint8_t g_write_tail = 0;
 static TickType_t s_last_write_tx_tick = 0;
+
+// TBS command parameters run a START -> POLL -> READY lifecycle; the driver
+// keeps polling until the cached status settles.
+#define CRSF_CMD_POLL_INTERVAL_MS 200u
+#define CRSF_CMD_POLL_TIMEOUT_MS  10000u
+
+typedef struct {
+	bool active;
+	bool seen_busy;
+	uint8_t field_id;
+	TickType_t next_tick;
+	TickType_t deadline;
+} crsf_cmd_poll_t;
+
+static crsf_cmd_poll_t s_cmd_poll;
+
+static void crsf_cmd_poll_clear(void)
+{
+	portENTER_CRITICAL(&g_runtime_lock);
+	s_cmd_poll.active = false;
+	s_cmd_poll.seen_busy = false;
+	portEXIT_CRITICAL(&g_runtime_lock);
+}
+
+static void crsf_cmd_poll_arm(uint8_t field_id)
+{
+	const TickType_t now = xTaskGetTickCount();
+	portENTER_CRITICAL(&g_runtime_lock);
+	s_cmd_poll.active = true;
+	s_cmd_poll.seen_busy = false;
+	s_cmd_poll.field_id = field_id;
+	s_cmd_poll.next_tick = now + pdMS_TO_TICKS(CRSF_CMD_POLL_INTERVAL_MS);
+	s_cmd_poll.deadline = now + pdMS_TO_TICKS(CRSF_CMD_POLL_TIMEOUT_MS);
+	portEXIT_CRITICAL(&g_runtime_lock);
+}
 
 /* Receiver Model ID lookup (CRSF parameter "Model Id" on the RX endpoint,
  * forwarded over the air link by the TX module). Runs during a CONFIG
@@ -1359,6 +1395,23 @@ bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
 		return false;
 	}
 
+	// TBS expects a START/CONFIRM step instead of the ELRS one-shot execute
+	// value; map it here so the board UI and the BLE app share the path.
+	uint8_t mapped = 0;
+	if (device_id == CRSF_ADDRESS_DEST_MODULE && len == 1 &&
+	    crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		crsf_param_field_t field;
+		if (crsf_params_get_field_snapshot(device_id, field_id, &field) &&
+		    (field.type & CRSF_PARAM_FIELD_TYPE_MASK) == PARAM_FIELD_COMMAND) {
+			mapped = module_command_map_write(field.command_status, value[0]);
+			value = &mapped;
+			if (mapped == CRSF_CMD_STATUS_START ||
+			    mapped == CRSF_CMD_STATUS_CONFIRM) {
+				crsf_cmd_poll_arm(field_id);
+			}
+		}
+	}
+
 	bool queued = false;
 	portENTER_CRITICAL(&g_runtime_lock);
 	const uint8_t next = (uint8_t)((g_write_tail + 1) % CRSF_WRITE_QUEUE_LEN);
@@ -1549,6 +1602,9 @@ void crsf_driver_set_transport_family(crsf_module_family_t family)
 	portENTER_CRITICAL(&g_status_lock);
 	s_module_family = family;
 	portEXIT_CRITICAL(&g_status_lock);
+	if (family != CRSF_MODULE_FAMILY_TBS) {
+		crsf_cmd_poll_clear();
+	}
 }
 
 crsf_module_family_t crsf_driver_get_module_family(void)
@@ -1753,6 +1809,67 @@ void crsf_driver_bridge_poll(void)
 // local UI). The bridge calls this only when the module UART line has a free
 // gap; no frame is sent here while just monitoring. Returns true when a frame
 // was emitted (or an RX-model attempt consumed the slot).
+static bool crsf_cmd_poll_try_send(TickType_t now)
+{
+	bool active = false;
+	bool seen_busy = false;
+	uint8_t field_id = 0;
+	TickType_t next_tick = 0;
+	TickType_t deadline = 0;
+
+	portENTER_CRITICAL(&g_runtime_lock);
+	active = s_cmd_poll.active;
+	seen_busy = s_cmd_poll.seen_busy;
+	field_id = s_cmd_poll.field_id;
+	next_tick = s_cmd_poll.next_tick;
+	deadline = s_cmd_poll.deadline;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (!active) {
+		return false;
+	}
+	if (crsf_driver_get_module_family() != CRSF_MODULE_FAMILY_TBS) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+
+	crsf_param_field_t field;
+	if (!crsf_params_get_field_snapshot(CRSF_ADDRESS_DEST_MODULE, field_id, &field)) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+	if (field.command_status != CRSF_CMD_STATUS_READY) {
+		seen_busy = true;
+		portENTER_CRITICAL(&g_runtime_lock);
+		s_cmd_poll.seen_busy = true;
+		portEXIT_CRITICAL(&g_runtime_lock);
+	}
+	if (seen_busy && field.command_status == CRSF_CMD_STATUS_READY) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+	if ((int32_t)(now - next_tick) < 0) {
+		return false;
+	}
+	if ((int32_t)(now - deadline) >= 0) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+
+	uint8_t frame[CRSF_MAX_FRAME_LEN];
+	const uint8_t poll = CRSF_CMD_STATUS_POLL;
+	const size_t len = crsf_params_build_write_frame(
+		CRSF_ADDRESS_DEST_MODULE, field_id, &poll, 1, frame);
+	if (len == 0) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+	(void)crsf_driver_send_frame_blocking(frame, len);
+	portENTER_CRITICAL(&g_runtime_lock);
+	s_cmd_poll.next_tick = now + pdMS_TO_TICKS(CRSF_CMD_POLL_INTERVAL_MS);
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return true;
+}
+
 bool crsf_driver_bridge_send_pending(TickType_t now)
 {
 	if (!g_runtime.settings_mode) {
@@ -1789,6 +1906,11 @@ bool crsf_driver_bridge_send_pending(TickType_t now)
 	if (write_slot_due && crsf_pop_write_frame(write_buf, &write_len)) {
 		s_last_write_tx_tick = now;
 		(void)crsf_driver_send_frame_blocking(write_buf, write_len);
+		return true;
+	}
+
+	// TBS command progress polls (status POLL) until the module reports READY.
+	if (crsf_cmd_poll_try_send(now)) {
 		return true;
 	}
 
@@ -1904,6 +2026,8 @@ void crsf_driver_set_bridge_settings_mode(bool enable)
 	g_runtime.msp_pending = false;
 	g_write_head = 0;
 	g_write_tail = 0;
+	s_cmd_poll.active = false;
+	s_cmd_poll.seen_busy = false;
 	if (!enable && g_runtime.module_alive) {
 		// Re-sync the model ID once after a CONFIG session: the module may
 		// have rebooted during it (for example after a bind-phrase write).
