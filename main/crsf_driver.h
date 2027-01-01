@@ -9,6 +9,7 @@
 
 #include "esp_err.h"
 #include "fc_msp.h"
+#include "module_family.h"
 
 #define CRSF_CHANNELS_COUNT 16
 #define CRSF_FRAME_MAX_LEN  26
@@ -241,6 +242,10 @@ size_t crsf_build_model_id_frame(uint8_t model_id, uint8_t out[10]);
 size_t crsf_build_ping_frame(uint8_t out[6]);
 
 uint8_t crsf_driver_get_model_id(void);
+// Module family detected from the 0x29 device name (or the probe candidate).
+// The driver gates ELRS-only traffic on it.
+void crsf_driver_set_transport_family(crsf_module_family_t family);
+crsf_module_family_t crsf_driver_get_module_family(void);
 // Validate (0..63), persist to NVS and queue the CRSF model-select command
 // (0x32/0x10/0x05, EdgeTX createCrossfireModelIDFrame framing). The bridge
 // gap scheduler sends it in either monitor or CONFIG mode.

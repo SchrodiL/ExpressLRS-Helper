@@ -15,6 +15,7 @@
 #include "user_config.h"
 #include "crsf_params.h"
 #include "fc_msp.h"
+#include "module_family.h"
 
 static const char *TAG = "crsf_tx";
 
@@ -114,6 +115,7 @@ static TickType_t g_last_alive_rx_tick = 0;
 static crsf_runtime_state_t g_runtime;
 static portMUX_TYPE g_runtime_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_status_lock = portMUX_INITIALIZER_UNLOCKED;
+static crsf_module_family_t s_module_family = CRSF_MODULE_FAMILY_UNKNOWN;
 static crsf_link_stats_t g_link_stats;
 static crsf_monitor_t g_monitor;
 static crsf_elrs_status_t g_elrs_status;
@@ -375,6 +377,15 @@ static uint8_t crsf_parse_device_info_to_status(const uint8_t *frame, size_t fra
 	g_status.fw_revision = info.fw_revision;
 	g_status.device_info_ready = true;
 	portEXIT_CRITICAL(&g_status_lock);
+
+	const crsf_module_family_t fam = crsf_module_family_from_name(info.device_name);
+	if (fam != CRSF_MODULE_FAMILY_UNKNOWN) {
+		crsf_driver_set_transport_family(fam);
+	}
+	ESP_LOGI(TAG, "device info: name=\"%s\" fldcnt=%u fw=%u.%u.%u",
+			 info.device_name, (unsigned)info.fldcnt,
+			 (unsigned)info.fw_major, (unsigned)info.fw_minor,
+			 (unsigned)info.fw_revision);
 	return info.fldcnt;
 }
 
@@ -1123,6 +1134,26 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 	}
 }
 
+// TBS Agent paces fields around 200 ms; ELRS answers in a few milliseconds.
+static uint32_t crsf_param_field_timeout_ms(void)
+{
+	switch (crsf_driver_get_module_family()) {
+	case CRSF_MODULE_FAMILY_TBS:
+		return 300;
+	case CRSF_MODULE_FAMILY_ELRS:
+		return 150;
+	default:
+		return 250;
+	}
+}
+
+static uint32_t crsf_param_auto_retry_ms(void)
+{
+	return crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS
+			   ? 300u
+			   : CRSF_PARAM_AUTO_RETRY_MS;
+}
+
 static void crsf_param_finish_load(const char *reason, uint8_t code)
 {
 	if (!g_runtime.param_load_enabled && !g_runtime.param_waiting_response) {
@@ -1143,7 +1174,7 @@ static void crsf_param_finish_load(const char *reason, uint8_t code)
 		(g_runtime.param_timeout_count > 0 || g_runtime.param_resp_count == 0) &&
 		g_runtime.param_auto_retries < 3) {
 		g_runtime.param_auto_retries++;
-		g_runtime.param_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(CRSF_PARAM_AUTO_RETRY_MS);
+		g_runtime.param_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(crsf_param_auto_retry_ms());
 		ESP_LOGI(TAG, "Parameter load incomplete, auto-retry %u scheduled",
 				 (unsigned)g_runtime.param_auto_retries);
 	} else if (code == 1) {
@@ -1200,7 +1231,7 @@ static void crsf_param_timeout_check(TickType_t now)
 
 	// ELRS modules answer within 500 ms (EdgeTX Lua: 50 x 10 ms); this
 	// helper only supports ELRS modules.
-	const TickType_t timeout = pdMS_TO_TICKS(CRSF_PARAM_FIELD_TIMEOUT_MS);
+	const TickType_t timeout = pdMS_TO_TICKS(crsf_param_field_timeout_ms());
 	if ((now - g_runtime.param_last_request_tick) < timeout) {
 		return;
 	}
@@ -1365,6 +1396,9 @@ bool crsf_driver_send_model_id(uint8_t model_id)
 
 bool crsf_driver_request_elrs_status(void)
 {
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	uint8_t zero = 0;
 	// ELRS sends the 0x2E status when parameter 0 is written with value 0.
 	return crsf_driver_write_param(CRSF_ADDRESS_DEST_MODULE, 0, &zero, 1);
@@ -1372,6 +1406,9 @@ bool crsf_driver_request_elrs_status(void)
 
 bool crsf_driver_request_uid(void)
 {
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	uint8_t frame[16];
 	const size_t len = crsf_build_msp_rxtx_frame(CRSF_FRAMETYPE_MSP_REQ,
 	                                             CRSF_MSP_SUBCMD_UID, NULL, 0,
@@ -1389,6 +1426,9 @@ bool crsf_driver_request_uid(void)
 
 bool crsf_driver_set_bind_phrase(const char *phrase, size_t len)
 {
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	// An empty payload clears the binding phrase (ELRS RxTxEndpoint accepts
 	// payloadLen 0); non-empty phrases are limited by the 16-byte MSP slot.
 	if ((!phrase && len > 0) || len > 16) {
@@ -1504,6 +1544,21 @@ uint8_t crsf_driver_get_model_id(void)
 	return g_runtime.model_id;
 }
 
+void crsf_driver_set_transport_family(crsf_module_family_t family)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	s_module_family = family;
+	portEXIT_CRITICAL(&g_status_lock);
+}
+
+crsf_module_family_t crsf_driver_get_module_family(void)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	const crsf_module_family_t family = s_module_family;
+	portEXIT_CRITICAL(&g_status_lock);
+	return family;
+}
+
 uint32_t crsf_driver_get_current_baudrate(void)
 {
 	return g_runtime.current_baudrate;
@@ -1552,6 +1607,9 @@ static bool crsf_rx_model_send_read(uint8_t field_id)
 
 static bool crsf_rx_model_try_send(TickType_t now, const crsf_status_t *status)
 {
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	if (!g_runtime.settings_mode || !status->query_completed ||
 	    !status->device_info_ready) {
 		return false;
@@ -1785,6 +1843,14 @@ bool crsf_driver_bridge_model_id_pending(void)
 
 bool crsf_driver_bridge_send_model_id(void)
 {
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		// TBS modules pick their model themselves; never send the ELRS
+		// model-select command to them.
+		portENTER_CRITICAL(&g_runtime_lock);
+		g_runtime.model_id_bridge_pending = false;
+		portEXIT_CRITICAL(&g_runtime_lock);
+		return false;
+	}
 	uint8_t frame[10];
 	size_t len = 0;
 	portENTER_CRITICAL(&g_runtime_lock);
