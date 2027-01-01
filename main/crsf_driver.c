@@ -1438,6 +1438,10 @@ bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
 
 bool crsf_driver_send_model_id(uint8_t model_id)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	// TBS-only build: there is no ELRS model-select command to stage.
+	return false;
+#endif
 	if (model_id > CRSF_MODEL_ID_MAX) {
 		return false;
 	}
