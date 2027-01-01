@@ -19,6 +19,8 @@ void test_anim(void);
 void test_ble_protocol(void);
 void test_fc_msp(void);
 void test_module_family(void);
+void test_module_link(void);
+void test_module_command(void);
 void test_crsf2_wire(void);
 
 /* Shared with every test translation unit through test_harness.h. */
@@ -35,6 +37,8 @@ int test_run_all(void)
     test_ble_protocol();
     test_fc_msp();
     test_module_family();
+    test_module_link();
+    test_module_command();
     test_crsf2_wire();
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
