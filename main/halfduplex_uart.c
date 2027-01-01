@@ -117,6 +117,37 @@ uint32_t halfduplex_uart_get_baudrate(void)
 	return g_current_baudrate;
 }
 
+esp_err_t halfduplex_uart_set_line_config(uint32_t baud, bool inverted)
+{
+	if (baud == 0U) {
+		return ESP_ERR_INVALID_ARG;
+	}
+	if (baud == g_current_baudrate && inverted == g_inverted) {
+		return ESP_OK;
+	}
+
+	(void)uart_wait_tx_done(CRSF_UART_NUM, pdMS_TO_TICKS(20));
+	uart_flush_input(CRSF_UART_NUM);
+
+	const uart_config_t cfg = {
+		.baud_rate = (int)baud,
+		.data_bits = UART_DATA_8_BITS,
+		.parity = UART_PARITY_DISABLE,
+		.stop_bits = UART_STOP_BITS_1,
+		.flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+		.source_clk = UART_SCLK_DEFAULT,
+	};
+	const esp_err_t err = uart_param_config(CRSF_UART_NUM, &cfg);
+	if (err != ESP_OK) {
+		return err;
+	}
+
+	g_current_baudrate = baud;
+	g_inverted = inverted;
+	halfduplex_bus_set_rx();
+	return ESP_OK;
+}
+
 int halfduplex_uart_send_blocking(const uint8_t *buf, size_t len)
 {
 	if (!buf || len == 0U) {
