@@ -30,6 +30,15 @@ void test_module_link(void)
     TEST_ASSERT(module_link_tick(&st, 3600 * MS) == MODULE_LINK_ACTION_NEXT);
     TEST_ASSERT(module_link_current(&st)->baud == 3750000UL);
 
+    /* ELRS bursts pings so autobaud sees enough edges; TBS candidates send
+     * one ping per slot so the slower reply is not stepped on. */
+    TEST_ASSERT(module_link_probe_ping_burst(&st) == MODULE_LINK_PROBE_PING_BURST);
+    TEST_ASSERT(module_link_probe_ping_burst(NULL) == 1);
+    TEST_ASSERT(module_link_tick(&st, 4799 * MS) == MODULE_LINK_ACTION_NONE);
+    TEST_ASSERT(module_link_tick(&st, 4800 * MS) == MODULE_LINK_ACTION_NEXT);
+    TEST_ASSERT(module_link_current(&st)->family == CRSF_MODULE_FAMILY_TBS);
+    TEST_ASSERT(module_link_probe_ping_burst(&st) == 1);
+
     /* Two valid frames lock the link; probing pings stop. */
     module_link_init(&st, 0);
     module_link_note_valid_frame(&st, 10 * MS);

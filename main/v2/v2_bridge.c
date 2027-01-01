@@ -562,7 +562,8 @@ static void bridge_link_tick(void)
 
     if (module_link_should_ping(&s_link, (uint64_t)now)) {
         if (bridge_query_line_ready(now, radio_active)) {
-            for (int i = 0; i < MODULE_LINK_PROBE_PING_BURST; i++) {
+            const int burst = module_link_probe_ping_burst(&s_link);
+            for (int i = 0; i < burst; i++) {
                 if (!crsf_driver_bridge_send_ping()) {
                     break;
                 }

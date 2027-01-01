@@ -39,6 +39,18 @@ const module_link_candidate_t *module_link_current(const module_link_state_t *st
     return st ? module_link_candidate_at(st->candidate_index) : NULL;
 }
 
+int module_link_probe_ping_burst(const module_link_state_t *st)
+{
+    const module_link_candidate_t *c = module_link_current(st);
+    /* ELRS autobaud counts RX edges, so its candidate gets the burst. A TBS
+     * module answers a ping at 400 kbaud in ~1 ms; one ping per 25 ms slot
+     * leaves the line quiet for that reply instead of stepping on it. */
+    if (c && c->family == CRSF_MODULE_FAMILY_ELRS) {
+        return (int)MODULE_LINK_PROBE_PING_BURST;
+    }
+    return 1;
+}
+
 void module_link_init(module_link_state_t *st, uint64_t now_us)
 {
     if (!st) {
