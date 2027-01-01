@@ -22,9 +22,13 @@ ESP-IDF 插件默认也用它。`sdkconfig.defaults` 已写入转发板控制台
 |---|---|
 | UART | `UART_NUM_1` |
 | 引脚 | GPIO0（板上网络 SPORTO） |
-| 主机波特率 | 3.75 Mbaud（模块 autobaud） |
-| 极性 | 反相（`CRSF_TXRX_INVERTED 1`，S.Port 空闲低） |
+| 主机波特率 | ELRS 3.75 Mbaud / TBS 400 kbaud（115200 兜底），运行时自动探测 |
+| 极性 | ELRS 反相（S.Port 空闲低）；TBS 不反相或反相，随候选自动切换 |
 | 半双工 | `main/halfduplex_uart.c`，对齐 ExpressLRS `duplex_set_TX/RX` |
+
+候选表在 `main/module_link.c`：0 号是 ELRS 3.75 M 反相（与开机默认一致），之后是
+TBS 400k 不反相/反相、115200 不反相/反相。锁定规则与编译开关见
+`main/module_config.h`。
 
 ### 为什么切方向后必须重接 matrix
 
@@ -158,7 +162,7 @@ FPC1：8P / 0.5 mm / 4 线 SPI，ST7789V 240×135。
 - 遥控器 SPORTI → GPIO7：RMT 软件收发 416000 baud、8N0.5、不反相。
   解码按每字节起始位重新对齐，CRC-8（0xD5）校验；发送用精确 8N0.5 波形，
   仅在遥控器释放总线后的回传窗口内驱动，其余时间 GPIO7 为输入+上拉。
-- 高频头 SPORTO → GPIO0：UART1 半双工 3.75 Mbaud 8N1 反相（`halfduplex_uart.c`）。
+- 高频头 SPORTO → GPIO0：UART1 半双工，默认 3.75 Mbaud 8N1 反相，探测/锁定时可运行时切换（`halfduplex_uart_set_line_config()`）。
 - 转发流程（`v2_bridge.c`）：
   1. 收到遥控器 0xEE 通道帧后立即原样转发给高频头，并喂给被动监视解析；
   2. 高频头回复的帧（首字节 0xC8）在首字节改为 0xEA 后排队，在遥控器窗口内发出
@@ -181,6 +185,10 @@ FPC1：8P / 0.5 mm / 4 线 SPI，ST7789V 240×135。
      与 model ID/状态/ping 一起由同一空隙调度器发送。模块重启或退出会话后会重新
      发送 model ID。模块透传的电池（0x08）、GPS、遥测透传帧也会被动解析
      （见 CRSF2.md 第 7 节）。
+- 模块探测：启动或掉线时按 `main/module_link.c` 的候选表轮询（0 号 3.75 M 反相 →
+  400k 不反相/反相 → 115200 不反相/反相），每档在总线空隙发 ping，收到两个 CRC
+  合法帧即锁定；锁定后 3 秒无有效帧回到探测。TBS 家族下不发送 ELRS 专属帧
+  （模型选择、状态请求、绑定短语、RX Model ID）。
 - UI 固定为 `SC_DEVICE` 主界面；监视首页长按 DOWN 5 s 并确认 `ENTER OTA UPDATE`
   后以粒子转场进入 OTA WiFi 页并打开热点，页面空闲时按 CENTER 关闭或检测到模块连接时自动退出。
 - 日志（`read` 打开）每 3 s 输出一行 `BRG r= ev= bad= fwd= fail= m= crc= tx=

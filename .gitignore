@@ -99,3 +99,6 @@ preview/
 # Superpowers SDD scratch workspace (ledger, briefs, review packages)
 .superpowers/
 
+
+# EdgeTX Lua reference package for TBS Crossfire (not part of the build).
+tbs-agent-102-etx/

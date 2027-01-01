@@ -148,6 +148,10 @@ PL18 Ultra 另有一份《CRSF 链路协议》，只描述发射机 → 高频�
   UID/绑定短语、ELRS 状态和 RX Model ID 查询帧，模块对自己查询的回复只喂给
   `crsf_driver`，不转发给遥控器；正常模块遥测继续回传给遥控器。长按 CENTER 确认
   `EXITING SETUP` 或退出 BLE 配置后仅结束配置会话，RC 转发始终未中断。
+- 模块侧物理层不再写死 ELRS：`main/module_link.c` 的候选表按 3.75 M 反相（ELRS）→
+  400 k 不反相/反相 → 115200 不反相/反相（TBS）探测，收到两个 CRC 合法帧即锁定并认定
+  家族；锁定后 3 秒无有效帧重探。TBS 家族下 `crsf_driver` 不再发送模型选择、ELRS
+  状态请求、绑定短语 MSP 与 RX Model ID 查询，参数树仍走 0x29/0x2B/0x2C/0x2D。
 
 ## 附录 A C 参考代码
 
