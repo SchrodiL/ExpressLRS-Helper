@@ -43,6 +43,15 @@ typedef enum {
 #define CRSF_PARAM_FIELD_ELRS_HIDDEN_FLAG 0x40
 #define CRSF_PARAM_FIELD_TYPE_MASK 0x3F
 
+/* Decode the 0x2B type byte: 0x7F is OUT_OF_RANGE regardless of the flags. */
+static inline uint8_t crsf_param_type_from_raw(uint8_t raw)
+{
+	if ((raw & 0x7Fu) == (uint8_t)PARAM_FIELD_OUT_OF_RANGE) {
+		return (uint8_t)PARAM_FIELD_OUT_OF_RANGE;
+	}
+	return raw & CRSF_PARAM_FIELD_TYPE_MASK;
+}
+
 // Maximum parameters per device. CRSF allows up to 64; ELRS reserves ids
 // 0 (root folder) .. fields_count, so keep room for the full range.
 #define CRSF_PARAM_MAX 64

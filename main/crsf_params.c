@@ -41,8 +41,7 @@ static crsf_params_loaded_cb_t g_loaded_cb = NULL;
 static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 										uint8_t field_id,
 										const uint8_t *payload,
-										size_t payload_len,
-										uint8_t chunks_remain);
+										size_t payload_len);
 
 // Bumped whenever a field is parsed, so the UI can refresh its list.
 static volatile uint32_t g_params_revision = 0;
@@ -72,7 +71,7 @@ void crsf_params_apply_field(uint8_t device_id, uint8_t field_id,
 	if (!device) {
 		return;
 	}
-	crsf_params_parse_field_payload(device, field_id, payload, len, 0);
+	crsf_params_parse_field_payload(device, field_id, payload, len);
 	portENTER_CRITICAL(&s_params_lock);
 	g_params_revision++;
 	portEXIT_CRITICAL(&s_params_lock);
@@ -492,8 +491,7 @@ static size_t crsf_params_parse_command_field(crsf_param_field_t *field,
 static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 										uint8_t field_id,
 										const uint8_t *payload,
-										size_t payload_len,
-										uint8_t chunks_remain)
+										size_t payload_len)
 {
 	if (!device || !payload || payload_len < 2) {
 		return;
@@ -513,7 +511,7 @@ static void crsf_params_parse_field_payload(crsf_param_device_t *device,
 
 	size_t offset = 0;
 	field->parent = payload[offset++];
-	field->type = payload[offset] & CRSF_PARAM_FIELD_TYPE_MASK;
+	field->type = crsf_param_type_from_raw(payload[offset]);
 	field->hidden = (payload[offset] & CRSF_PARAM_FIELD_HIDDEN_FLAG) ? true : false;
 	offset++;
 
@@ -801,8 +799,7 @@ void crsf_params_handle_response(const uint8_t *frame, size_t frame_len)
 		crsf_params_parse_field_payload(device,
 								field_id,
 								g_param_request.chunk_buffer,
-								g_param_request.chunk_buffer_len,
-								chunks_remain);
+								g_param_request.chunk_buffer_len);
 		g_param_request.chunk_buffer_len = 0;
 		g_param_request.chunks_remain = 0;
 	}
