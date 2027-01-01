@@ -38,7 +38,7 @@ static const char *TAG = "ble_app";
 /* Helper firmware version reported in PONG. */
 #define BLE_HELPER_FW_MAJOR 1
 #define BLE_HELPER_FW_MINOR 0
-#define BLE_HELPER_FW_PATCH 0
+#define BLE_HELPER_FW_PATCH 1
 
 #define BLE_CONFIG_INACTIVITY_MS 60000u
 #define BLE_TELEMETRY_PERIOD_MS 200u

@@ -1,0 +1,12 @@
+menu "ELRS Helper"
+    choice ELRS_HELPER_MODULE_SUPPORT
+        prompt "Supported TX module families"
+        default ELRS_HELPER_MODULE_SUPPORT_BOTH
+        config ELRS_HELPER_MODULE_SUPPORT_ELRS
+            bool "ExpressLRS only"
+        config ELRS_HELPER_MODULE_SUPPORT_TBS
+            bool "TBS Crossfire only"
+        config ELRS_HELPER_MODULE_SUPPORT_BOTH
+            bool "ExpressLRS + TBS Crossfire"
+    endchoice
+endmenu

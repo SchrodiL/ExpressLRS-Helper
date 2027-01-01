@@ -13,8 +13,12 @@
 
 #include "halfduplex_uart.h"
 #include "user_config.h"
+#include "crsf_device_info.h"
 #include "crsf_params.h"
 #include "fc_msp.h"
+#include "module_command.h"
+#include "module_config.h"
+#include "module_family.h"
 
 static const char *TAG = "crsf_tx";
 
@@ -101,7 +105,6 @@ typedef struct {
 	uint8_t param_auto_retries;    // automatic reload attempts after partial loads
 	TickType_t param_retry_due;    // 0 = none; reload deadline
 	bool initial_query_initialized;
-	uint32_t current_baudrate;
 	bool settings_mode;
 	bool model_id_bridge_pending;
 	bool msp_pending;
@@ -114,6 +117,7 @@ static TickType_t g_last_alive_rx_tick = 0;
 static crsf_runtime_state_t g_runtime;
 static portMUX_TYPE g_runtime_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_status_lock = portMUX_INITIALIZER_UNLOCKED;
+static crsf_module_family_t s_module_family = CRSF_MODULE_FAMILY_UNKNOWN;
 static crsf_link_stats_t g_link_stats;
 static crsf_monitor_t g_monitor;
 static crsf_elrs_status_t g_elrs_status;
@@ -130,6 +134,41 @@ static crsf_write_req_t g_write_queue[CRSF_WRITE_QUEUE_LEN];
 static uint8_t g_write_head = 0;
 static uint8_t g_write_tail = 0;
 static TickType_t s_last_write_tx_tick = 0;
+
+// TBS command parameters run a START -> POLL -> READY lifecycle; the driver
+// keeps polling until the cached status settles.
+#define CRSF_CMD_POLL_INTERVAL_MS 200u
+#define CRSF_CMD_POLL_TIMEOUT_MS  10000u
+
+typedef struct {
+	bool active;
+	bool seen_busy;
+	uint8_t field_id;
+	TickType_t next_tick;
+	TickType_t deadline;
+} crsf_cmd_poll_t;
+
+static crsf_cmd_poll_t s_cmd_poll;
+
+static void crsf_cmd_poll_clear(void)
+{
+	portENTER_CRITICAL(&g_runtime_lock);
+	s_cmd_poll.active = false;
+	s_cmd_poll.seen_busy = false;
+	portEXIT_CRITICAL(&g_runtime_lock);
+}
+
+static void crsf_cmd_poll_arm(uint8_t field_id)
+{
+	const TickType_t now = xTaskGetTickCount();
+	portENTER_CRITICAL(&g_runtime_lock);
+	s_cmd_poll.active = true;
+	s_cmd_poll.seen_busy = false;
+	s_cmd_poll.field_id = field_id;
+	s_cmd_poll.next_tick = now + pdMS_TO_TICKS(CRSF_CMD_POLL_INTERVAL_MS);
+	s_cmd_poll.deadline = now + pdMS_TO_TICKS(CRSF_CMD_POLL_TIMEOUT_MS);
+	portEXIT_CRITICAL(&g_runtime_lock);
+}
 
 /* Receiver Model ID lookup (CRSF parameter "Model Id" on the RX endpoint,
  * forwarded over the air link by the TX module). Runs during a CONFIG
@@ -330,11 +369,18 @@ static bool crsf_parse_device_info(const uint8_t *frame,
 		return false;
 	}
 
-	// The name length follows from the payload size. Keep the raw length for
-	// the field offsets and clamp it only for the local name copy; using the
-	// clamped value for offsets would read fldcnt/firmware from the wrong
-	// bytes for names longer than 31 characters.
-	const size_t name_size = (size_t)(payload_len - 18U);
+	// The 0x29 name is NUL-terminated; prefer its own terminator over the
+	// payload-size assumption so a module whose trailer is longer than ELRS's
+	// still lands the name and the fw/fldcnt offsets after it correctly. Keep
+	// the raw length for the field offsets and clamp it only for the local
+	// name copy; using the clamped value for offsets would read fldcnt/firmware
+	// from the wrong bytes for names longer than 31 characters.
+	const size_t max_name_size = (size_t)(payload_len - 18U);
+	const size_t name_size = crsf_device_info_name_size(frame, payload_len);
+	if (name_size < max_name_size) {
+		ESP_LOGI(TAG, "device info: NUL-terminated name is %u bytes, payload says %u",
+				 (unsigned)name_size, (unsigned)max_name_size);
+	}
 	const size_t copy_size = (name_size > 31U) ? 31U : name_size;
 
 	memset(info, 0, sizeof(*info));
@@ -375,6 +421,15 @@ static uint8_t crsf_parse_device_info_to_status(const uint8_t *frame, size_t fra
 	g_status.fw_revision = info.fw_revision;
 	g_status.device_info_ready = true;
 	portEXIT_CRITICAL(&g_status_lock);
+
+	const crsf_module_family_t fam = crsf_module_family_from_name(info.device_name);
+	if (fam != CRSF_MODULE_FAMILY_UNKNOWN) {
+		crsf_driver_set_transport_family(fam);
+	}
+	ESP_LOGI(TAG, "device info: name=\"%s\" fldcnt=%u fw=%u.%u.%u",
+			 info.device_name, (unsigned)info.fldcnt,
+			 (unsigned)info.fw_major, (unsigned)info.fw_minor,
+			 (unsigned)info.fw_revision);
 	return info.fldcnt;
 }
 
@@ -1123,6 +1178,26 @@ static void crsf_handle_module_alive_state(TickType_t now, crsf_soft_init_state_
 	}
 }
 
+// TBS Agent paces fields around 200 ms; ELRS answers in a few milliseconds.
+static uint32_t crsf_param_field_timeout_ms(void)
+{
+	switch (crsf_driver_get_module_family()) {
+	case CRSF_MODULE_FAMILY_TBS:
+		return 300;
+	case CRSF_MODULE_FAMILY_ELRS:
+		return 150;
+	default:
+		return 250;
+	}
+}
+
+static uint32_t crsf_param_auto_retry_ms(void)
+{
+	return crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS
+			   ? 300u
+			   : CRSF_PARAM_AUTO_RETRY_MS;
+}
+
 static void crsf_param_finish_load(const char *reason, uint8_t code)
 {
 	if (!g_runtime.param_load_enabled && !g_runtime.param_waiting_response) {
@@ -1143,7 +1218,7 @@ static void crsf_param_finish_load(const char *reason, uint8_t code)
 		(g_runtime.param_timeout_count > 0 || g_runtime.param_resp_count == 0) &&
 		g_runtime.param_auto_retries < 3) {
 		g_runtime.param_auto_retries++;
-		g_runtime.param_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(CRSF_PARAM_AUTO_RETRY_MS);
+		g_runtime.param_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(crsf_param_auto_retry_ms());
 		ESP_LOGI(TAG, "Parameter load incomplete, auto-retry %u scheduled",
 				 (unsigned)g_runtime.param_auto_retries);
 	} else if (code == 1) {
@@ -1200,7 +1275,7 @@ static void crsf_param_timeout_check(TickType_t now)
 
 	// ELRS modules answer within 500 ms (EdgeTX Lua: 50 x 10 ms); this
 	// helper only supports ELRS modules.
-	const TickType_t timeout = pdMS_TO_TICKS(CRSF_PARAM_FIELD_TIMEOUT_MS);
+	const TickType_t timeout = pdMS_TO_TICKS(crsf_param_field_timeout_ms());
 	if ((now - g_runtime.param_last_request_tick) < timeout) {
 		return;
 	}
@@ -1328,6 +1403,23 @@ bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
 		return false;
 	}
 
+	// TBS expects a START/CONFIRM step instead of the ELRS one-shot execute
+	// value; map it here so the board UI and the BLE app share the path.
+	uint8_t mapped = 0;
+	if (device_id == CRSF_ADDRESS_DEST_MODULE && len == 1 &&
+	    crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		crsf_param_field_t field;
+		if (crsf_params_get_field_snapshot(device_id, field_id, &field) &&
+		    (field.type & CRSF_PARAM_FIELD_TYPE_MASK) == PARAM_FIELD_COMMAND) {
+			mapped = module_command_map_write(field.command_status, value[0]);
+			value = &mapped;
+			if (mapped == CRSF_CMD_STATUS_START ||
+			    mapped == CRSF_CMD_STATUS_CONFIRM) {
+				crsf_cmd_poll_arm(field_id);
+			}
+		}
+	}
+
 	bool queued = false;
 	portENTER_CRITICAL(&g_runtime_lock);
 	const uint8_t next = (uint8_t)((g_write_tail + 1) % CRSF_WRITE_QUEUE_LEN);
@@ -1346,6 +1438,10 @@ bool crsf_driver_write_param(uint8_t device_id, uint8_t field_id,
 
 bool crsf_driver_send_model_id(uint8_t model_id)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	// TBS-only build: there is no ELRS model-select command to stage.
+	return false;
+#endif
 	if (model_id > CRSF_MODEL_ID_MAX) {
 		return false;
 	}
@@ -1365,6 +1461,13 @@ bool crsf_driver_send_model_id(uint8_t model_id)
 
 bool crsf_driver_request_elrs_status(void)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	// TBS-only build: there is no ELRS status endpoint to ask.
+	return false;
+#endif
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	uint8_t zero = 0;
 	// ELRS sends the 0x2E status when parameter 0 is written with value 0.
 	return crsf_driver_write_param(CRSF_ADDRESS_DEST_MODULE, 0, &zero, 1);
@@ -1372,6 +1475,12 @@ bool crsf_driver_request_elrs_status(void)
 
 bool crsf_driver_request_uid(void)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	uint8_t frame[16];
 	const size_t len = crsf_build_msp_rxtx_frame(CRSF_FRAMETYPE_MSP_REQ,
 	                                             CRSF_MSP_SUBCMD_UID, NULL, 0,
@@ -1389,6 +1498,12 @@ bool crsf_driver_request_uid(void)
 
 bool crsf_driver_set_bind_phrase(const char *phrase, size_t len)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	// An empty payload clears the binding phrase (ELRS RxTxEndpoint accepts
 	// payloadLen 0); non-empty phrases are limited by the 16-byte MSP slot.
 	if ((!phrase && len > 0) || len > 16) {
@@ -1473,7 +1588,6 @@ esp_err_t crsf_driver_init(void)
 	} else {
 		g_runtime.model_id = (uint8_t)CRSF_MODEL_ID_DEFAULT;
 	}
-	g_runtime.current_baudrate = halfduplex_uart_get_baudrate();
 	crsf_runtime_refresh_model_id_frame();
 	g_runtime.ping_len = crsf_build_ping_frame(g_runtime.ping_frame);
 	crsf_soft_init_reset(&g_runtime.soft_init);
@@ -1504,9 +1618,29 @@ uint8_t crsf_driver_get_model_id(void)
 	return g_runtime.model_id;
 }
 
+void crsf_driver_set_transport_family(crsf_module_family_t family)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	s_module_family = family;
+	portEXIT_CRITICAL(&g_status_lock);
+	if (family != CRSF_MODULE_FAMILY_TBS) {
+		crsf_cmd_poll_clear();
+	}
+}
+
+crsf_module_family_t crsf_driver_get_module_family(void)
+{
+	portENTER_CRITICAL(&g_status_lock);
+	const crsf_module_family_t family = s_module_family;
+	portEXIT_CRITICAL(&g_status_lock);
+	return family;
+}
+
 uint32_t crsf_driver_get_current_baudrate(void)
 {
-	return g_runtime.current_baudrate;
+	// Read the UART owner's live value: the link probe switches the module
+	// line between candidates (3.75M / 400k / 115200) at runtime.
+	return halfduplex_uart_get_baudrate();
 }
 
 uint32_t crsf_driver_get_current_period_ms(void)
@@ -1552,6 +1686,12 @@ static bool crsf_rx_model_send_read(uint8_t field_id)
 
 static bool crsf_rx_model_try_send(TickType_t now, const crsf_status_t *status)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		return false;
+	}
 	if (!g_runtime.settings_mode || !status->query_completed ||
 	    !status->device_info_ready) {
 		return false;
@@ -1695,6 +1835,67 @@ void crsf_driver_bridge_poll(void)
 // local UI). The bridge calls this only when the module UART line has a free
 // gap; no frame is sent here while just monitoring. Returns true when a frame
 // was emitted (or an RX-model attempt consumed the slot).
+static bool crsf_cmd_poll_try_send(TickType_t now)
+{
+	bool active = false;
+	bool seen_busy = false;
+	uint8_t field_id = 0;
+	TickType_t next_tick = 0;
+	TickType_t deadline = 0;
+
+	portENTER_CRITICAL(&g_runtime_lock);
+	active = s_cmd_poll.active;
+	seen_busy = s_cmd_poll.seen_busy;
+	field_id = s_cmd_poll.field_id;
+	next_tick = s_cmd_poll.next_tick;
+	deadline = s_cmd_poll.deadline;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	if (!active) {
+		return false;
+	}
+	if (crsf_driver_get_module_family() != CRSF_MODULE_FAMILY_TBS) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+
+	crsf_param_field_t field;
+	if (!crsf_params_get_field_snapshot(CRSF_ADDRESS_DEST_MODULE, field_id, &field)) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+	if (field.command_status != CRSF_CMD_STATUS_READY) {
+		seen_busy = true;
+		portENTER_CRITICAL(&g_runtime_lock);
+		s_cmd_poll.seen_busy = true;
+		portEXIT_CRITICAL(&g_runtime_lock);
+	}
+	if (seen_busy && field.command_status == CRSF_CMD_STATUS_READY) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+	if ((int32_t)(now - next_tick) < 0) {
+		return false;
+	}
+	if ((int32_t)(now - deadline) >= 0) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+
+	uint8_t frame[CRSF_MAX_FRAME_LEN];
+	const uint8_t poll = CRSF_CMD_STATUS_POLL;
+	const size_t len = crsf_params_build_write_frame(
+		CRSF_ADDRESS_DEST_MODULE, field_id, &poll, 1, frame);
+	if (len == 0) {
+		crsf_cmd_poll_clear();
+		return false;
+	}
+	(void)crsf_driver_send_frame_blocking(frame, len);
+	portENTER_CRITICAL(&g_runtime_lock);
+	s_cmd_poll.next_tick = now + pdMS_TO_TICKS(CRSF_CMD_POLL_INTERVAL_MS);
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return true;
+}
+
 bool crsf_driver_bridge_send_pending(TickType_t now)
 {
 	if (!g_runtime.settings_mode) {
@@ -1734,6 +1935,11 @@ bool crsf_driver_bridge_send_pending(TickType_t now)
 		return true;
 	}
 
+	// TBS command progress polls (status POLL) until the module reports READY.
+	if (crsf_cmd_poll_try_send(now)) {
+		return true;
+	}
+
 	// Parameter read requests (0x2C).
 	uint8_t tx_buf[CRSF_FRAME_MAX_LEN];
 	const size_t tx_len = crsf_param_try_build_frame(tx_buf, now);
@@ -1763,6 +1969,14 @@ bool crsf_driver_bridge_send_ping(void)
 
 bool crsf_driver_bridge_send_elrs_status_request(void)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		// This write to parameter 0 only triggers the ELRS 0x2E status reply;
+		// never send it to a TBS module (field 0 does not exist there).
+		return false;
+	}
 	uint8_t frame[CRSF_MAX_FRAME_LEN];
 	const uint8_t zero = 0;
 	const size_t len = crsf_params_build_write_frame(
@@ -1785,6 +1999,20 @@ bool crsf_driver_bridge_model_id_pending(void)
 
 bool crsf_driver_bridge_send_model_id(void)
 {
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		// TBS modules pick their model themselves; never send the ELRS
+		// model-select command to them.
+		portENTER_CRITICAL(&g_runtime_lock);
+		g_runtime.model_id_bridge_pending = false;
+		portEXIT_CRITICAL(&g_runtime_lock);
+		return false;
+	}
+#if !ELRS_HELPER_ENABLE_ELRS
+	portENTER_CRITICAL(&g_runtime_lock);
+	g_runtime.model_id_bridge_pending = false;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return false;
+#endif
 	uint8_t frame[10];
 	size_t len = 0;
 	portENTER_CRITICAL(&g_runtime_lock);
@@ -1838,6 +2066,8 @@ void crsf_driver_set_bridge_settings_mode(bool enable)
 	g_runtime.msp_pending = false;
 	g_write_head = 0;
 	g_write_tail = 0;
+	s_cmd_poll.active = false;
+	s_cmd_poll.seen_busy = false;
 	if (!enable && g_runtime.module_alive) {
 		// Re-sync the model ID once after a CONFIG session: the module may
 		// have rebooted during it (for example after a bind-phrase write).

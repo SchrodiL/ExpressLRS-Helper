@@ -243,6 +243,7 @@ typedef struct {
     uint32_t model_row_ms;
     uint32_t model_val_ms;     // last value change, forces full redraws
     bool model_edit;           // row was clicked and can be changed
+    bool up_hold_used;         // SETTINGS home: UP long press opened the tree
     int16_t id_model_match;    // "Model Match" select parameter
     uint8_t mm_opt;            // 0 = off, 1 = on
     bool rx_connected;
@@ -915,7 +916,12 @@ static bool name_contains(const char *name, const char *needle)
 
 static uint8_t field_type(const crsf_param_field_t *f)
 {
-    return f->type & CRSF_PARAM_FIELD_TYPE_MASK;
+    if (f->type == PARAM_FIELD_OUT_OF_RANGE) {
+        // 0x7F is stored as-is by crsf_param_type_from_raw(); keep it so the
+        // menu can skip it instead of masking it to an unknown type 63.
+        return (uint8_t)PARAM_FIELD_OUT_OF_RANGE;
+    }
+    return (uint8_t)(f->type & CRSF_PARAM_FIELD_TYPE_MASK);
 }
 
 static void dashboard_scan(void)
@@ -2160,7 +2166,9 @@ static void draw_monitor_device_elrs(void)
                                                        : "NO MODULE";
     char head[24];
     snprintf(head, sizeof(head), "%.10s", name);
-    elrs_header(head, ok ? s.rf_band : "NO LINK", ok);
+    const bool tbs =
+        crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS;
+    elrs_header(head, !ok ? "NO LINK" : (tbs ? "TBS" : s.rf_band), ok);
 
     char value[24];
     const unsigned rssi = (unsigned)(s.link.active_antenna == 0
@@ -2210,7 +2218,12 @@ static void draw_monitor_device_elrs(void)
         strcpy(model, "--");
     }
     bool active = false;
-    elrs_tiles("MODEL", model, elrs_monitor_state_short(&active));
+    const char *state = elrs_monitor_state_short(&active);
+    if (tbs) {
+        state = "TBS";
+        active = ok;
+    }
+    elrs_tiles("MODEL", model, state);
 }
 
 /*
@@ -2235,10 +2248,12 @@ static void draw_device_elrs(void)
     const bool have_params = ok && crsf_params_is_loaded(MODULE_ID);
 
     char right[24];
-    if (ok) {
-        snprintf(right, sizeof(right), "%s", s.rf_band);
-    } else {
+    if (!ok) {
         strcpy(right, "NO LINK");
+    } else if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+        strcpy(right, "TBS");
+    } else {
+        snprintf(right, sizeof(right), "%s", s.rf_band);
     }
     const char *name = (ok && s.status.device_name[0]) ? s.status.device_name : "NO MODULE";
     /* The header is 19 px tall and holds scale 2 text; a long name is clipped
@@ -9310,8 +9325,12 @@ static void menu_enter(void)
         return;
     }
     if (t == PARAM_FIELD_COMMAND) {
-        const bool is_bind = name_contains(f.name, "BIND");
-        const bool is_wifi = name_contains(f.name, "WIFI");
+        // SC_BIND / SC_WIFI are ELRS command flows; on a TBS module the
+        // command still runs but the menu stays put.
+        const bool elrs =
+            crsf_driver_get_module_family() != CRSF_MODULE_FAMILY_TBS;
+        const bool is_bind = elrs && name_contains(f.name, "BIND");
+        const bool is_wifi = elrs && name_contains(f.name, "WIFI");
         send_command(id);
         if (is_bind) {
             s.scene = SC_BIND;
@@ -9327,6 +9346,18 @@ static void menu_enter(void)
         return;
     }
     open_editor();
+}
+
+static void open_param_tree(void)
+{
+    if (!s.status.connected) {
+        toast("NO MODULE");
+        return;
+    }
+    s.menu_dir = 0;
+    s.menu_stack_n = 0;
+    rebuild_menu();
+    scene_slide(SC_MENU, 0, -1);
 }
 
 // Enter OTA mode from its confirmation page: start the hotspot, then run
@@ -10133,6 +10164,10 @@ static void handle_key(const v2_key_event_t *ev)
             toast("NO MODULE");
             return;
         }
+        if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+            open_param_tree();
+            return;
+        }
         s.model_sel = (uint8_t)(crsf_driver_get_model_id() % 64);
         s.model_row = 0;
         s.model_row_ms = 0;
@@ -10144,15 +10179,31 @@ static void handle_key(const v2_key_event_t *ev)
             toast("NO MODULE");
             return;
         }
+        if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+            return;
+        }
         s.bind_sel = 1;   // BIND is preselected on entry
         s.uid_req_ms = 0;
         s.sel_from = 1;
         s.sel_anim_ms = 0;
         scene_slide(SC_BINDING, 0, 1);
-    } else if (ev->key == V2_KEY_UP && press) {
-        profiles_refresh_meta();
-        s.profile_sel = 0;
-        scene_slide(SC_PROFILE, 0, -1);
+    } else if (ev->key == V2_KEY_UP) {
+        /* UP opens PROFILE on release so holding it can open the shared
+         * parameter tree without the page switch swallowing the long press. */
+        if (ev->evt == V2_KEY_EVT_PRESS) {
+            s.up_hold_used = false;
+        } else if (ev->evt == V2_KEY_EVT_LONG) {
+            s.up_hold_used = true;
+            open_param_tree();
+        } else if (ev->evt == V2_KEY_EVT_RELEASE) {
+            if (!s.up_hold_used &&
+                crsf_driver_get_module_family() != CRSF_MODULE_FAMILY_TBS) {
+                profiles_refresh_meta();
+                s.profile_sel = 0;
+                scene_slide(SC_PROFILE, 0, -1);
+            }
+            s.up_hold_used = false;
+        }
     }
 }
 

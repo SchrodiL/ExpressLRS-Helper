@@ -20,6 +20,7 @@
 #include "esp_wifi_default.h"
 
 #include "ble_app.h"
+#include "ota_upload.h"
 #include "v2_ui.h"
 
 static const char *TAG = "ota_wifi";
@@ -342,19 +343,31 @@ static esp_err_t update_post(httpd_req_t *req)
 			}
 			continue;
 		}
-		if (r <= 0) {
-			// r == 0 means the client closed the connection before sending
-			// the whole content_len; that is a truncated upload, not success.
+		if (r > 0) {
+			timeouts = 0;
+			err = esp_ota_write(handle, s_buf, (size_t)r);
+			if (err != ESP_OK) {
+				ESP_LOGE(TAG, "esp_ota_write: %s", esp_err_to_name(err));
+				break;
+			}
+			s_written += (uint32_t)r;
+		}
+		const ota_recv_verdict_t verdict =
+		    ota_recv_verdict(r, (size_t)s_written, req->content_len);
+		if (verdict == OTA_RECV_DONE) {
+			break;
+		}
+		if (verdict == OTA_RECV_SHORT) {
+			ESP_LOGE(TAG, "short upload: %lu of %lu bytes",
+			         (unsigned long)s_written,
+			         (unsigned long)req->content_len);
+			err = ESP_ERR_INVALID_SIZE;
+			break;
+		}
+		if (verdict == OTA_RECV_ERROR) {
 			err = ESP_FAIL;
 			break;
 		}
-		timeouts = 0;
-		err = esp_ota_write(handle, s_buf, (size_t)r);
-		if (err != ESP_OK) {
-			ESP_LOGE(TAG, "esp_ota_write: %s", esp_err_to_name(err));
-			break;
-		}
-		s_written += (uint32_t)r;
 	}
 
 	if (err == ESP_OK && req->content_len > 0 &&

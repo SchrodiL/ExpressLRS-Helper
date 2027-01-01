@@ -115,8 +115,9 @@ UP/DOWN 翻页，LEFT 回 LINK，CENTER 进 SETTINGS。
   当前页按 4x4 像素块打散成全屏粒子并淡出（220 ms），随后目标页从全屏散点汇聚、放大回亮（260 ms），
   转场期间忽略按键。确认进入后关闭遥控转发，helper 作为
   CRSF 主机在模块侧做设备查询、参数读取/写入，界面切到旧的设置页面（`SC_DEVICE` 为首页，
-  短按 CENTER 进模型页、UP 配置档、DOWN 绑定、LEFT/RIGHT 快速设置页；快速设置页
-  非编辑状态下长按 LEFT 或 RIGHT 返回设备首页）。再次长按 CENTER
+  短按 CENTER 进模型页、UP 释放进配置档、长按 UP 进通用参数树、DOWN 绑定、
+  LEFT/RIGHT 快速设置页；快速设置页非编辑状态下长按 LEFT 或 RIGHT 返回设备首页）。
+  TBS 模块下没有 ELRS 专属页：CENTER 直接进参数树，DOWN 不动作，UP 只有长按有效。再次长按 CENTER
   弹出 `EXITING SETUP` 确认页，确认后恢复转发并回到 `SC_DEVICE`。
 - CENTER 短按改为释放时触发，长按不会先触发页面动作。
 - OTA 更新入口：监视模式设备首页（`SC_DEVICE`）长按 DOWN 5 s 弹出
@@ -166,8 +167,8 @@ UP/DOWN 翻页，LEFT 回 LINK，CENTER 进 SETTINGS。
 | 从 DEVICE（主页） | 结果 |
 |---|---|
 | LEFT / RIGHT | 切换快捷页轮播（共 6 页） |
-| CENTER | MODEL 页 |
-| DOWN | BINDING 页 |
-| UP | PROFILE 页 |
+| CENTER | MODEL 页（TBS：参数树） |
+| DOWN | BINDING 页（TBS：无动作） |
+| UP | 短按释放进 PROFILE（TBS：无动作）；长按进参数树 |
 
-`SC_DASH`、`SC_LINK`、`SC_SCOPE`、`SC_HOPS` 四页虽然有绘制代码，但**没有任何按键能进入**，`SC_MENU` 也一样（只有在编辑页里"返回"才会回到它）。这是本文档与代码之间的历史偏差，主题编辑器因此不为这些页面提供预览。
+`SC_DASH`、`SC_LINK`、`SC_SCOPE`、`SC_HOPS` 四页虽然有绘制代码，但**没有任何按键能进入**；`SC_MENU` 现在可由设置首页长按 UP（或 TBS 下 CENTER）进入。其余历史偏差仍存：主题编辑器不为这些页面提供预览。

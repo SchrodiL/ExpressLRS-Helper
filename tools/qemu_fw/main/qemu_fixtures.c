@@ -159,6 +159,9 @@ bool v2_bridge_ota_active(void) { return s_ota_claimed; }
 bool v2_bridge_settings_active(void) { return false; }
 esp_err_t v2_bridge_start(void) { return ESP_OK; }
 
+/* The QEMU theme fixtures describe an ExpressLRS module; v2_ui.c reads the
+ * family for the TBS-specific labels and page gating. */
+crsf_module_family_t crsf_driver_get_module_family(void) { return CRSF_MODULE_FAMILY_ELRS; }
 uint8_t crsf_driver_get_model_id(void) { return s_model_id; }
 bool crsf_driver_send_model_id(uint8_t m) { s_model_id = m; return true; }
 void crsf_driver_set_listen_only(bool e) { (void)e; }

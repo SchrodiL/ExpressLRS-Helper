@@ -11,6 +11,10 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 $candidates = @(
     "$root\main\ble_protocol.c",
+    "$root\main\crsf_params.c",
+    "$root\main\module_family.c",
+    "$root\main\module_link.c",
+    "$root\main\module_command.c",
     "$root\main\fc_msp.c",
     "$root\main\v2\v2_assets.c",
     "$root\main\v2\v2_image.c",
@@ -24,7 +28,12 @@ $candidates = @(
     "$root\tools\tests\test_anim.c",
     "$root\tools\tests\test_ble_protocol.c",
     "$root\tools\tests\test_fc_msp.c",
+    "$root\tools\tests\test_module_family.c",
+    "$root\tools\tests\test_module_link.c",
+    "$root\tools\tests\test_module_command.c",
+    "$root\tools\tests\test_crsf_params.c",
     "$root\tools\tests\test_crsf2_wire.c",
+    "$root\tools\tests\test_ota_upload.c",
     "$root\tools\tests\host_stubs.c",
     "$root\tools\tests\test_main.c"
 )
