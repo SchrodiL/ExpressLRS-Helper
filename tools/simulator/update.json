@@ -6,9 +6,9 @@
     "url": "https://github.com/SchrodiL/ExpressLRS-Helper"
   },
   "module": {
-    "version": "1.0.0",
+    "version": "1.0.1",
     "url": "https://schrodil.github.io/ExpressLRS-Helper/firmware/elrshelper.bin",
-    "sha256": "97e6a840eb6e8648820e135a506f9f31d15177eba098101d65711de98ec8d172",
-    "size": 1205648
+    "sha256": "a85a618b2cf8ff6e5fbfb65f33613d837f7aed8223ff49bdac729538d76fb7b3",
+    "size": 1212688
   }
 }

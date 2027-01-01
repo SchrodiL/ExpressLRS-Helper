@@ -32,21 +32,21 @@ ELRS Helper is an ESP32-C3 bridge board that sits inline between a FlySky PL18U 
 
 ### Download and flash
 
-| v1.0.0 release asset | Use |
-|---|---|
-| `ELRS-Helper-1.0.0.apk` | Android app (Android 8.0+) |
-| `elrshelper-v1.0.0.bin` | Firmware app image for OTA (app or `http://10.0.0.1`) |
-| `elrshelper-v1.0.0-full.bin` | 4 MB full image for a blank chip (first USB flash) |
-| `ELRS-Helper-V1.0-PCB-Gerber.zip` | PCB fabrication files |
-| `ELRS-Helper-V1.0-3D-Print.zip` | Enclosure STL files |
+| Release asset | Release | Use |
+|---|---|---|
+| `elrshelper-v1.0.1.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | Firmware app image for OTA (app or `http://10.0.0.1`) |
+| `elrshelper-v1.0.1-full.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | 4 MB full image for a blank chip (first USB flash) |
+| `ELRS-Helper-1.0.0.apk` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | Android app (Android 8.0+) |
+| `ELRS-Helper-V1.0-PCB-Gerber.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | PCB fabrication files |
+| `ELRS-Helper-V1.0-3D-Print.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | Enclosure STL files |
 
 **First flash: no IO9 grounding needed.** The board is programmed through the ESP32-C3's built-in USB-Serial-JTAG. esptool, `idf.py flash` and the browser flasher reset the chip into download mode automatically, so a blank board can be flashed straight away — leave IO9 unconnected. Manual download mode is only needed if GPIO18/19 were repurposed or the chip does not enumerate; this firmware never repurposes those pins (they stay the USB-Serial-JTAG console).
 
 1. **Browser flasher (no tools)** — desktop Chrome or Edge → <https://schrodil.github.io/ExpressLRS-Helper/flash.html>; writes the firmware and keeps themes and settings. Steps: *User guide → 3. Web → Firmware flasher*.
-2. **Full image, blank chip** — download `elrshelper-v1.0.0-full.bin` and write it with esptool:
+2. **Full image, blank chip** — download `elrshelper-v1.0.1-full.bin` and write it with esptool:
 
    ```bash
-   python -m esptool --chip esp32c3 -p COMx write-flash 0x0 elrshelper-v1.0.0-full.bin
+   python -m esptool --chip esp32c3 -p COMx write-flash 0x0 elrshelper-v1.0.1-full.bin
    ```
 
 3. **From source** (ESP-IDF v6.0):
@@ -56,7 +56,9 @@ ELRS Helper is an ESP32-C3 bridge board that sits inline between a FlySky PL18U 
    idf.py -p COMx flash
    ```
 
-4. **OTA** — upload `elrshelper-v1.0.0.bin` (or `build/elrshelper.bin`) on the board's WiFi OTA page or through the Android app; only the app image is replaced. Steps: *User guide → 1. Module → Firmware update (WiFi OTA)*.
+4. **OTA** — upload `elrshelper-v1.0.1.bin` (or `build/elrshelper.bin`) on the board's WiFi OTA page or through the Android app; only the app image is replaced. Steps: *User guide → 1. Module → Firmware update (WiFi OTA)*.
+
+> **Upgrading from v1.0.0:** the v1.0.0 firmware treats the normal end of an OTA upload as a truncated transfer and answers `update failed` after every upload (fixed in v1.0.1). Do the first upgrade over USB — browser flasher (1), full image (2) or `idf.py -p COMx flash` (3); WiFi OTA works again once v1.0.1 is running.
 
 > OTA never rewrites the partition table. If a board was upgraded only through OTA from an older layout, do one full USB flash (methods 1–3) so the `assets` theme partition exists.
 
@@ -82,7 +84,7 @@ ELRS Helper is an ESP32-C3 bridge board that sits inline between a FlySky PL18U 
 **Firmware update (WiFi OTA)**
 1. On the monitor home page hold **DOWN** for 5 s and confirm `ENTER OTA UPDATE`.
 2. Join WiFi `ELRS-HELPER` (password `elrshelper`) from a phone or PC and open <http://10.0.0.1>.
-3. Choose the app image (`elrshelper-v1.0.0.bin` or `build/elrshelper.bin`) and click **Upload & update**; the board restarts when the update is complete.
+3. Choose the app image (`elrshelper-v1.0.1.bin` or `build/elrshelper.bin`) and click **Upload & update**; the board restarts when the update is complete.
 - The hotspot switches BLE off while it is active. Press CENTER on the OTA page while idle to close the hotspot (it also closes when the module connects again).
 
 **Logs (optional)** — the USB-Serial-JTAG console is silent by default. Send `read` + Enter on the COM port to enable logs; send `stop` + Enter or unplug USB to disable them.
@@ -174,21 +176,21 @@ ELRS Helper 是一套 ESP32-C3 转发板方案，串接在 FlySky PL18U / ST16 �
 
 ### 下载与烧录
 
-| v1.0.0 发布文件 | 用途 |
-|---|---|
-| `ELRS-Helper-1.0.0.apk` | Android APP（Android 8.0+） |
-| `elrshelper-v1.0.0.bin` | 固件应用镜像，用于 APP 或 `http://10.0.0.1` 的 OTA |
-| `elrshelper-v1.0.0-full.bin` | 4 MB 完整镜像，用于空白芯片首次烧录 |
-| `ELRS-Helper-V1.0-PCB-Gerber.zip` | PCB 制板文件 |
-| `ELRS-Helper-V1.0-3D-Print.zip` | 外壳 3D 打印文件 |
+| 发布文件 | 发布页 | 用途 |
+|---|---|---|
+| `elrshelper-v1.0.1.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | 固件应用镜像，用于 APP 或 `http://10.0.0.1` 的 OTA |
+| `elrshelper-v1.0.1-full.bin` | [v1.0.1](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.1) | 4 MB 完整镜像，用于空白芯片首次烧录 |
+| `ELRS-Helper-1.0.0.apk` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | Android APP（Android 8.0+） |
+| `ELRS-Helper-V1.0-PCB-Gerber.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | PCB 制板文件 |
+| `ELRS-Helper-V1.0-3D-Print.zip` | [v1.0.0](https://github.com/SchrodiL/ExpressLRS-Helper/releases/tag/v1.0.0) | 外壳 3D 打印文件 |
 
 **首次刷写不需要将 IO9 接地。** 开发板通过 ESP32-C3 内置的 USB-Serial-JTAG 烧录，esptool、`idf.py flash` 和浏览器烧写器都会自动让芯片复位进入下载模式，空白芯片到手即可直接刷写，IO9 保持悬空即可。只有 GPIO18/19 被挪作他用或芯片无法枚举时，才需要手动进入下载模式；本固件不会把这两个引脚改作他用（始终作为 USB-Serial-JTAG 控制台）。
 
 1. **浏览器烧写（免安装工具）**：桌面版 Chrome 或 Edge 打开 <https://schrodil.github.io/ExpressLRS-Helper/flash.html>，写入固件并保留主题和设置。具体步骤见「网页使用 → 固件烧写器」。
-2. **空白芯片完整镜像**：下载 `elrshelper-v1.0.0-full.bin`，用 esptool 写入：
+2. **空白芯片完整镜像**：下载 `elrshelper-v1.0.1-full.bin`，用 esptool 写入：
 
    ```bash
-   python -m esptool --chip esp32c3 -p COMx write-flash 0x0 elrshelper-v1.0.0-full.bin
+   python -m esptool --chip esp32c3 -p COMx write-flash 0x0 elrshelper-v1.0.1-full.bin
    ```
 
 3. **从源码编译烧录**（ESP-IDF v6.0）：
@@ -198,7 +200,9 @@ ELRS Helper 是一套 ESP32-C3 转发板方案，串接在 FlySky PL18U / ST16 �
    idf.py -p COMx flash
    ```
 
-4. **OTA**：在板载 WiFi OTA 页面或 Android APP 里上传 `elrshelper-v1.0.0.bin`（或 `build/elrshelper.bin`），只替换应用镜像。具体步骤见「模块使用 → 固件更新（WiFi OTA）」。
+4. **OTA**：在板载 WiFi OTA 页面或 Android APP 里上传 `elrshelper-v1.0.1.bin`（或 `build/elrshelper.bin`），只替换应用镜像。具体步骤见「模块使用 → 固件更新（WiFi OTA）」。
+
+> **从 v1.0.0 升级**：v1.0.0 固件会把正常传完的 OTA 上传判为传输中断，每次上传都以 `update failed` 结束（V1.0.1 已修复）。首次升级请走 USB：浏览器烧写器（1）、完整镜像（2）或 `idf.py -p COMx flash`（3）；升级到 V1.0.1 后 WiFi OTA 恢复正常。
 
 > OTA 不会重写分区表。如果开发板只从旧分区布局经 OTA 升级过，需要先用上面 1–3 的方法完整 USB 烧录一次，`assets` 主题分区才会出现。
 
@@ -224,7 +228,7 @@ ELRS Helper 是一套 ESP32-C3 转发板方案，串接在 FlySky PL18U / ST16 �
 **固件更新（WiFi OTA）**
 1. 在监视首页长按 **DOWN** 5 s，确认 `ENTER OTA UPDATE`。
 2. 用手机或电脑连接 WiFi `ELRS-HELPER`（密码 `elrshelper`），打开 <http://10.0.0.1>。
-3. 选择应用镜像（`elrshelper-v1.0.0.bin` 或 `build/elrshelper.bin`），点击 **Upload & update**，完成后开发板自动重启。
+3. 选择应用镜像（`elrshelper-v1.0.1.bin` 或 `build/elrshelper.bin`），点击 **Upload & update**，完成后开发板自动重启。
 - 热点开启期间 BLE 会暂时关闭。空闲时在 OTA 页按 CENTER 可关闭热点（高频头重新连接时也会自动退出）。
 
 **日志（可选）**：USB-Serial-JTAG 控制台默认不输出日志；在 COM 口发送 `read` 加回车打开日志，发送 `stop` 加回车或拔掉 USB 关闭。
