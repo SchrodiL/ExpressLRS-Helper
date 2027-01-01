@@ -74,6 +74,13 @@ jobs:
             -o android-app/app/build.gradle.kts
           grep -q 'versionName' android-app/app/build.gradle.kts
 
+      # Fail before publishing a manifest whose APP download link would 404.
+      - name: Check Android app release asset
+        run: |
+          version=$(sed -n 's/^[[:space:]]*versionName = "\(.*\)"/\1/p' android-app/app/build.gradle.kts)
+          test -n "$version"
+          curl -fsSIL "https://github.com/SchrodiL/ELRS-Helper-App/releases/download/v${version}/ELRS-Helper-${version}.apk" -o /dev/null
+
       # Publish the APP + module update metadata next to the firmware payload.
       - name: Write app update manifest
         run: node tools/flasher/write-update-manifest.mjs --app-gradle android-app/app/build.gradle.kts

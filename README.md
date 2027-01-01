@@ -6,7 +6,8 @@
 >
 > - 🌐 **主题编辑器 / Theme editor (PWA)** — <https://schrodil.github.io/ExpressLRS-Helper/>
 > - ⚡ **固件烧写器 / Firmware flasher** — <https://schrodil.github.io/ExpressLRS-Helper/flash.html>
-> - 📦 **下载 APP · 固件 · 制板 · 3D 打印 / Downloads** — <https://github.com/SchrodiL/ExpressLRS-Helper/releases/latest>
+> - 📦 **下载固件 · 制板 · 3D 打印 / Firmware, PCB, 3D print** — <https://github.com/SchrodiL/ExpressLRS-Helper/releases/latest>
+> - 📱 **下载 Android APP / Android app** — <https://github.com/SchrodiL/ELRS-Helper-App/releases/latest>
 > - 💬 **QQ 群 / QQ group** — <https://qm.qq.com/q/LIcQjd0Ec>
 
 ## English
