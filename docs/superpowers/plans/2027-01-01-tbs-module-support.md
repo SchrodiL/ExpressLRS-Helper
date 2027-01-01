@@ -8,7 +8,7 @@
 
 **Tech Stack:** ESP-IDF v6.0（C17）、ESP32-C3、FreeRTOS、NimBLE；主机测试用 MinGW gcc + `tools/tests/build_tests.ps1`；Windows PowerShell。
 
-**Spec:** [2027-01-01-tbs-module-support-design.md](file:///C:/Users/ASUS/Desktop/elrs-helper/docs/superpowers/specs/2027-01-01-tbs-module-support-design.md)
+**Spec:** [2027-01-01-tbs-module-support-design.md](../specs/2027-01-01-tbs-module-support-design.md)
 
 ## Global Constraints
 

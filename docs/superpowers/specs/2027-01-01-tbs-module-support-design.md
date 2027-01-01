@@ -52,7 +52,7 @@
 | `0x2C` | 读参数 |
 | `0x2D` | 写参数 / 执行命令 |
 
-参数条目布局与仓库里的 [crsf.md](file:///C:/Users/ASUS/Desktop/elrs-helper/crsf.md#L686-L798) 一致：
+参数条目布局与仓库里的 [crsf.md](../../../crsf.md#L686-L798) 一致：
 
 ```
 [dest][origin][field_id][chunks_remaining][parent][type][name...][tail...]
@@ -60,18 +60,18 @@
 
 与 ELRS 的差异只有：
 
-- TBS 把 `0x29` 的硬件版本字段（名字后 +5/+6 字节）当作 16 位“设备类型”，只用于 TBS Agent 的图标选择；参数总数仍在名字后 +12 字节，和 [crsf_params.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/crsf_params.c#L320-L355) 现在读的位置一致。
-- TBS 有 “legacy” 设备：文件夹不提供子项列表。参数本身仍带 parent 字节，当前 UI 按 parent 建树（[v2_ui.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/v2/v2_ui.c#L931-L974)），不受影响。
-- TBS Agent 的字段超时约 200 ms（`fldDelay`），设备超时 750 ms。当前固件字段超时 150 ms（[user_config.h](file:///C:/Users/ASUS/Desktop/elrs-helper/main/user_config.h#L20-L25)），对 TBS 偏紧。
+- TBS 把 `0x29` 的硬件版本字段（名字后 +5/+6 字节）当作 16 位“设备类型”，只用于 TBS Agent 的图标选择；参数总数仍在名字后 +12 字节，和 [crsf_params.c](../../../main/crsf_params.c#L320-L355) 现在读的位置一致。
+- TBS 有 “legacy” 设备：文件夹不提供子项列表。参数本身仍带 parent 字节，当前 UI 按 parent 建树（[v2_ui.c](../../../main/v2/v2_ui.c#L931-L974)），不受影响。
+- TBS Agent 的字段超时约 200 ms（`fldDelay`），设备超时 750 ms。当前固件字段超时 150 ms（[user_config.h](../../../main/user_config.h#L20-L25)），对 TBS 偏紧。
 
 结论：参数解析/写入/分块/类型处理可以复用，不需要另写一套 TBS 参数协议。
 
 ## 4. 真正的缺口：模块侧物理层
 
-TBS 规范（[crsf.md](file:///C:/Users/ASUS/Desktop/elrs-helper/crsf.md#L128-L134)）规定遥控器 ↔ 高频头的单线半双工默认为 **400 kbaud 8N1**，极性“反相或不反相都可能”，也支持 115.2 kbaud。现在固件模块侧是：
+TBS 规范（[crsf.md](../../../crsf.md#L128-L134)）规定遥控器 ↔ 高频头的单线半双工默认为 **400 kbaud 8N1**，极性“反相或不反相都可能”，也支持 115.2 kbaud。现在固件模块侧是：
 
-- [user_config.h](file:///C:/Users/ASUS/Desktop/elrs-helper/main/user_config.h#L6-L15)：`CRSF_BAUDRATE 3750000`、`CRSF_TXRX_INVERTED 1`。
-- [halfduplex_uart.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/halfduplex_uart.c#L69-L118)：初始化时只读一次宏，没有 `set_line()`。
+- [user_config.h](../../../main/user_config.h#L6-L15)：`CRSF_BAUDRATE 3750000`、`CRSF_TXRX_INVERTED 1`。
+- [halfduplex_uart.c](../../../main/halfduplex_uart.c#L69-L118)：初始化时只读一次宏，没有 `set_line()`。
 
 因此需要在模块侧增加运行时 `(baud, inverted)` 切换，并让桥接任务在启动/掉线时按候选表探测。
 
@@ -236,7 +236,7 @@ static const module_link_candidate_t s_candidates[] = {
 | `MODULE_LINK_FIRST_WINDOW_MS` | 1200 | 第一个候选给模块启动/ELRS autobaud 的时间 |
 | `MODULE_LINK_WINDOW_MS` | 600 | 其余候选每个窗口 |
 | `MODULE_LINK_PROBE_PING_MS` | 25 | 探测期间 ping 间隔 |
-| `MODULE_LINK_PROBE_PING_BURST` | 4 | 每次发 4 个 ping，给 ELRS autobaud 足够边沿 |
+| `MODULE_LINK_PROBE_PING_BURST` | 4 | ELRS 候选每槽连发 4 个 ping，给 autobaud 足够边沿；TBS 候选每槽 1 个（`module_link_probe_ping_burst()`），避免 400 kbaud 下 ~1 ms 的回复被后续 ping 撞掉 |
 | `MODULE_LINK_LOCK_FRAMES` | 2 | 同一候选下收到 2 个 CRC 合法模块帧才锁定 |
 | `MODULE_LINK_LOSS_MS` | 3000 | 锁定后 3 s 没有任何合法模块帧则重新探测 |
 
@@ -245,11 +245,11 @@ static const module_link_candidate_t s_candidates[] = {
 1. 启动：`module_link_init()` 选中候选 0，`deadline = now + FIRST_WINDOW`；桥接任务调用 `halfduplex_uart_set_line_config()` 应用候选 0（3.75M 反相时与开机配置相同，是空操作）。
 2. `module_handle_frame()` 每收到一个 CRC 合法模块帧（0x29、0x14、0x08、0x2B 都算）就调用 `module_link_note_valid_frame()`。
 3. `bridge_link_tick()` 在主循环 `drain_uart()` 之后运行：
-   - `module_link_should_ping()` 为真时在模块总线空隙发 `PROBE_PING_BURST` 个 ping，然后 `module_link_note_ping()`。
+   - `module_link_should_ping()` 为真时在模块总线空隙发 `module_link_probe_ping_burst()` 个 ping（ELRS 候选 4 个、TBS 候选 1 个），然后 `module_link_note_ping()`。
    - `ACTION_LOCK`：`crsf_driver_set_transport_family(candidate.family)`，打印锁定的候选与 family。
    - `ACTION_NEXT`：清空 `s_acc_len`，`halfduplex_uart_set_line_config(next)`；到表尾回绕到候选 0。
    - `ACTION_RELOCK`：清空 `s_acc_len`，从当前候选重新开始（不重复设置线路）。
-4. 探测期间 `bridge_try_module_queries()` 跳过常规 1 s ping / ELRS 状态请求，避免和探测 ping 叠加；锁定时恢复常规调度。
+4. 探测期间 `bridge_try_module_queries()` 跳过常规 1 s ping / ELRS 状态请求，避免和探测 ping 叠加；锁定时恢复常规调度（ELRS 状态请求本身仍受 family 门控，TBS 下不发送）。
 5. 锁定前驱动收不到合法模块帧，`status.connected` 为假，UI/BLE 的配置入口自然不可用。切换候选时如果参数加载正在进行，不强行终止：加载器会在新线路配置下超时重试，UI/BLE 显示正常的失败/重试状态。
 
 探测不会暂停 RC 转发：`radio_handle_frame()` 继续把 0x16 帧按当前候选波特率发给模块。错误波特率下模块收到的是无意义字节，不会损坏模块；切到正确候选后下一帧就能同步。
@@ -289,17 +289,21 @@ crsf_module_family_t crsf_driver_get_module_family(void);
 
 | 行为 | 位置 | TBS 时 |
 |---|---|---|
-| 写参数 0 请求 0x2E 状态 | [crsf_driver.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/crsf_driver.c#L1360-L1365) | 不发送 |
-| UID / 绑定短语 MSP | [crsf_driver.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/crsf_driver.c#L1367-L1405) | 不发送 |
+| 写参数 0 请求 0x2E 状态（设置模式 `crsf_driver_request_elrs_status()` 与监视模式 `crsf_driver_bridge_send_elrs_status_request()`） | [crsf_driver.c](../../../main/crsf_driver.c#L1360-L1365) | 不发送 |
+| UID / 绑定短语 MSP | [crsf_driver.c](../../../main/crsf_driver.c#L1367-L1405) | 不发送 |
 | RX Model ID 查询（0x2C 到 0xEC） | `crsf_rx_model_try_send()` | 不发送 |
-| Model select 0x32/0x10/0x05 | [crsf_driver.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/crsf_driver.c#L1341-L1358)、`crsf_driver_bridge_send_model_id()` | 不发送；TBS 的 model 由模块自身/遥控器决定 |
+| Model select 0x32/0x10/0x05 | [crsf_driver.c](../../../main/crsf_driver.c#L1341-L1358)、`crsf_driver_bridge_send_model_id()` | 不发送；TBS 的 model 由模块自身/遥控器决定 |
 | 0x2E ELRS 状态解析 | `crsf_parse_elrs_status()` | 保留（TBS 不发，自然无数据） |
+
+以上请求函数在 TBS-only 构建（`ELRS_HELPER_ENABLE_ELRS == 0`）中还会在入口用 `#if` 直接返回 `false`。
 
 参数读写（0x2C/0x2D）、0x29 设备信息、0x2B 参数条目继续对 TBS 开放。
 
+`0x29` 的名字长度由 `crsf_device_info_name_size()`（`main/crsf_device_info.h`，主机测试覆盖）按 NUL 终止符取出，只有在名字区找不到终止符时才回退到 `payload_len - 18`（ELRS 布局）。TBS 的尾部比 ELRS 长时，名字与名字后的 fw/fldcnt 偏移仍然正确。
+
 ### 6.5 参数读取超时
 
-[user_config.h](file:///C:/Users/ASUS/Desktop/elrs-helper/main/user_config.h#L20-L25) 的 `CRSF_PARAM_FIELD_TIMEOUT_MS` 是编译期常量；改为运行时函数：
+[user_config.h](../../../main/user_config.h#L20-L25) 的 `CRSF_PARAM_FIELD_TIMEOUT_MS` 是编译期常量；改为运行时函数：
 
 ```c
 static uint32_t crsf_param_field_timeout_ms(void)
@@ -320,23 +324,23 @@ static uint32_t crsf_param_field_timeout_ms(void)
 
 实现位置：字段超时与自动重载延迟都在 `crsf_driver.c` 内部（超时检查、`CRSF_PARAM_AUTO_RETRY_MS` 的使用本来就在那里），family 由驱动自己的状态提供；`crsf_params.c` 不引用驱动，主机/模拟器构建仍可单独编译它。
 
-另外修一个 TBS 可见的小问题：`crsf_params_parse_field_payload()` 目前用 `0x3F` 掩码，`OUT_OF_RANGE (0x7F)` 会被掩成 63。改成先判断 `(raw & 0x7F) == 0x7F` → `PARAM_FIELD_OUT_OF_RANGE`，否则再用 `0x3F` 掩码；这样 TBS 返回越界字段时 UI 会按现有逻辑忽略，而不是显示未知类型。
+另外修一个 TBS 可见的小问题：`crsf_params_parse_field_payload()` 目前用 `0x3F` 掩码，`OUT_OF_RANGE (0x7F)` 会被掩成 63。改成先判断 `(raw & 0x7F) == 0x7F` → `PARAM_FIELD_OUT_OF_RANGE`，否则再用 `0x3F` 掩码；解析时把越界字段标成 `hidden`，`v2_ui.c` 的 `field_type()` 也不再掩掉 127，这样板子菜单与 BLE App 都会忽略越界字段，而不是显示未知类型。
 
 ### 6.6 板子 UI
 
-当前设置首页的按键路径是：LEFT/RIGHT 快捷页、CENTER MODEL、DOWN BINDING、UP PROFILE（[v2_ui.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/v2/v2_ui.c#L9707-L9740)）。通用参数树 `SC_MENU` 已经存在并有 `ALL PARAMS` 的逻辑，但没有直接的入口（UI.md 也记录了这一点）。TBS 的快捷页大多匹配不到 ELRS 参数名，所以必须给通用树一个入口。
+当前设置首页的按键路径是：LEFT/RIGHT 快捷页、CENTER MODEL、DOWN BINDING、UP PROFILE（[v2_ui.c](../../../main/v2/v2_ui.c#L9707-L9740)）。通用参数树 `SC_MENU` 已经存在并有 `ALL PARAMS` 的逻辑，但没有直接的入口（UI.md 也记录了这一点）。TBS 的快捷页大多匹配不到 ELRS 参数名，所以必须给通用树一个入口。
 
 改动：
 
-1. **设置首页长按 UP → `SC_MENU` 根目录（ALL PARAMS）**。按键层对非 CENTER 键在按下时就发 PRESS（[v2_key.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/v2/v2_key.c#L214-L247)），所以 UP 在设置首页改为“释放时打开 PROFILE、按住超过长按阈值时打开 ALL PARAMS”：PRESS 只记录待定，REPEAT 忽略，LONG 打开 ALL PARAMS，RELEASE 且未打开过则进入 PROFILE。监视模式的 UP（ABOUT）不变。文档与设备页提示同步更新。
-2. **TBS 时隐藏 ELRS 专属页**：`crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS` 时，CENTER 改为打开参数树，DOWN 不动作，UP 释放不进入 PROFILE（只有长按进 ALL PARAMS）；快捷页仍按参数名匹配，匹配不到就跳过。
+1. **设置首页长按 UP → `SC_MENU` 根目录（ALL PARAMS）**。按键层对非 CENTER 键在按下时就发 PRESS（[v2_key.c](../../../main/v2/v2_key.c#L214-L247)），所以 UP 在设置首页改为“释放时打开 PROFILE、按住超过长按阈值时打开 ALL PARAMS”：PRESS 只记录待定，REPEAT 忽略，LONG 打开 ALL PARAMS，RELEASE 且未打开过则进入 PROFILE。监视模式的 UP（ABOUT）不变。文档与设备页提示同步更新。
+2. **TBS 时隐藏 ELRS 专属页**：`crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS` 时，CENTER 改为打开参数树，DOWN 不动作，UP 释放不进入 PROFILE（只有长按进 ALL PARAMS）；快捷页仍按参数名匹配，匹配不到就跳过。参数树里执行 COMMAND 时也不再跳到 ELRS 的 `SC_BIND` / `SC_WIFI` 页，命令照常下发，留在菜单里。
 3. **DEVICE 页**：右上角或状态行显示 `TBS` / `ELRS`（family），BAUD 继续显示当前模块侧波特率；TBS 不再显示 `UNCONNECTED` 的 ELRS 状态行（或显示 `TBS`）。
-4. **命令**：ELRS 保持现在的单次写入 status 4。TBS family 下在 `crsf_driver_write_param()` 里拦截 COMMAND 类型（用参数缓存查类型），按 [crsf.md](file:///C:/Users/ASUS/Desktop/elrs-helper/crsf.md#L814-L866) 的 START/POLL/CONFIRM 生命周期执行：
+4. **命令**：ELRS 保持现在的单次写入 status 4。TBS family 下在 `crsf_driver_write_param()` 里拦截 COMMAND 类型（用参数缓存查类型），按 [crsf.md](../../../crsf.md#L814-L866) 的 START/POLL/CONFIRM 生命周期执行：
    - 缓存状态 `CONFIRMATION_NEEDED (3)` 且调用方请求执行（值 4）→ 下发 `CONFIRM (4)`；
    - 其他请求执行 → 下发 `START (1)`；
    - 调用方显式下发 `CANCEL (5)` → 原样透传；
    - START/CONFIRM 之后每 200 ms 下发一次 `POLL (6)`，直到缓存状态回到 `READY (0)` 或 10 s 超时；线路重探、family 变化或退出配置会话时停止轮询。
-   0x2B 状态帧由现有的“非加载期更新”路径写回缓存（[crsf_driver.c](file:///C:/Users/ASUS/Desktop/elrs-helper/main/crsf_driver.c#L1028-L1034)），`command_status`/`command_info` 直接可见；对 `CONFIRMATION_NEEDED` 再按一次同一命令即为确认。板子与 BLE 都经过这个拦截，不需要改 App。
+   0x2B 状态帧由现有的“非加载期更新”路径写回缓存（[crsf_driver.c](../../../main/crsf_driver.c#L1028-L1034)），`command_status`/`command_info` 直接可见；对 `CONFIRMATION_NEEDED` 再按一次同一命令即为确认。板子与 BLE 都经过这个拦截，不需要改 App。
    决策逻辑（缓存状态 + 请求值 → 实际下发值）放在纯函数 `main/module_command.h/.c`，主机可测；轮询节奏留在驱动内。
 
 ### 6.7 BLE / Android
