@@ -13,10 +13,12 @@
 
 #include "halfduplex_uart.h"
 #include "user_config.h"
+#include "crsf_device_info.h"
 #include "crsf_params.h"
 #include "fc_msp.h"
-#include "module_family.h"
 #include "module_command.h"
+#include "module_config.h"
+#include "module_family.h"
 
 static const char *TAG = "crsf_tx";
 
@@ -103,7 +105,6 @@ typedef struct {
 	uint8_t param_auto_retries;    // automatic reload attempts after partial loads
 	TickType_t param_retry_due;    // 0 = none; reload deadline
 	bool initial_query_initialized;
-	uint32_t current_baudrate;
 	bool settings_mode;
 	bool model_id_bridge_pending;
 	bool msp_pending;
@@ -368,11 +369,18 @@ static bool crsf_parse_device_info(const uint8_t *frame,
 		return false;
 	}
 
-	// The name length follows from the payload size. Keep the raw length for
-	// the field offsets and clamp it only for the local name copy; using the
-	// clamped value for offsets would read fldcnt/firmware from the wrong
-	// bytes for names longer than 31 characters.
-	const size_t name_size = (size_t)(payload_len - 18U);
+	// The 0x29 name is NUL-terminated; prefer its own terminator over the
+	// payload-size assumption so a module whose trailer is longer than ELRS's
+	// still lands the name and the fw/fldcnt offsets after it correctly. Keep
+	// the raw length for the field offsets and clamp it only for the local
+	// name copy; using the clamped value for offsets would read fldcnt/firmware
+	// from the wrong bytes for names longer than 31 characters.
+	const size_t max_name_size = (size_t)(payload_len - 18U);
+	const size_t name_size = crsf_device_info_name_size(frame, payload_len);
+	if (name_size < max_name_size) {
+		ESP_LOGI(TAG, "device info: NUL-terminated name is %u bytes, payload says %u",
+				 (unsigned)name_size, (unsigned)max_name_size);
+	}
 	const size_t copy_size = (name_size > 31U) ? 31U : name_size;
 
 	memset(info, 0, sizeof(*info));
@@ -1449,6 +1457,10 @@ bool crsf_driver_send_model_id(uint8_t model_id)
 
 bool crsf_driver_request_elrs_status(void)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	// TBS-only build: there is no ELRS status endpoint to ask.
+	return false;
+#endif
 	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
 		return false;
 	}
@@ -1459,6 +1471,9 @@ bool crsf_driver_request_elrs_status(void)
 
 bool crsf_driver_request_uid(void)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
 	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
 		return false;
 	}
@@ -1479,6 +1494,9 @@ bool crsf_driver_request_uid(void)
 
 bool crsf_driver_set_bind_phrase(const char *phrase, size_t len)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
 	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
 		return false;
 	}
@@ -1566,7 +1584,6 @@ esp_err_t crsf_driver_init(void)
 	} else {
 		g_runtime.model_id = (uint8_t)CRSF_MODEL_ID_DEFAULT;
 	}
-	g_runtime.current_baudrate = halfduplex_uart_get_baudrate();
 	crsf_runtime_refresh_model_id_frame();
 	g_runtime.ping_len = crsf_build_ping_frame(g_runtime.ping_frame);
 	crsf_soft_init_reset(&g_runtime.soft_init);
@@ -1617,7 +1634,9 @@ crsf_module_family_t crsf_driver_get_module_family(void)
 
 uint32_t crsf_driver_get_current_baudrate(void)
 {
-	return g_runtime.current_baudrate;
+	// Read the UART owner's live value: the link probe switches the module
+	// line between candidates (3.75M / 400k / 115200) at runtime.
+	return halfduplex_uart_get_baudrate();
 }
 
 uint32_t crsf_driver_get_current_period_ms(void)
@@ -1663,6 +1682,9 @@ static bool crsf_rx_model_send_read(uint8_t field_id)
 
 static bool crsf_rx_model_try_send(TickType_t now, const crsf_status_t *status)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
 	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
 		return false;
 	}
@@ -1943,6 +1965,14 @@ bool crsf_driver_bridge_send_ping(void)
 
 bool crsf_driver_bridge_send_elrs_status_request(void)
 {
+#if !ELRS_HELPER_ENABLE_ELRS
+	return false;
+#endif
+	if (crsf_driver_get_module_family() == CRSF_MODULE_FAMILY_TBS) {
+		// This write to parameter 0 only triggers the ELRS 0x2E status reply;
+		// never send it to a TBS module (field 0 does not exist there).
+		return false;
+	}
 	uint8_t frame[CRSF_MAX_FRAME_LEN];
 	const uint8_t zero = 0;
 	const size_t len = crsf_params_build_write_frame(
@@ -1973,6 +2003,12 @@ bool crsf_driver_bridge_send_model_id(void)
 		portEXIT_CRITICAL(&g_runtime_lock);
 		return false;
 	}
+#if !ELRS_HELPER_ENABLE_ELRS
+	portENTER_CRITICAL(&g_runtime_lock);
+	g_runtime.model_id_bridge_pending = false;
+	portEXIT_CRITICAL(&g_runtime_lock);
+	return false;
+#endif
 	uint8_t frame[10];
 	size_t len = 0;
 	portENTER_CRITICAL(&g_runtime_lock);
