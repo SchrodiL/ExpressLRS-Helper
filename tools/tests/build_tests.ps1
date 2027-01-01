@@ -33,6 +33,7 @@ $candidates = @(
     "$root\tools\tests\test_module_command.c",
     "$root\tools\tests\test_crsf_params.c",
     "$root\tools\tests\test_crsf2_wire.c",
+    "$root\tools\tests\test_ota_upload.c",
     "$root\tools\tests\host_stubs.c",
     "$root\tools\tests\test_main.c"
 )
